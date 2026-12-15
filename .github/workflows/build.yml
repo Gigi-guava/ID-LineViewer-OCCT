@@ -11,6 +11,12 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
+      - name: Cache vcpkg binaries
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.LOCALAPPDATA }}\vcpkg\archives
+          key: vcpkg-occt-${{ hashFiles('vcpkg.json') }}
+
       - name: Configure CMake with vcpkg
         shell: pwsh
         run: |
