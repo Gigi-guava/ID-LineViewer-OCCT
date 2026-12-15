@@ -14,25 +14,12 @@ target_include_directories(ID_LineViewer_OCCT PRIVATE
     ${OpenCASCADE_INCLUDE_DIR}
 )
 
+target_link_directories(ID_LineViewer_OCCT PRIVATE
+    ${OpenCASCADE_LIBRARY_DIR}
+)
+
 target_link_libraries(ID_LineViewer_OCCT PRIVATE
-    TKernel
-    TKMath
-    TKG2d
-    TKG3d
-    TKGeomBase
-    TKBRep
-    TKGeomAlgo
-    TKTopAlgo
-    TKMesh
-    TKService
-    TKV3d
-    TKOpenGl
-    TKSTEP
-    TKSTEPBase
-    TKSTEPAttr
-    TKSTEP209
-    TKXSBase
-    TKHLR
+    ${OpenCASCADE_LIBRARIES}
     comdlg32
     comctl32
 )
