@@ -24,4 +24,7 @@ target_link_libraries(ID_LineViewer_OCCT PRIVATE
     ${OpenCASCADE_LIBRARIES}
     comdlg32
     comctl32
+    windowscodecs
+    ole32
+    shell32
 )
