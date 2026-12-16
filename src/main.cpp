@@ -338,7 +338,8 @@ struct AppState {
     bool showPartsPanel = false;
     PartsPanelLayout partsLayout;
     std::vector<PartEntry> parts;
-    int selectedPartIdx = -1;
+    std::vector<int> selectedParts;
+    int primarySelectedPart = -1;
     float partsScrollY = 0.0f;
     float partsMaxScroll = 0.0f;
     int partsHoverRow = -1;
@@ -404,35 +405,94 @@ struct AppState {
     std::atomic<bool> isLoading{false};
     std::atomic<bool> isClosing{false};
 
-    // Cached offscreen buffers for instant 2ms Outer/Style/Inner updates
-    int compWidth = 0;
-    int compHeight = 0;
+    // Cached 2x supersampled offscreen buffers for crisp 16x effective anti-aliasing
+    int compWidth = 0;                     // Final display width (1x viewport)
+    int compHeight = 0;                    // Final display height (1x viewport)
+    int cachedRenderW = 0;                 // Supersampled render width (ss * compWidth)
+    int cachedRenderH = 0;                 // Supersampled render height (ss * compHeight)
+    int cachedSS = 1;                      // 2 when supersampled, 1 on ultra-wide 4K
+    float cachedCapturedInnerW = 1.0f;     // Inner line width natively rendered by GPU
     bool hasComposite = false;
     bool cachedUsedColorOrShade = false;
-    std::vector<uint8_t> cachedBeautyRGB;  // W * H * 3 (full beauty color/shaded + B-Rep edges)
-    std::vector<float> cachedInnerInk;     // W * H [0..1] (pure white mode exact B-Rep ink)
-    std::vector<float> cachedInnerDist;    // W * H EDT of inner lines
-    std::vector<uint8_t> cachedObjMask;    // W * H (0 = background, 1 = model)
-    std::vector<float> cachedDepth01;      // W * H 16-bit eye-space depth [0..1]
-    std::vector<float> cachedNormalZ;      // W * H view-space |N.z| [0..1]
+    std::vector<uint8_t> cachedBeautyRGB;  // RW * RH * 3 (full beauty color/shaded + B-Rep edges)
+    std::vector<float> cachedInnerInk;     // RW * RH [0..1] (pure white mode exact B-Rep ink)
+    std::vector<float> cachedInnerDist;    // RW * RH EDT of inner lines
+    std::vector<uint8_t> cachedObjMask;    // RW * RH (0 = background, 1 = model)
+    std::vector<float> cachedDepth01;      // RW * RH 16-bit eye-space depth [0..1]
+    std::vector<float> cachedNormalZ;      // RW * RH view-space |N.z| [0..1]
     bool cachedHasValidDepth = false;
 
-    // Cached Voronoi EDT of outer silhouette & internal overlap silhouettes
-    std::vector<float> cachedOuterDist;    // W * H distance to outer contour
-    std::vector<int> cachedOuterNearest;   // W * H nearest outer contour seed index
+    // Cached Voronoi EDT of outer silhouette & internal overlap silhouettes (at RW * RH)
+    std::vector<float> cachedOuterDist;    // RW * RH distance to outer contour
+    std::vector<int> cachedOuterNearest;   // RW * RH nearest outer contour seed index
     std::vector<int> cachedOuterSeeds;     // list of outer contour pixel indices
-    std::vector<float> cachedOuterWeight;  // W * H smoothed local thickness multiplier for current style
+    std::vector<float> cachedOuterWeight;  // RW * RH smoothed local thickness multiplier for current style
     OuterLineStyle cachedOuterWeightStyle = OuterLineStyle::Uniform;
     bool cachedOuterWeightValid = false;
 
-    std::vector<float> cachedIntSilDist;   // W * H distance to internal overlap/grazing silhouettes
-    std::vector<int> cachedIntSilNearest;  // W * H nearest internal silhouette seed index
+    std::vector<float> cachedIntSilDist;   // RW * RH distance to internal overlap silhouettes
+    std::vector<int> cachedIntSilNearest;  // RW * RH nearest internal silhouette seed index
     bool cachedIntSilComputed = false;
 
     std::vector<uint8_t> compBGRA;         // W * H * 4 top-down BGRA for instant GDI display
 };
 
 static AppState g_app;
+
+static bool IsPartSelected(int idx) {
+    if (idx < 0) return false;
+    return std::find(g_app.selectedParts.begin(), g_app.selectedParts.end(), idx) != g_app.selectedParts.end();
+}
+
+static void ClearSelectedParts() {
+    g_app.selectedParts.clear();
+    g_app.primarySelectedPart = -1;
+}
+
+static void SetSingleSelectedPart(int idx) {
+    g_app.selectedParts.clear();
+    if (idx >= 0 && idx < static_cast<int>(g_app.parts.size())) {
+        g_app.selectedParts.push_back(idx);
+        g_app.primarySelectedPart = idx;
+    } else {
+        g_app.primarySelectedPart = -1;
+    }
+}
+
+static void TogglePartSelection(int idx) {
+    if (idx < 0 || idx >= static_cast<int>(g_app.parts.size())) return;
+    auto it = std::find(g_app.selectedParts.begin(), g_app.selectedParts.end(), idx);
+    if (it != g_app.selectedParts.end()) {
+        g_app.selectedParts.erase(it);
+        g_app.primarySelectedPart = g_app.selectedParts.empty() ? -1 : g_app.selectedParts.back();
+    } else {
+        g_app.selectedParts.push_back(idx);
+        g_app.primarySelectedPart = idx;
+    }
+}
+
+static void SelectPartsRange(int fromIdx, int toIdx) {
+    if (g_app.parts.empty()) return;
+    int n = static_cast<int>(g_app.parts.size());
+    int lo = std::clamp(std::min(fromIdx, toIdx), 0, n - 1);
+    int hi = std::clamp(std::max(fromIdx, toIdx), 0, n - 1);
+    g_app.selectedParts.clear();
+    for (int i = lo; i <= hi; ++i) {
+        g_app.selectedParts.push_back(i);
+    }
+    g_app.primarySelectedPart = std::clamp(toIdx, 0, n - 1);
+}
+
+static int CountVisibleSelectedParts() {
+    int vis = 0;
+    const int n = static_cast<int>(g_app.parts.size());
+    for (int idx : g_app.selectedParts) {
+        if (idx >= 0 && idx < n && g_app.parts[static_cast<size_t>(idx)].visible) {
+            ++vis;
+        }
+    }
+    return vis;
+}
 
 // -----------------------------------------------------------------------------
 // Crash Resilience: Windows SEH + OCCT Standard_Failure + C++ Exception Guards
@@ -1055,8 +1115,8 @@ static void ComputeInternalSilhouettesEDT(
         }
     }
     const float zRange = std::max(zMax - zMin, 1e-4f);
-    const float jumpThresh = zRange * 0.022f;
-    const float slopeBias = zRange * 0.0050f;
+    const float jumpThresh = zRange * 0.026f;
+    const float slopeBias = zRange * 0.0055f;
 
     std::vector<uint8_t> raw(total, 0);
     auto testAxis = [&](int x, int y, int dx, int dy) {
@@ -1071,7 +1131,7 @@ static void ComputeInternalSilhouettesEDT(
         const float d2 = std::fabs(depth01[i3] - depth01[i2]);
         const float jump = std::fabs(d1);
         const float slope = std::max(d0, d2);
-        if (jump > jumpThresh && jump > slope * 4.5f + slopeBias) {
+        if (jump > jumpThresh && jump > slope * 5.0f + slopeBias) {
             raw[(d1 > 0.0f) ? i1 : i2] = 1;
         }
     };
@@ -1178,6 +1238,11 @@ static void ComputeInnerLinesEDT(
     }
 }
 
+static inline float SmoothStep01(float t) {
+    t = std::clamp(t, 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
 static void CompositeLineArtBGRA(
     int w, int h,
     bool useBeautyColorOrShade,
@@ -1192,6 +1257,7 @@ static void CompositeLineArtBGRA(
     const std::vector<float>& intSilDist,
     float outerWidthPx,
     float innerWidthPx,
+    float capturedInnerWidthPx,
     bool transparentBg,
     std::vector<uint8_t>& outBGRA)
 {
@@ -1201,20 +1267,22 @@ static void CompositeLineArtBGRA(
     const bool drawOuter = (outerWidthPx > 0.05f) && (outerDist.size() == total);
     const bool hasOuterNearest = (outerNearest.size() == total) && (outerWeight.size() == total);
 
+    const float capInner = std::max(0.5f, capturedInnerWidthPx);
     const bool drawInner = (!useBeautyColorOrShade) && (innerWidthPx > 0.05f) && (innerInk.size() == total);
-    const bool dilateInner = drawInner && (innerWidthPx > 1.05f) && (innerDist.size() == total);
-    const float innerExtraHalf = (innerWidthPx - 1.0f) * 0.5f;
+    // Only use EDT dilation during interactive drag preview when wider than native GPU capture
+    const bool dilateInner = drawInner && (innerWidthPx > capInner + 0.15f) && (innerDist.size() == total);
+    const float innerExtraHalf = (innerWidthPx - capInner) * 0.5f;
 
     const bool doIntSil = drawInternalSil && (intSilDist.size() == total);
-    // Internal overlap contour thickness: clearly legible, between inner and outer weight
-    const float intSilHalf = std::max(std::max(0.75f, innerWidthPx * 0.65f), outerWidthPx * 0.24f);
+    const float intSilHalf = std::max(std::max(0.75f, innerWidthPx * 0.60f), outerWidthPx * 0.22f);
+    const float aaFeather = 1.35f;
 
     for (size_t i = 0; i < total; ++i) {
-        // 1. Variable-thickness perspective outer silhouette ink
+        // 1. Variable-thickness perspective outer silhouette ink (smooth cubic anti-aliasing)
         float outInk = 0.0f;
         if (drawOuter) {
             float dOut = outerDist[i];
-            if (dOut < outerWidthPx * 0.9f + 2.0f) {
+            if (dOut < outerWidthPx * 0.9f + 2.5f) {
                 float mult = 1.0f;
                 if (hasOuterNearest) {
                     int sIdx = outerNearest[i];
@@ -1223,22 +1291,22 @@ static void CompositeLineArtBGRA(
                     }
                 }
                 float localHalf = outerWidthPx * mult * 0.5f;
-                if (dOut < localHalf + 1.0f) {
-                    outInk = std::clamp(localHalf + 0.5f - dOut, 0.0f, 1.0f);
+                if (dOut < localHalf + aaFeather) {
+                    outInk = SmoothStep01((localHalf + aaFeather * 0.55f - dOut) / aaFeather);
                 }
             }
         }
 
-        // 2. Internal part-overlap & curved grazing silhouette ink
+        // 2. Internal part-overlap silhouette ink (smooth cubic anti-aliasing)
         float silInk = 0.0f;
         if (doIntSil) {
             float dSil = intSilDist[i];
-            if (dSil < intSilHalf + 1.0f) {
-                silInk = std::clamp(intSilHalf + 0.5f - dSil, 0.0f, 1.0f);
+            if (dSil < intSilHalf + aaFeather) {
+                silInk = SmoothStep01((intSilHalf + aaFeather * 0.50f - dSil) / aaFeather);
             }
         }
 
-        // 3. Base surface + B-Rep inner lines
+        // 3. Base surface + native GPU anti-aliased B-Rep inner lines
         float baseR = kCanvasR, baseG = kCanvasG, baseB = kCanvasB;
         float lineInk = std::max(outInk, silInk);
 
@@ -1249,18 +1317,19 @@ static void CompositeLineArtBGRA(
         } else if (drawInner) {
             float inVal = 0.0f;
             if (!dilateInner) {
-                inVal = std::clamp(innerInk[i] * innerWidthPx, 0.0f, 1.0f);
+                float ratio = std::clamp(innerWidthPx / capInner, 0.0f, 1.0f);
+                inVal = std::clamp(innerInk[i] * ratio, 0.0f, 1.0f);
             } else {
                 float dIn = innerDist[i];
-                float dilIn = (dIn < innerExtraHalf + 1.0f)
-                                  ? std::clamp(innerExtraHalf + 0.5f - dIn, 0.0f, 1.0f)
+                float dilIn = (dIn < innerExtraHalf + aaFeather)
+                                  ? SmoothStep01((innerExtraHalf + aaFeather * 0.5f - dIn) / aaFeather)
                                   : 0.0f;
                 inVal = std::max(innerInk[i], dilIn);
             }
             lineInk = std::max(lineInk, inVal);
         }
 
-        // Blend dark ink (charcoal-black 18,18,20 looks richer & less harsh than flat 0,0,0)
+        // Blend dark ink (charcoal-black 14,14,16 looks richer & less harsh than flat 0,0,0)
         const float inv = 1.0f - lineInk;
         uint8_t finalR = static_cast<uint8_t>(std::lround(baseR * inv + 14.0f * lineInk));
         uint8_t finalG = static_cast<uint8_t>(std::lround(baseG * inv + 14.0f * lineInk));
@@ -1284,6 +1353,43 @@ static void CompositeLineArtBGRA(
                 outBGRA[i * 4 + 1] = 14;
                 outBGRA[i * 4 + 2] = 14;
                 outBGRA[i * 4 + 3] = a;
+            }
+        }
+    }
+}
+
+// High-quality 2x2 area box filter for 2x2 SSAA downsampling (alpha-weighted for transparent PNGs)
+static void DownsampleBGRA2x(
+    int dstW, int dstH,
+    const std::vector<uint8_t>& src2x,
+    std::vector<uint8_t>& dst)
+{
+    const int srcW = dstW * 2;
+    dst.resize(static_cast<size_t>(dstW) * static_cast<size_t>(dstH) * 4);
+    for (int y = 0; y < dstH; ++y) {
+        const uint8_t* r0 = src2x.data() + static_cast<size_t>(y * 2) * static_cast<size_t>(srcW) * 4;
+        const uint8_t* r1 = src2x.data() + static_cast<size_t>(y * 2 + 1) * static_cast<size_t>(srcW) * 4;
+        uint8_t* out = dst.data() + static_cast<size_t>(y) * static_cast<size_t>(dstW) * 4;
+        for (int x = 0; x < dstW; ++x) {
+            const int sx = x * 8;
+            const int a00 = r0[sx + 3], a01 = r0[sx + 7], a10 = r1[sx + 3], a11 = r1[sx + 7];
+            const int aSum = a00 + a01 + a10 + a11;
+            const int aAvg = (aSum + 2) >> 2;
+            if (aSum == 1020) {
+                out[x * 4 + 0] = static_cast<uint8_t>((r0[sx + 0] + r0[sx + 4] + r1[sx + 0] + r1[sx + 4] + 2) >> 2);
+                out[x * 4 + 1] = static_cast<uint8_t>((r0[sx + 1] + r0[sx + 5] + r1[sx + 1] + r1[sx + 5] + 2) >> 2);
+                out[x * 4 + 2] = static_cast<uint8_t>((r0[sx + 2] + r0[sx + 6] + r1[sx + 2] + r1[sx + 6] + 2) >> 2);
+                out[x * 4 + 3] = 255;
+            } else if (aSum == 0) {
+                out[x * 4 + 0] = 0;
+                out[x * 4 + 1] = 0;
+                out[x * 4 + 2] = 0;
+                out[x * 4 + 3] = 0;
+            } else {
+                out[x * 4 + 0] = static_cast<uint8_t>((r0[sx + 0] * a00 + r0[sx + 4] * a01 + r1[sx + 0] * a10 + r1[sx + 4] * a11 + aSum / 2) / aSum);
+                out[x * 4 + 1] = static_cast<uint8_t>((r0[sx + 1] * a00 + r0[sx + 5] * a01 + r1[sx + 1] * a10 + r1[sx + 5] * a11 + aSum / 2) / aSum);
+                out[x * 4 + 2] = static_cast<uint8_t>((r0[sx + 2] * a00 + r0[sx + 6] * a01 + r1[sx + 2] * a10 + r1[sx + 6] * a11 + aSum / 2) / aSum);
+                out[x * 4 + 3] = static_cast<uint8_t>(aAvg);
             }
         }
     }
@@ -1483,8 +1589,20 @@ static bool CopyBGRAtoClipboardForPPT(HWND owner, int width, int height, const u
 //   Pass 2: GLSL 16-bit Depth + View Normal + Exact Object Mask (0x MSAA, SetImmediateUpdate=false!)
 // -----------------------------------------------------------------------------
 
+static void SetColoredShapeLineWidthInstant(float glLineW) {
+    if (g_app.coloredShape.IsNull()) return;
+    Handle(Prs3d_Drawer) d = g_app.coloredShape->Attributes();
+    if (d.IsNull()) return;
+    if (!d->FaceBoundaryAspect().IsNull()) d->FaceBoundaryAspect()->SetWidth(glLineW);
+    if (!d->WireAspect().IsNull()) d->WireAspect()->SetWidth(glLineW);
+    if (!d->FreeBoundaryAspect().IsNull()) d->FreeBoundaryAspect()->SetWidth(glLineW);
+    if (!d->UnFreeBoundaryAspect().IsNull()) d->UnFreeBoundaryAspect()->SetWidth(glLineW);
+    g_app.coloredShape->SynchronizeAspects();
+}
+
 static bool CaptureBeautyAndDepthNormal(
     int w, int h,
+    float renderScale,
     std::vector<uint8_t>& outBeautyRGB,
     std::vector<float>& outInnerInk,
     std::vector<uint8_t>& outObjMask,
@@ -1502,13 +1620,21 @@ static bool CaptureBeautyAndDepthNormal(
     bool prevImm = g_app.view->SetImmediateUpdate(Standard_False);
     auto& rParams = g_app.view->ChangeRenderingParams();
     int prevMsaa = rParams.NbMsaaSamples;
+    float prevFeather = rParams.LineFeather;
 
-    // Pass 1: Beauty Pass (MSAA 4x)
+    const float baseLineW = std::max(0.85f, g_app.innerWidth);
+    const float scaledScale = std::max(1.0f, renderScale);
+
+    // Pass 1: Beauty Pass (4x MSAA + OCCT GPU-feathered wide lines scaled to target resolution)
     g_app.view->SetBackgroundColor(whiteBg);
     rParams.NbMsaaSamples = 4;
+    rParams.LineFeather = 1.25f * scaledScale;
+    SetColoredShapeLineWidthInstant(baseLineW * scaledScale);
 
     Image_PixMap colorImg;
     if (!colorImg.InitZero(Image_Format_RGB, static_cast<size_t>(w), static_cast<size_t>(h))) {
+        SetColoredShapeLineWidthInstant(baseLineW);
+        rParams.LineFeather = prevFeather;
         rParams.NbMsaaSamples = prevMsaa;
         g_app.view->SetImmediateUpdate(prevImm);
         return false;
@@ -1521,7 +1647,11 @@ static bool CaptureBeautyAndDepthNormal(
     optsColor.BufferType = Graphic3d_BT_RGB;
     optsColor.ToAdjustAspect = true;
 
-    if (!g_app.view->ToPixMap(colorImg, optsColor)) {
+    bool okBeauty = g_app.view->ToPixMap(colorImg, optsColor);
+    SetColoredShapeLineWidthInstant(baseLineW);
+    rParams.LineFeather = prevFeather;
+
+    if (!okBeauty) {
         rParams.NbMsaaSamples = prevMsaa;
         g_app.view->SetImmediateUpdate(prevImm);
         return false;
@@ -1817,11 +1947,18 @@ static int PickPartAtViewportPoint(int x, int y) {
 }
 
 static void ApplySelectedPartOverlayToCompBGRA() {
-    if (g_app.selectedPartIdx < 0 ||
-        g_app.selectedPartIdx >= static_cast<int>(g_app.parts.size()) ||
-        !g_app.parts[static_cast<size_t>(g_app.selectedPartIdx)].visible) {
-        return;
+    if (g_app.selectedParts.empty() || g_app.parts.empty()) return;
+    const int nParts = static_cast<int>(g_app.parts.size());
+    std::vector<uint8_t> selMask(static_cast<size_t>(nParts), 0);
+    bool anyVisSel = false;
+    for (int idx : g_app.selectedParts) {
+        if (idx >= 0 && idx < nParts && g_app.parts[static_cast<size_t>(idx)].visible) {
+            selMask[static_cast<size_t>(idx)] = 1;
+            anyVisSel = true;
+        }
     }
+    if (!anyVisSel) return;
+
     const int w = g_app.compWidth;
     const int h = g_app.compHeight;
     if (w <= 4 || h <= 4 || g_app.compBGRA.size() != static_cast<size_t>(w) * static_cast<size_t>(h) * 4) {
@@ -1829,22 +1966,27 @@ static void ApplySelectedPartOverlayToCompBGRA() {
     }
     if (!EnsurePickIdBuffer(w, h)) return;
 
-    const int target = g_app.selectedPartIdx;
+    auto isSelAt = [&](size_t pIdx) -> bool {
+        int id = g_app.pickIdBuf[pIdx];
+        return (id >= 0 && id < nParts && selMask[static_cast<size_t>(id)] != 0);
+    };
+
     for (int y = 0; y < h; ++y) {
         const size_t rowBase = static_cast<size_t>(y) * static_cast<size_t>(w);
         for (int x = 0; x < w; ++x) {
             const size_t idx = rowBase + static_cast<size_t>(x);
-            if (g_app.pickIdBuf[idx] != target) continue;
+            const int pid = g_app.pickIdBuf[idx];
+            if (pid < 0 || pid >= nParts || !selMask[static_cast<size_t>(pid)]) continue;
 
-            // Detect 2px outline around the selected part for crystal-clear visual confirmation
+            // Detect 2px outline around each selected part for crisp visual confirmation
             bool isEdge = (x <= 1 || y <= 1 || x >= w - 2 || y >= h - 2);
             if (!isEdge) {
-                if (g_app.pickIdBuf[idx - 1] != target || g_app.pickIdBuf[idx + 1] != target ||
-                    g_app.pickIdBuf[idx - static_cast<size_t>(w)] != target ||
-                    g_app.pickIdBuf[idx + static_cast<size_t>(w)] != target ||
-                    g_app.pickIdBuf[idx - 2] != target || g_app.pickIdBuf[idx + 2] != target ||
-                    g_app.pickIdBuf[idx - static_cast<size_t>(w) * 2] != target ||
-                    g_app.pickIdBuf[idx + static_cast<size_t>(w) * 2] != target) {
+                if (g_app.pickIdBuf[idx - 1] != pid || g_app.pickIdBuf[idx + 1] != pid ||
+                    g_app.pickIdBuf[idx - static_cast<size_t>(w)] != pid ||
+                    g_app.pickIdBuf[idx + static_cast<size_t>(w)] != pid ||
+                    !isSelAt(idx - 2) || !isSelAt(idx + 2) ||
+                    !isSelAt(idx - static_cast<size_t>(w) * 2) ||
+                    !isSelAt(idx + static_cast<size_t>(w) * 2)) {
                     isEdge = true;
                 }
             }
@@ -1877,14 +2019,19 @@ static void UpdateCompositeView();
 
 static void RecompositeFromCache(const std::wstring& doneLabel = L"") {
     if (g_app.compWidth <= 0 || g_app.compHeight <= 0 ||
+        g_app.cachedRenderW <= 0 || g_app.cachedRenderH <= 0 ||
         g_app.cachedBeautyRGB.empty() || g_app.cachedObjMask.empty()) {
         UpdateCompositeView();
         return;
     }
 
+    const int rw = g_app.cachedRenderW;
+    const int rh = g_app.cachedRenderH;
+    const float ssF = static_cast<float>(std::max(1, g_app.cachedSS));
+
     if (g_app.cachedOuterDist.empty()) {
         ComputeOuterSilhouetteData(
-            g_app.compWidth, g_app.compHeight,
+            rw, rh,
             g_app.cachedObjMask,
             g_app.cachedOuterDist, g_app.cachedOuterNearest, g_app.cachedOuterSeeds);
         g_app.cachedOuterWeightValid = false;
@@ -1892,7 +2039,7 @@ static void RecompositeFromCache(const std::wstring& doneLabel = L"") {
 
     if (!g_app.cachedOuterWeightValid || g_app.cachedOuterWeightStyle != g_app.outerStyle) {
         ComputeOuterStyleWeights(
-            g_app.compWidth, g_app.compHeight,
+            rw, rh,
             g_app.cachedObjMask, g_app.cachedDepth01, g_app.cachedHasValidDepth,
             g_app.cachedOuterSeeds, g_app.outerStyle,
             g_app.cachedOuterWeight);
@@ -1902,29 +2049,48 @@ static void RecompositeFromCache(const std::wstring& doneLabel = L"") {
 
     if (g_app.enableInternalSil && !g_app.cachedIntSilComputed) {
         ComputeInternalSilhouettesEDT(
-            g_app.compWidth, g_app.compHeight,
+            rw, rh,
             g_app.cachedObjMask, g_app.cachedDepth01, g_app.cachedNormalZ, g_app.cachedHasValidDepth,
             g_app.cachedIntSilDist, g_app.cachedIntSilNearest);
         g_app.cachedIntSilComputed = true;
     }
 
-    if (!g_app.cachedUsedColorOrShade && g_app.cachedInnerDist.empty()) {
-        ComputeInnerLinesEDT(
-            g_app.compWidth, g_app.compHeight,
-            g_app.cachedInnerInk, g_app.cachedInnerDist);
+    // Only compute inner EDT lazily if user drags inner slider wider than the native GPU capture
+    if (!g_app.cachedUsedColorOrShade &&
+        g_app.innerWidth > g_app.cachedCapturedInnerW + 0.12f &&
+        g_app.cachedInnerDist.empty()) {
+        ComputeInnerLinesEDT(rw, rh, g_app.cachedInnerInk, g_app.cachedInnerDist);
     }
 
-    CompositeLineArtBGRA(
-        g_app.compWidth, g_app.compHeight,
-        g_app.cachedUsedColorOrShade,
-        g_app.cachedBeautyRGB,
-        g_app.cachedInnerInk, g_app.cachedInnerDist,
-        g_app.cachedObjMask,
-        g_app.cachedOuterDist, g_app.cachedOuterNearest, g_app.cachedOuterWeight,
-        g_app.enableInternalSil, g_app.cachedIntSilDist,
-        g_app.outerWidth, g_app.innerWidth, false, g_app.compBGRA);
+    if (g_app.cachedSS == 2 && rw == g_app.compWidth * 2 && rh == g_app.compHeight * 2) {
+        std::vector<uint8_t> hiBGRA;
+        CompositeLineArtBGRA(
+            rw, rh,
+            g_app.cachedUsedColorOrShade,
+            g_app.cachedBeautyRGB,
+            g_app.cachedInnerInk, g_app.cachedInnerDist,
+            g_app.cachedObjMask,
+            g_app.cachedOuterDist, g_app.cachedOuterNearest, g_app.cachedOuterWeight,
+            g_app.enableInternalSil, g_app.cachedIntSilDist,
+            g_app.outerWidth * ssF, g_app.innerWidth * ssF,
+            g_app.cachedCapturedInnerW * ssF,
+            false, hiBGRA);
+        DownsampleBGRA2x(g_app.compWidth, g_app.compHeight, hiBGRA, g_app.compBGRA);
+    } else {
+        CompositeLineArtBGRA(
+            rw, rh,
+            g_app.cachedUsedColorOrShade,
+            g_app.cachedBeautyRGB,
+            g_app.cachedInnerInk, g_app.cachedInnerDist,
+            g_app.cachedObjMask,
+            g_app.cachedOuterDist, g_app.cachedOuterNearest, g_app.cachedOuterWeight,
+            g_app.enableInternalSil, g_app.cachedIntSilDist,
+            g_app.outerWidth, g_app.innerWidth,
+            g_app.cachedCapturedInnerW,
+            false, g_app.compBGRA);
+    }
 
-    // Viewport-only warm orange highlight for the currently selected 3D part (never baked into PNG/Copy!)
+    // Viewport-only warm orange highlight for all selected 3D parts (never baked into PNG/Copy!)
     ApplySelectedPartOverlayToCompBGRA();
 
     g_app.hasComposite = true;
@@ -1953,19 +2119,38 @@ static void UpdateCompositeView() {
 
     g_app.pickBufferValid = false;
 
+    // 2x2 SSAA (+ 4x MSAA = 16x effective anti-aliasing!) for razor-sharp, silky-smooth line art
+    int ss = (w <= 1700 && h <= 1200) ? 2 : 1;
+    int rw = w * ss;
+    int rh = h * ss;
+
     auto t0 = std::chrono::steady_clock::now();
     if (!g_app.isLoading.load()) {
-        SetStatusBadge(true, L"正在運算透視輪廓...", true);
+        SetStatusBadge(true, L"正在運算高畫質輪廓...", true);
     }
 
     bool captured = false;
     bool safeOk = SafeInvoke([&]() {
         captured = CaptureBeautyAndDepthNormal(
-            w, h,
+            rw, rh, static_cast<float>(ss),
             g_app.cachedBeautyRGB, g_app.cachedInnerInk,
             g_app.cachedObjMask, g_app.cachedDepth01, g_app.cachedNormalZ,
             g_app.cachedHasValidDepth);
     });
+
+    // Safe 1x fallback if VRAM is tight on an unusually huge viewport
+    if ((!safeOk || !captured) && ss == 2) {
+        ss = 1;
+        rw = w;
+        rh = h;
+        safeOk = SafeInvoke([&]() {
+            captured = CaptureBeautyAndDepthNormal(
+                rw, rh, 1.0f,
+                g_app.cachedBeautyRGB, g_app.cachedInnerInk,
+                g_app.cachedObjMask, g_app.cachedDepth01, g_app.cachedNormalZ,
+                g_app.cachedHasValidDepth);
+        });
+    }
 
     if (!safeOk || !captured) {
         HideCompositeOverlay();
@@ -1980,6 +2165,10 @@ static void UpdateCompositeView() {
 
     g_app.compWidth = w;
     g_app.compHeight = h;
+    g_app.cachedRenderW = rw;
+    g_app.cachedRenderH = rh;
+    g_app.cachedSS = ss;
+    g_app.cachedCapturedInnerW = std::max(0.85f, g_app.innerWidth);
     g_app.cachedUsedColorOrShade = (g_app.showStepColors || g_app.enableShading);
     g_app.cachedOuterDist.clear();
     g_app.cachedOuterWeightValid = false;
@@ -1994,7 +2183,7 @@ static void UpdateCompositeView() {
     long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
     if (!g_app.isLoading.load()) {
         std::wostringstream oss;
-        oss << L"已完成｜輪廓更新 (" << ms << L" ms)";
+        oss << L"已完成｜高畫質輪廓 (" << ms << L" ms)";
         SetStatusBadge(false, oss.str(), true);
     }
 }
@@ -2029,9 +2218,9 @@ static void ConfigureAspectSurface(const Handle(Graphic3d_AspectFillArea3d)& asp
     // Auto back-face culling: culls interior backfaces on closed solids to stop thin-wall bleed-through,
     // while keeping open surface sheets double-sided automatically!
     asp->SetFaceCulling(Graphic3d_TypeOfBackfacingModel_Auto);
-    // Tight CAD polygon offset (1.0, 1.0): prevents front edges from z-fighting without pushing outer
-    // thin-walled shells behind inner ribs/walls when zoomed out!
-    asp->SetPolygonOffsets(Aspect_POM_Fill, 1.0f, 1.0f);
+    // Goldilocks CAD polygon offset (1.6, 4.0): units=4.0 (~0.0002mm) completely eliminates dashed
+    // edge z-fighting on zoomed-in flat/curved faces, while factor=1.6 keeps thin walls from bleeding!
+    asp->SetPolygonOffsets(Aspect_POM_Fill, 1.6f, 4.0f);
     if (shaded) {
         Graphic3d_MaterialAspect mat(Graphic3d_NameOfMaterial_Plastered);
         mat.SetColor(col);
@@ -2055,7 +2244,7 @@ static void ApplyShapeAppearance(bool recomputeGeometry, bool updateComposite) {
         const Quantity_Color& baseSurfCol = g_app.enableShading ? clayWhite : whiteCol;
 
         const bool colorOrShade = (g_app.showStepColors || g_app.enableShading);
-        const float glLineW = colorOrShade ? std::max(0.5f, g_app.innerWidth) : 1.0f;
+        const float glLineW = std::max(0.85f, g_app.innerWidth);
         const bool drawBRepEdges = (!colorOrShade) || (g_app.innerWidth > 0.05f);
 
         Handle(Prs3d_Drawer) drawer = g_app.coloredShape->Attributes();
@@ -2290,7 +2479,7 @@ static void DisplayShape(
         g_app.fullShape = shape;
         g_app.stepColors = colors;
         g_app.parts = parts;
-        g_app.selectedPartIdx = -1;
+        ClearSelectedParts();
         g_app.partsScrollY = 0.0f;
         g_app.partsHoverRow = -1;
         g_app.modelCenter = center;
@@ -3114,8 +3303,9 @@ static void SaveScreenshotDialog() {
     bool okSave = false;
     std::wstring expErr;
     bool safeOk = SafeInvoke([&]() {
+        const float nativeInnerW = std::max(0.85f, g_app.innerWidth);
         okCap = CaptureBeautyAndDepthNormal(
-            expW, expH, expBeauty, expInnerInk, expObjMask, expDepth, expNormZ, expHasDepth);
+            expW, expH, scale, expBeauty, expInnerInk, expObjMask, expDepth, expNormZ, expHasDepth);
         if (!okCap) return;
 
         std::vector<float> expOuterDist, expOuterWeight, expIntSilDist, expInnerDist;
@@ -3125,9 +3315,6 @@ static void SaveScreenshotDialog() {
         ComputeOuterStyleWeights(expW, expH, expObjMask, expDepth, expHasDepth, expOuterSeeds, g_app.outerStyle, expOuterWeight);
         if (g_app.enableInternalSil) {
             ComputeInternalSilhouettesEDT(expW, expH, expObjMask, expDepth, expNormZ, expHasDepth, expIntSilDist, expIntSilNearest);
-        }
-        if (!useColorOrShade) {
-            ComputeInnerLinesEDT(expW, expH, expInnerInk, expInnerDist);
         }
 
         std::vector<uint8_t> expBGRA;
@@ -3139,6 +3326,7 @@ static void SaveScreenshotDialog() {
             expOuterDist, expOuterNearest, expOuterWeight,
             g_app.enableInternalSil, expIntSilDist,
             g_app.outerWidth * scale, g_app.innerWidth * scale,
+            nativeInnerW * scale,
             g_app.transparentExport, expBGRA);
 
         okSave = SaveBGRAtoPNG(filename, expW, expH, expBGRA.data());
@@ -3191,18 +3379,49 @@ static void CopyCurrentViewToClipboard() {
     std::wstring err;
 
     bool safeOk = SafeInvoke([&]() {
-        // Fast path: reuse cached viewport buffers when 1x resolution is selected
+        // Fast path 1: 1x copy reuses our already-supersampled 2x2 SSAA buffers (clean, no selection tint!)
         if (!g_app.highResExport && g_app.hasComposite &&
             !g_app.cachedBeautyRGB.empty() && !g_app.cachedObjMask.empty() &&
-            g_app.compWidth > 0 && g_app.compHeight > 0)
+            g_app.compWidth > 0 && g_app.compHeight > 0 &&
+            g_app.cachedRenderW > 0 && g_app.cachedRenderH > 0)
         {
             copyW = g_app.compWidth;
             copyH = g_app.compHeight;
-            if (!g_app.transparentExport && g_app.selectedPartIdx < 0 && !g_app.compBGRA.empty()) {
+            if (!g_app.transparentExport && g_app.selectedParts.empty() && !g_app.compBGRA.empty()) {
                 okCopy = CopyBGRAtoClipboardForPPT(g_app.hwndMain, copyW, copyH, g_app.compBGRA.data());
                 return;
             }
-            std::vector<uint8_t> cleanBGRA;
+            const float ssF = static_cast<float>(std::max(1, g_app.cachedSS));
+            std::vector<uint8_t> hiBGRA, cleanBGRA;
+            CompositeLineArtBGRA(
+                g_app.cachedRenderW, g_app.cachedRenderH,
+                g_app.cachedUsedColorOrShade,
+                g_app.cachedBeautyRGB,
+                g_app.cachedInnerInk, g_app.cachedInnerDist,
+                g_app.cachedObjMask,
+                g_app.cachedOuterDist, g_app.cachedOuterNearest, g_app.cachedOuterWeight,
+                g_app.enableInternalSil, g_app.cachedIntSilDist,
+                g_app.outerWidth * ssF, g_app.innerWidth * ssF,
+                g_app.cachedCapturedInnerW * ssF,
+                g_app.transparentExport, hiBGRA);
+            if (g_app.cachedSS == 2 && g_app.cachedRenderW == copyW * 2 && g_app.cachedRenderH == copyH * 2) {
+                DownsampleBGRA2x(copyW, copyH, hiBGRA, cleanBGRA);
+                okCopy = CopyBGRAtoClipboardForPPT(g_app.hwndMain, copyW, copyH, cleanBGRA.data());
+            } else {
+                okCopy = CopyBGRAtoClipboardForPPT(g_app.hwndMain, copyW, copyH, hiBGRA.data());
+            }
+            return;
+        }
+
+        // Fast path 2: 2x high-res copy can directly reuse the cached 2x buffers if already rendered at 2x!
+        if (g_app.highResExport && g_app.hasComposite && g_app.cachedSS == 2 &&
+            !g_app.cachedBeautyRGB.empty() && !g_app.cachedObjMask.empty() &&
+            g_app.cachedRenderW > 0 && g_app.cachedRenderH > 0 &&
+            std::fabs(g_app.innerWidth - g_app.cachedCapturedInnerW) < 0.08f)
+        {
+            copyW = g_app.cachedRenderW;
+            copyH = g_app.cachedRenderH;
+            std::vector<uint8_t> hiBGRA;
             CompositeLineArtBGRA(
                 copyW, copyH,
                 g_app.cachedUsedColorOrShade,
@@ -3211,27 +3430,29 @@ static void CopyCurrentViewToClipboard() {
                 g_app.cachedObjMask,
                 g_app.cachedOuterDist, g_app.cachedOuterNearest, g_app.cachedOuterWeight,
                 g_app.enableInternalSil, g_app.cachedIntSilDist,
-                g_app.outerWidth, g_app.innerWidth,
-                g_app.transparentExport, cleanBGRA);
-            okCopy = CopyBGRAtoClipboardForPPT(g_app.hwndMain, copyW, copyH, cleanBGRA.data());
+                g_app.outerWidth * 2.0f, g_app.innerWidth * 2.0f,
+                g_app.cachedCapturedInnerW * 2.0f,
+                g_app.transparentExport, hiBGRA);
+            okCopy = CopyBGRAtoClipboardForPPT(g_app.hwndMain, copyW, copyH, hiBGRA.data());
             return;
         }
 
-        // High-res path (up to 2560px for crisp pasting!)
+        // High-res native GPU render path (up to 3200px for razor-sharp pasting!)
         float scale = g_app.highResExport ? 2.0f : 1.0f;
-        if (baseW * scale > 2560.0f) scale = 2560.0f / static_cast<float>(baseW);
-        if (baseH * scale > 2560.0f) scale = std::min(scale, 2560.0f / static_cast<float>(baseH));
+        if (baseW * scale > 3200.0f) scale = 3200.0f / static_cast<float>(baseW);
+        if (baseH * scale > 3200.0f) scale = std::min(scale, 3200.0f / static_cast<float>(baseH));
         scale = std::max(1.0f, scale);
         copyW = static_cast<int>(std::lround(baseW * scale));
         copyH = static_cast<int>(std::lround(baseH * scale));
 
         const bool useColorOrShade = (g_app.showStepColors || g_app.enableShading);
+        const float nativeInnerW = std::max(0.85f, g_app.innerWidth);
         std::vector<uint8_t> expBeauty, expObjMask, expBGRA;
         std::vector<float> expInnerInk, expDepth, expNormZ;
         bool expHasDepth = false;
 
         if (!CaptureBeautyAndDepthNormal(
-                copyW, copyH, expBeauty, expInnerInk, expObjMask, expDepth, expNormZ, expHasDepth)) {
+                copyW, copyH, scale, expBeauty, expInnerInk, expObjMask, expDepth, expNormZ, expHasDepth)) {
             return;
         }
 
@@ -3243,9 +3464,6 @@ static void CopyCurrentViewToClipboard() {
         if (g_app.enableInternalSil) {
             ComputeInternalSilhouettesEDT(copyW, copyH, expObjMask, expDepth, expNormZ, expHasDepth, expIntSilDist, expIntSilNearest);
         }
-        if (!useColorOrShade) {
-            ComputeInnerLinesEDT(copyW, copyH, expInnerInk, expInnerDist);
-        }
 
         CompositeLineArtBGRA(
             copyW, copyH,
@@ -3255,6 +3473,7 @@ static void CopyCurrentViewToClipboard() {
             expOuterDist, expOuterNearest, expOuterWeight,
             g_app.enableInternalSil, expIntSilDist,
             g_app.outerWidth * scale, g_app.innerWidth * scale,
+            nativeInnerW * scale,
             g_app.transparentExport, expBGRA);
 
         okCopy = CopyBGRAtoClipboardForPPT(g_app.hwndMain, copyW, copyH, expBGRA.data());
@@ -3972,7 +4191,12 @@ static void UpdateSliderFromMouseX(UiItemId sliderId, float mx, bool isRelease =
                 g_app.innerWidth = newVal;
             }
             if (!g_app.cachedUsedColorOrShade) {
-                if (changed || isRelease) {
+                if (isRelease && g_app.innerWidth > 0.05f &&
+                    std::fabs(std::max(0.85f, g_app.innerWidth) - g_app.cachedCapturedInnerW) > 0.05f) {
+                    UpdateCompositeView();
+                    SetStatusBadge(false, L"已套用｜內線 " + FormatFloat1(g_app.innerWidth) + L" px", true);
+                    RepaintPanelNow();
+                } else if (changed || isRelease) {
                     RecompositeFromCache(L"已套用｜內線 " + FormatFloat1(g_app.innerWidth) + L" px");
                     RepaintPanelNow();
                 }
@@ -4755,9 +4979,8 @@ static void ComputePartsPanelLayout(int w, int h) {
 
     float listTop = actY + Sf(34.0f);
 
-    // Selected-part quick action banner when a part is picked in 3D or from the list
-    const bool hasSel = (g_app.selectedPartIdx >= 0 &&
-                         g_app.selectedPartIdx < static_cast<int>(g_app.parts.size()));
+    // Selected-part(s) quick action banner when 1 or more parts are picked
+    const bool hasSel = !g_app.selectedParts.empty() && !g_app.parts.empty();
     if (hasSel) {
         const float selH = Sf(60.0f);
         P.selCard = {pad, listTop, cw, selH};
@@ -4804,29 +5027,43 @@ static void ScrollPartsListToRow(int rowIdx) {
 static void HandleViewportPartLeftClick(int x, int y) {
     if (g_app.isLoading.load() || g_app.parts.empty()) return;
 
+    const bool ctrlDown = (GetKeyState(VK_CONTROL) < 0);
     int hit = PickPartAtViewportPoint(x, y);
     if (hit >= 0 && hit < static_cast<int>(g_app.parts.size())) {
-        g_app.selectedPartIdx = hit;
+        if (ctrlDown) {
+            TogglePartSelection(hit);
+        } else {
+            SetSingleSelectedPart(hit);
+        }
+
         const bool wasOpen = g_app.showPartsPanel;
-        if (!wasOpen) {
+        if (!wasOpen && !g_app.selectedParts.empty()) {
             g_app.showPartsPanel = true;
             LayoutMainChildWindows();
         }
-        ScrollPartsListToRow(hit);
+        if (g_app.primarySelectedPart >= 0) {
+            ScrollPartsListToRow(g_app.primarySelectedPart);
+        }
         RepaintTopBarNow();
         RepaintPartsPanelNow();
 
         std::wostringstream oss;
-        oss << L"已定位零件：" << g_app.parts[static_cast<size_t>(hit)].name;
+        if (g_app.selectedParts.empty()) {
+            oss << L"已取消選取零件";
+        } else if (g_app.selectedParts.size() == 1) {
+            oss << L"已定位零件：" << g_app.parts[static_cast<size_t>(g_app.selectedParts[0])].name
+                << L"（按住 Ctrl 可多選）";
+        } else {
+            oss << L"已多選 " << g_app.selectedParts.size() << L" 個零件（可一鍵隱藏或獨顯）";
+        }
         SetStatusBadge(false, oss.str(), true);
 
-        if (wasOpen) {
-            // Instant 20ms orange highlight update without resizing the 3D view!
+        if (wasOpen || g_app.selectedParts.empty()) {
             RecompositeFromCache();
         }
-    } else if (g_app.selectedPartIdx >= 0) {
-        // Clicked empty canvas -> clear selection highlight cleanly
-        g_app.selectedPartIdx = -1;
+    } else if (!ctrlDown && !g_app.selectedParts.empty()) {
+        // Clicked empty canvas without Ctrl -> clear selection highlight cleanly
+        ClearSelectedParts();
         RepaintPartsPanelNow();
         RecompositeFromCache(L"已取消選取零件");
     }
@@ -4842,26 +5079,56 @@ static void HandleViewportPartRightClick(int x, int y) {
     HMENU hMenu = CreatePopupMenu();
     if (!hMenu) return;
 
-    constexpr UINT CMD_LOCATE   = 101;
-    constexpr UINT CMD_HIDE     = 102;
-    constexpr UINT CMD_ISOLATE  = 103;
-    constexpr UINT CMD_SHOW_ALL = 104;
+    constexpr UINT CMD_LOCATE    = 101;
+    constexpr UINT CMD_HIDE      = 102;
+    constexpr UINT CMD_ISOLATE   = 103;
+    constexpr UINT CMD_CLEAR_SEL = 104;
+    constexpr UINT CMD_SHOW_ALL  = 105;
 
     if (hit >= 0 && hit < static_cast<int>(g_app.parts.size())) {
-        g_app.selectedPartIdx = hit;
+        // Preserve multi-selection when right-clicking one of the already selected parts!
+        if (!IsPartSelected(hit)) {
+            if (GetKeyState(VK_CONTROL) < 0) {
+                TogglePartSelection(hit);
+            } else {
+                SetSingleSelectedPart(hit);
+            }
+        }
         if (g_app.showPartsPanel) {
             ScrollPartsListToRow(hit);
             RepaintPartsPanelNow();
         }
         RecompositeFromCache();
 
-        const std::wstring& nm = g_app.parts[static_cast<size_t>(hit)].name;
-        AppendMenuW(hMenu, MF_STRING, CMD_LOCATE,  (L"在零件清單中定位：" + nm).c_str());
+        const size_t selN = g_app.selectedParts.size();
+        if (selN > 1) {
+            std::wostringstream sHide, sIso;
+            sHide << L"隱藏已選取的 " << selN << L" 個零件";
+            sIso  << L"獨顯已選取的 " << selN << L" 個零件（並自動置中）";
+            AppendMenuW(hMenu, MF_STRING, CMD_HIDE,      sHide.str().c_str());
+            AppendMenuW(hMenu, MF_STRING, CMD_ISOLATE,   sIso.str().c_str());
+            AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(hMenu, MF_STRING, CMD_CLEAR_SEL, L"取消全部選取");
+            AppendMenuW(hMenu, MF_STRING, CMD_SHOW_ALL,  L"顯示全部零件");
+        } else {
+            const std::wstring& nm = g_app.parts[static_cast<size_t>(hit)].name;
+            AppendMenuW(hMenu, MF_STRING, CMD_LOCATE,    (L"在零件清單中定位：" + nm).c_str());
+            AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(hMenu, MF_STRING, CMD_HIDE,      L"隱藏此零件");
+            AppendMenuW(hMenu, MF_STRING, CMD_ISOLATE,   L"獨顯此零件（並自動置中）");
+            AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(hMenu, MF_STRING, CMD_SHOW_ALL,  L"顯示全部零件");
+        }
+    } else if (!g_app.selectedParts.empty()) {
+        const size_t selN = g_app.selectedParts.size();
+        std::wostringstream sHide, sIso;
+        sHide << L"隱藏已選取的 " << selN << L" 個零件";
+        sIso  << L"獨顯已選取的 " << selN << L" 個零件";
+        AppendMenuW(hMenu, MF_STRING, CMD_HIDE,      sHide.str().c_str());
+        AppendMenuW(hMenu, MF_STRING, CMD_ISOLATE,   sIso.str().c_str());
         AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(hMenu, MF_STRING, CMD_HIDE,    L"隱藏此零件");
-        AppendMenuW(hMenu, MF_STRING, CMD_ISOLATE, L"獨顯此零件（並自動置中）");
-        AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(hMenu, MF_STRING, CMD_SHOW_ALL, L"顯示全部零件");
+        AppendMenuW(hMenu, MF_STRING, CMD_CLEAR_SEL, L"取消全部選取");
+        AppendMenuW(hMenu, MF_STRING, CMD_SHOW_ALL,  L"顯示全部零件");
     } else {
         AppendMenuW(hMenu, MF_STRING, CMD_SHOW_ALL, L"顯示全部零件");
     }
@@ -4870,7 +5137,6 @@ static void HandleViewportPartRightClick(int x, int y) {
     DestroyMenu(hMenu);
 
     if (cmd == CMD_LOCATE && hit >= 0) {
-        g_app.selectedPartIdx = hit;
         if (!g_app.showPartsPanel) {
             g_app.showPartsPanel = true;
             LayoutMainChildWindows();
@@ -4878,22 +5144,32 @@ static void HandleViewportPartRightClick(int x, int y) {
         ScrollPartsListToRow(hit);
         RepaintTopBarNow();
         RepaintPartsPanelNow();
-    } else if (cmd == CMD_HIDE && hit >= 0) {
-        g_app.parts[static_cast<size_t>(hit)].visible = false;
-        g_app.selectedPartIdx = hit;
-        if (g_app.showPartsPanel) ScrollPartsListToRow(hit);
+    } else if (cmd == CMD_HIDE && !g_app.selectedParts.empty()) {
+        for (int idx : g_app.selectedParts) {
+            if (idx >= 0 && idx < static_cast<int>(g_app.parts.size())) {
+                g_app.parts[static_cast<size_t>(idx)].visible = false;
+            }
+        }
+        if (g_app.showPartsPanel && g_app.primarySelectedPart >= 0) {
+            ScrollPartsListToRow(g_app.primarySelectedPart);
+        }
         RepaintTopBarNow();
         RepaintPartsPanelNow();
         SchedulePartsVisibilityApply(false);
-    } else if (cmd == CMD_ISOLATE && hit >= 0) {
+    } else if (cmd == CMD_ISOLATE && !g_app.selectedParts.empty()) {
         for (int i = 0; i < static_cast<int>(g_app.parts.size()); ++i) {
-            g_app.parts[static_cast<size_t>(i)].visible = (i == hit);
+            g_app.parts[static_cast<size_t>(i)].visible = IsPartSelected(i);
         }
-        g_app.selectedPartIdx = hit;
-        if (g_app.showPartsPanel) ScrollPartsListToRow(hit);
+        if (g_app.showPartsPanel && g_app.primarySelectedPart >= 0) {
+            ScrollPartsListToRow(g_app.primarySelectedPart);
+        }
         RepaintTopBarNow();
         RepaintPartsPanelNow();
         SchedulePartsVisibilityApply(true);
+    } else if (cmd == CMD_CLEAR_SEL) {
+        ClearSelectedParts();
+        RepaintPartsPanelNow();
+        RecompositeFromCache(L"已取消選取零件");
     } else if (cmd == CMD_SHOW_ALL) {
         for (auto& p : g_app.parts) p.visible = true;
         RepaintTopBarNow();
@@ -5020,16 +5296,26 @@ static void PaintPartsPanel(HWND hwnd, HDC hdc) {
                        haHov ? kColDark : kColCardBorder,
                        haHov ? kColWhite : kColDark, !haHov);
 
-        // Selected-part quick action card (appears immediately when user clicks a 3D part or list row!)
-        if (g_app.selectedPartIdx >= 0 && g_app.selectedPartIdx < totalP && P.selCard.h > 1.0f) {
-            const auto& sp = g_app.parts[static_cast<size_t>(g_app.selectedPartIdx)];
+        // Selected-part(s) quick action card (supports both single and Ctrl multi-selection!)
+        if (!g_app.selectedParts.empty() && totalP > 0 && P.selCard.h > 1.0f) {
             FillRoundRect(g, P.selCard, Sf(11.0f), kColOrangeSoft);
             DrawRoundRectBorder(g, P.selCard, Sf(11.0f), kColOrange, 1.3f);
 
-            // Orange dot + selected part name
+            const size_t selN = g_app.selectedParts.size();
+            const int visSelN = CountVisibleSelectedParts();
+            std::wstring bannerTitle;
+            if (selN == 1 && g_app.selectedParts[0] >= 0 && g_app.selectedParts[0] < totalP) {
+                bannerTitle = g_app.parts[static_cast<size_t>(g_app.selectedParts[0])].name;
+            } else {
+                std::wostringstream sTitle;
+                sTitle << L"已選取 " << selN << L" 個零件";
+                bannerTitle = sTitle.str();
+            }
+
+            // Orange dot + selected part name / count
             Gdiplus::SolidBrush dotBr(kColOrange);
             g.FillEllipse(&dotBr, P.selCard.x + Sf(9.0f), P.selCard.y + Sf(11.0f), Sf(7.0f), Sf(7.0f));
-            g.DrawString(sp.name.c_str(), -1, &fRow,
+            g.DrawString(bannerTitle.c_str(), -1, &fRow,
                          Gdiplus::RectF(P.selCard.x + Sf(20.0f), P.selCard.y + Sf(4.0f),
                                         P.selCard.w - Sf(46.0f), Sf(21.0f)),
                          &sfLeft, &orangeTxtBr);
@@ -5040,15 +5326,25 @@ static void PaintPartsPanel(HWND hwnd, HDC hdc) {
                            clrHov ? kColOrange : kColCardBg,
                            kColOrange, clrHov ? kColWhite : kColOrangeText, !clrHov);
 
-            // Quick Hide/Show & Isolate buttons
+            // Quick Hide/Show & Isolate buttons (works on 1 or all N selected parts!)
             bool tvHov = (g_app.partsActionHover == PartsActionId::SelToggleVis);
             bool siHov = (g_app.partsActionHover == PartsActionId::SelIsolate);
-            const wchar_t* tvLbl = sp.visible ? L"隱藏此零件" : L"顯示此零件";
+            std::wstring tvLbl, isoLbl;
+            if (selN == 1) {
+                tvLbl = (visSelN > 0) ? L"隱藏此零件" : L"顯示此零件";
+                isoLbl = L"獨顯此零件";
+            } else {
+                std::wostringstream sTv, sIso;
+                sTv  << ((visSelN > 0) ? L"隱藏選取 (" : L"顯示選取 (") << selN << L")";
+                sIso << L"獨顯選取 (" << selN << L")";
+                tvLbl = sTv.str();
+                isoLbl = sIso.str();
+            }
             DrawPillButton(g, P.btnSelToggleVis, tvLbl, fMini,
                            tvHov ? kColDark : kColCardBg,
                            tvHov ? kColDark : kColOrange,
                            tvHov ? kColWhite : kColDark, !tvHov);
-            DrawPillButton(g, P.btnSelIsolate, L"獨顯此零件", fMini,
+            DrawPillButton(g, P.btnSelIsolate, isoLbl, fMini,
                            siHov ? kColOrangeHover : kColOrange,
                            kColOrange, kColWhite, false);
         }
@@ -5076,7 +5372,7 @@ static void PaintPartsPanel(HWND hwnd, HDC hdc) {
                 const auto& part = g_app.parts[static_cast<size_t>(i)];
                 const float ry = P.listRect.y + Sf(4.0f) + static_cast<float>(i) * P.rowHeight - g_app.partsScrollY;
                 const bool hov = (i == g_app.partsHoverRow);
-                const bool sel = (i == g_app.selectedPartIdx);
+                const bool sel = IsPartSelected(i);
                 const bool isIsolated = (visP == 1 && part.visible);
 
                 if (sel) {
@@ -5225,30 +5521,34 @@ static LRESULT CALLBACK PartsPanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
                 RepaintTopBarNow();
                 SchedulePartsVisibilityApply(false);
             } else if (act == PartsActionId::SelClear) {
-                g_app.selectedPartIdx = -1;
+                ClearSelectedParts();
                 InvalidateRect(hwnd, nullptr, FALSE);
-                RecompositeFromCache();
-            } else if (act == PartsActionId::SelToggleVis &&
-                       g_app.selectedPartIdx >= 0 &&
-                       g_app.selectedPartIdx < static_cast<int>(g_app.parts.size())) {
-                auto& sp = g_app.parts[static_cast<size_t>(g_app.selectedPartIdx)];
-                sp.visible = !sp.visible;
+                RecompositeFromCache(L"已取消選取零件");
+            } else if (act == PartsActionId::SelToggleVis && !g_app.selectedParts.empty()) {
+                // If any selected part is visible -> hide all selected; otherwise show all selected
+                const bool targetVis = (CountVisibleSelectedParts() == 0);
+                const int n = static_cast<int>(g_app.parts.size());
+                for (int idx : g_app.selectedParts) {
+                    if (idx >= 0 && idx < n) {
+                        g_app.parts[static_cast<size_t>(idx)].visible = targetVis;
+                    }
+                }
                 InvalidateRect(hwnd, nullptr, FALSE);
                 RepaintTopBarNow();
                 SchedulePartsVisibilityApply(false);
-            } else if (act == PartsActionId::SelIsolate &&
-                       g_app.selectedPartIdx >= 0 &&
-                       g_app.selectedPartIdx < static_cast<int>(g_app.parts.size())) {
+            } else if (act == PartsActionId::SelIsolate && !g_app.selectedParts.empty()) {
                 for (int i = 0; i < static_cast<int>(g_app.parts.size()); ++i) {
-                    g_app.parts[static_cast<size_t>(i)].visible = (i == g_app.selectedPartIdx);
+                    g_app.parts[static_cast<size_t>(i)].visible = IsPartSelected(i);
                 }
                 InvalidateRect(hwnd, nullptr, FALSE);
                 RepaintTopBarNow();
                 SchedulePartsVisibilityApply(true);
             } else if (row >= 0 && row < static_cast<int>(g_app.parts.size())) {
+                const bool ctrlDown = (GetKeyState(VK_CONTROL) < 0);
+                const bool shiftDown = (GetKeyState(VK_SHIFT) < 0);
                 if (iso) {
                     // Isolate this single part and auto-zoom right to it!
-                    g_app.selectedPartIdx = row;
+                    SetSingleSelectedPart(row);
                     for (int i = 0; i < static_cast<int>(g_app.parts.size()); ++i) {
                         g_app.parts[static_cast<size_t>(i)].visible = (i == row);
                     }
@@ -5257,17 +5557,32 @@ static LRESULT CALLBACK PartsPanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
                     SchedulePartsVisibilityApply(true);
                 } else if (cb) {
                     // Clicking checkbox directly toggles show/hide
-                    g_app.selectedPartIdx = row;
+                    if (!IsPartSelected(row)) {
+                        SetSingleSelectedPart(row);
+                    }
                     g_app.parts[static_cast<size_t>(row)].visible = !g_app.parts[static_cast<size_t>(row)].visible;
                     InvalidateRect(hwnd, nullptr, FALSE);
                     RepaintTopBarNow();
                     SchedulePartsVisibilityApply(false);
                 } else {
-                    // Clicking part name selects & highlights it in warm orange in the 3D viewport!
-                    g_app.selectedPartIdx = row;
+                    // Clicking part name: supports normal select, Ctrl multi-select, and Shift range-select!
+                    if (ctrlDown) {
+                        TogglePartSelection(row);
+                    } else if (shiftDown && g_app.primarySelectedPart >= 0) {
+                        SelectPartsRange(g_app.primarySelectedPart, row);
+                    } else {
+                        SetSingleSelectedPart(row);
+                    }
                     InvalidateRect(hwnd, nullptr, FALSE);
                     std::wostringstream oss;
-                    oss << L"已選取零件：" << g_app.parts[static_cast<size_t>(row)].name;
+                    if (g_app.selectedParts.empty()) {
+                        oss << L"已取消選取零件";
+                    } else if (g_app.selectedParts.size() == 1) {
+                        oss << L"已選取零件：" << g_app.parts[static_cast<size_t>(g_app.selectedParts[0])].name
+                            << L"（按住 Ctrl 可多選）";
+                    } else {
+                        oss << L"已多選 " << g_app.selectedParts.size() << L" 個零件";
+                    }
                     SetStatusBadge(false, oss.str(), true);
                     RecompositeFromCache();
                 }
@@ -5508,7 +5823,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
 
         auto& rParams = g_app.view->ChangeRenderingParams();
         rParams.NbMsaaSamples = 4;
-        rParams.LineFeather = 1.0f;
+        rParams.LineFeather = 1.25f;
         g_app.view->MustBeResized();
     }, &initErr);
 
@@ -5524,9 +5839,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         std::vector<PartEntry> demoParts;
         TopoDS_Shape demo = BuildDefaultDemoShape(demoCenter, demoColors, demoParts);
         DisplayShape(demo, demoColors, demoParts, demoCenter,
-                     L"模型：範例方塊（支援拖放 STEP 與零件點選）\n"
-                     L"左鍵點選零件｜右鍵快選隱藏／獨顯｜中鍵旋轉\n"
-                     L"Shift+中鍵平移｜滾輪縮放｜按 F 置中｜Ctrl+C 複製");
+                     L"模型：範例方塊（支援拖放 STEP 與零件管理）\n"
+                     L"左鍵點選｜Ctrl+左鍵多選｜右鍵快選隱藏／獨顯\n"
+                     L"中鍵旋轉｜Shift+中鍵平移｜滾輪縮放｜Ctrl+C 複製");
 
         // Auto-open STEP file if dropped onto ID_LineViewer.exe or passed via command line
         int argc = 0;
@@ -5545,8 +5860,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0)) {
         if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
-            if (g_app.selectedPartIdx >= 0) {
-                g_app.selectedPartIdx = -1;
+            if (!g_app.selectedParts.empty()) {
+                ClearSelectedParts();
                 RepaintPartsPanelNow();
                 RecompositeFromCache(L"已取消選取零件");
             }
