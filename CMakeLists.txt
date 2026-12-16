@@ -12,6 +12,7 @@ add_executable(ID_LineViewer_OCCT WIN32
 )
 
 target_compile_options(ID_LineViewer_OCCT PRIVATE /utf-8)
+target_link_options(ID_LineViewer_OCCT PRIVATE /STACK:16777216)
 
 target_include_directories(ID_LineViewer_OCCT PRIVATE
     ${OpenCASCADE_INCLUDE_DIR}

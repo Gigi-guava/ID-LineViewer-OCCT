@@ -75,6 +75,7 @@ using std::min;
 #include <STEPCAFControl_Reader.hxx>
 #include <STEPControl_Reader.hxx>
 #include <SelectMgr_ViewerSelector.hxx>
+#include <Standard_Failure.hxx>
 #include <NCollection_Sequence.hxx>
 #include <TCollection_AsciiString.hxx>
 #include <TDF_Label.hxx>
@@ -241,6 +242,8 @@ struct AppState {
     UiItemId pressedItem = UiItemId::None;
     UiItemId draggingSlider = UiItemId::None;
     bool trackingMouse = false;
+    float panelScrollY = 0.0f;
+    float panelMaxScroll = 0.0f;
 
     // Status feedback badge, progress bar & info text
     bool statusBusy = false;
@@ -314,6 +317,90 @@ struct AppState {
 };
 
 static AppState g_app;
+
+// -----------------------------------------------------------------------------
+// Crash Resilience: Windows SEH + OCCT Standard_Failure + C++ Exception Guards
+// -----------------------------------------------------------------------------
+
+static void WriteDiagLog(const std::string& msg) {
+    try {
+        wchar_t tmpDir[MAX_PATH] = {};
+        DWORD n = GetTempPathW(MAX_PATH, tmpDir);
+        if (n > 0 && n < MAX_PATH) {
+            std::filesystem::path logPath = std::filesystem::path(tmpDir) / L"ID_LineViewer_OCCT.log";
+            std::ofstream ofs(logPath, std::ios::app);
+            if (ofs.is_open()) {
+                ofs << msg << "\n";
+            }
+        }
+    } catch (...) {
+    }
+}
+
+static bool CallWithSEH(void (*fn)(void*), void* ctx, DWORD* outCode) {
+    __try {
+        fn(ctx);
+        if (outCode) *outCode = 0;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (outCode) *outCode = GetExceptionCode();
+        return false;
+    }
+}
+
+template <typename Fn>
+static bool SafeInvoke(Fn&& fn, std::wstring* outError = nullptr) {
+    struct Ctx {
+        Fn* func;
+        std::string cppErr;
+        bool hasCppErr = false;
+    } ctx{&fn};
+
+    auto thunk = [](void* p) {
+        auto* c = static_cast<Ctx*>(p);
+        try {
+            (*c->func)();
+        } catch (const Standard_Failure& ex) {
+            c->hasCppErr = true;
+            c->cppErr = ex.GetMessageString() ? ex.GetMessageString() : "OCCT Standard_Failure";
+        } catch (const std::exception& ex) {
+            c->hasCppErr = true;
+            c->cppErr = ex.what() ? ex.what() : "std::exception";
+        } catch (...) {
+            c->hasCppErr = true;
+            c->cppErr = "Unknown C++ exception";
+        }
+    };
+
+    DWORD sehCode = 0;
+    if (!CallWithSEH(thunk, &ctx, &sehCode)) {
+        std::ostringstream oss;
+        oss << "SEH Exception 0x" << std::hex << std::uppercase << sehCode;
+        WriteDiagLog(oss.str());
+        if (outError) {
+            std::wostringstream woss;
+            woss << L"系統保護攔截例外 (0x" << std::hex << std::uppercase << sehCode << L")";
+            *outError = woss.str();
+        }
+        return false;
+    }
+    if (ctx.hasCppErr) {
+        WriteDiagLog("C++/OCCT Exception: " + ctx.cppErr);
+        if (outError) {
+            *outError = std::wstring(ctx.cppErr.begin(), ctx.cppErr.end());
+        }
+        return false;
+    }
+    return true;
+}
+
+static LONG WINAPI AppUnhandledExceptionFilter(EXCEPTION_POINTERS* ep) {
+    std::ostringstream oss;
+    oss << "Unhandled SEH Exception code=0x" << std::hex << std::uppercase
+        << (ep && ep->ExceptionRecord ? ep->ExceptionRecord->ExceptionCode : 0);
+    WriteDiagLog(oss.str());
+    return EXCEPTION_EXECUTE_HANDLER;
+}
 
 // -----------------------------------------------------------------------------
 // Real-Time Progress Stream Buffer & OCCT Message_ProgressIndicator
@@ -1132,26 +1219,46 @@ static bool CaptureBeautyAndDepthNormal(
     outHasValidDepth = false;
 
     if (!g_app.depthShape.IsNull() && !g_app.coloredShape.IsNull()) {
-        g_app.context->Erase(g_app.coloredShape, Standard_False);
-        g_app.context->Display(g_app.depthShape, AIS_Shaded, -1, Standard_False);
-        g_app.view->SetBackgroundColor(blackBg);
-        rParams.NbMsaaSamples = 0;
-
+        bool okDN = false;
         Image_PixMap dnImg;
-        bool okDN = dnImg.InitZero(Image_Format_RGB, static_cast<size_t>(w), static_cast<size_t>(h));
-        if (okDN) {
-            dnImg.SetTopDown(true);
-            V3d_ImageDumpOptions optsDN;
-            optsDN.Width = w;
-            optsDN.Height = h;
-            optsDN.BufferType = Graphic3d_BT_RGB;
-            optsDN.ToAdjustAspect = true;
-            okDN = g_app.view->ToPixMap(dnImg, optsDN);
-        }
+        bool safeOk = SafeInvoke([&]() {
+            g_app.context->Erase(g_app.coloredShape, Standard_False);
+            g_app.context->Display(g_app.depthShape, AIS_Shaded, -1, Standard_False);
+            g_app.view->SetBackgroundColor(blackBg);
+            rParams.NbMsaaSamples = 0;
 
-        // Restore coloredShape immediately
-        g_app.context->Erase(g_app.depthShape, Standard_False);
-        g_app.context->Display(g_app.coloredShape, AIS_Shaded, 0, Standard_False);
+            okDN = dnImg.InitZero(Image_Format_RGB, static_cast<size_t>(w), static_cast<size_t>(h));
+            if (okDN) {
+                dnImg.SetTopDown(true);
+                V3d_ImageDumpOptions optsDN;
+                optsDN.Width = w;
+                optsDN.Height = h;
+                optsDN.BufferType = Graphic3d_BT_RGB;
+                optsDN.ToAdjustAspect = true;
+                okDN = g_app.view->ToPixMap(dnImg, optsDN);
+            }
+        });
+
+        // Always restore coloredShape immediately
+        SafeInvoke([&]() {
+            if (!g_app.depthShape.IsNull()) {
+                g_app.context->Erase(g_app.depthShape, Standard_False);
+            }
+            if (!g_app.coloredShape.IsNull()) {
+                g_app.context->Display(g_app.coloredShape, AIS_Shaded, 0, Standard_False);
+            }
+        });
+
+        if (!safeOk) {
+            // GPU VRAM or shader issue on huge assembly: disable depthShape and fall back cleanly
+            SafeInvoke([&]() {
+                if (!g_app.depthShape.IsNull()) {
+                    g_app.context->Remove(g_app.depthShape, Standard_False);
+                    g_app.depthShape.Nullify();
+                }
+            });
+            okDN = false;
+        }
 
         if (okDN) {
             size_t nonBlack = 0;
@@ -1177,31 +1284,33 @@ static bool CaptureBeautyAndDepthNormal(
         }
     }
 
-    // Fallback mask if shader wasn't supported on ancient hardware
+    // Fallback mask if shader wasn't supported or disabled on huge model
     if (!outHasValidDepth) {
-        Quantity_Color subtleBg(244.0 / 255.0, 249.0 / 255.0, 255.0 / 255.0, Quantity_TOC_RGB);
-        g_app.view->SetBackgroundColor(subtleBg);
-        rParams.NbMsaaSamples = 0;
-        Image_PixMap maskImg;
-        if (maskImg.InitZero(Image_Format_RGB, static_cast<size_t>(w), static_cast<size_t>(h))) {
-            maskImg.SetTopDown(true);
-            V3d_ImageDumpOptions optsM;
-            optsM.Width = w;
-            optsM.Height = h;
-            optsM.BufferType = Graphic3d_BT_RGB;
-            optsM.ToAdjustAspect = true;
-            if (g_app.view->ToPixMap(maskImg, optsM)) {
-                for (int y = 0; y < h; ++y) {
-                    const uint8_t* row = maskImg.Row(static_cast<size_t>(y));
-                    const size_t base = static_cast<size_t>(y) * w;
-                    for (int x = 0; x < w; ++x) {
-                        int r = row[x * 3 + 0];
-                        int b = row[x * 3 + 2];
-                        outObjMask[base + x] = ((b - r) >= 5) ? 0 : 1;
+        SafeInvoke([&]() {
+            Quantity_Color subtleBg(244.0 / 255.0, 249.0 / 255.0, 255.0 / 255.0, Quantity_TOC_RGB);
+            g_app.view->SetBackgroundColor(subtleBg);
+            rParams.NbMsaaSamples = 0;
+            Image_PixMap maskImg;
+            if (maskImg.InitZero(Image_Format_RGB, static_cast<size_t>(w), static_cast<size_t>(h))) {
+                maskImg.SetTopDown(true);
+                V3d_ImageDumpOptions optsM;
+                optsM.Width = w;
+                optsM.Height = h;
+                optsM.BufferType = Graphic3d_BT_RGB;
+                optsM.ToAdjustAspect = true;
+                if (g_app.view->ToPixMap(maskImg, optsM)) {
+                    for (int y = 0; y < h; ++y) {
+                        const uint8_t* row = maskImg.Row(static_cast<size_t>(y));
+                        const size_t base = static_cast<size_t>(y) * w;
+                        for (int x = 0; x < w; ++x) {
+                            int r = row[x * 3 + 0];
+                            int b = row[x * 3 + 2];
+                            outObjMask[base + x] = ((b - r) >= 5) ? 0 : 1;
+                        }
                     }
                 }
             }
-        }
+        });
     }
 
     // Restore clean white background, MSAA, and immediate-update state
@@ -1218,9 +1327,12 @@ static void HideCompositeOverlay() {
     }
 }
 
+static void UpdateCompositeView();
+
 static void RecompositeFromCache(const std::wstring& doneLabel = L"") {
     if (g_app.compWidth <= 0 || g_app.compHeight <= 0 ||
         g_app.cachedBeautyRGB.empty() || g_app.cachedObjMask.empty()) {
+        UpdateCompositeView();
         return;
     }
 
@@ -1295,13 +1407,20 @@ static void UpdateCompositeView() {
         SetStatusBadge(true, L"正在運算透視輪廓...", true);
     }
 
-    if (!CaptureBeautyAndDepthNormal(
+    bool captured = false;
+    bool safeOk = SafeInvoke([&]() {
+        captured = CaptureBeautyAndDepthNormal(
             w, h,
             g_app.cachedBeautyRGB, g_app.cachedInnerInk,
             g_app.cachedObjMask, g_app.cachedDepth01, g_app.cachedNormalZ,
-            g_app.cachedHasValidDepth)) {
+            g_app.cachedHasValidDepth);
+    });
+
+    if (!safeOk || !captured) {
         HideCompositeOverlay();
-        g_app.view->Redraw();
+        SafeInvoke([&]() {
+            if (!g_app.view.IsNull()) g_app.view->Redraw();
+        });
         if (!g_app.isLoading.load()) {
             SetStatusBadge(false, L"已就緒（即時模式）", true);
         }
@@ -1316,7 +1435,9 @@ static void UpdateCompositeView() {
     g_app.cachedIntSilComputed = false;
     g_app.cachedInnerDist.clear();
 
-    RecompositeFromCache();
+    SafeInvoke([&]() {
+        RecompositeFromCache();
+    });
 
     auto t1 = std::chrono::steady_clock::now();
     long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
@@ -1373,67 +1494,70 @@ static void ConfigureAspectSurface(const Handle(Graphic3d_AspectFillArea3d)& asp
 static void ApplyShapeAppearance(bool recomputeGeometry, bool updateComposite) {
     if (g_app.coloredShape.IsNull() || g_app.context.IsNull()) return;
 
-    Quantity_Color whiteCol(kCanvasR / 255.0, kCanvasG / 255.0, kCanvasB / 255.0, Quantity_TOC_RGB);
-    Quantity_Color clayWhite(0.95, 0.94, 0.92, Quantity_TOC_RGB);
-    const Quantity_Color& baseSurfCol = g_app.enableShading ? clayWhite : whiteCol;
+    SafeInvoke([&]() {
+        Quantity_Color whiteCol(kCanvasR / 255.0, kCanvasG / 255.0, kCanvasB / 255.0, Quantity_TOC_RGB);
+        Quantity_Color clayWhite(0.95, 0.94, 0.92, Quantity_TOC_RGB);
+        const Quantity_Color& baseSurfCol = g_app.enableShading ? clayWhite : whiteCol;
 
-    const bool colorOrShade = (g_app.showStepColors || g_app.enableShading);
-    const float glLineW = colorOrShade ? std::max(0.5f, g_app.innerWidth) : 1.0f;
-    const bool drawBRepEdges = (!colorOrShade) || (g_app.innerWidth > 0.05f);
+        const bool colorOrShade = (g_app.showStepColors || g_app.enableShading);
+        const float glLineW = colorOrShade ? std::max(0.5f, g_app.innerWidth) : 1.0f;
+        const bool drawBRepEdges = (!colorOrShade) || (g_app.innerWidth > 0.05f);
 
-    Handle(Prs3d_Drawer) drawer = g_app.coloredShape->Attributes();
-    drawer->SetupOwnShadingAspect();
-    if (!drawer->ShadingAspect().IsNull()) {
-        ConfigureAspectSurface(drawer->ShadingAspect()->Aspect(), baseSurfCol, g_app.enableShading);
-    }
+        Handle(Prs3d_Drawer) drawer = g_app.coloredShape->Attributes();
+        drawer->SetAutoTriangulation(Standard_False);
+        drawer->SetupOwnShadingAspect();
+        if (!drawer->ShadingAspect().IsNull()) {
+            ConfigureAspectSurface(drawer->ShadingAspect()->Aspect(), baseSurfCol, g_app.enableShading);
+        }
 
-    drawer->SetDeviationAngle(0.18);
-    drawer->SetDeviationCoefficient(0.0005);
-    drawer->SetFaceBoundaryDraw(drawBRepEdges ? Standard_True : Standard_False);
-    drawer->SetFaceBoundaryUpperContinuity(g_app.hideTangentEdges ? GeomAbs_C0 : GeomAbs_CN);
-    drawer->SetupOwnFaceBoundaryAspect();
-    drawer->SetFaceBoundaryAspect(new Prs3d_LineAspect(Quantity_NOC_BLACK, Aspect_TOL_SOLID, glLineW));
-    drawer->SetWireAspect(new Prs3d_LineAspect(Quantity_NOC_BLACK, Aspect_TOL_SOLID, glLineW));
-    drawer->SetFreeBoundaryAspect(new Prs3d_LineAspect(Quantity_NOC_BLACK, Aspect_TOL_SOLID, glLineW));
-    drawer->SetUnFreeBoundaryAspect(new Prs3d_LineAspect(Quantity_NOC_BLACK, Aspect_TOL_SOLID, glLineW));
+        drawer->SetFaceBoundaryDraw(drawBRepEdges ? Standard_True : Standard_False);
+        drawer->SetFaceBoundaryUpperContinuity(g_app.hideTangentEdges ? GeomAbs_C0 : GeomAbs_CN);
+        drawer->SetupOwnFaceBoundaryAspect();
+        drawer->SetFaceBoundaryAspect(new Prs3d_LineAspect(Quantity_NOC_BLACK, Aspect_TOL_SOLID, glLineW));
+        drawer->SetWireAspect(new Prs3d_LineAspect(Quantity_NOC_BLACK, Aspect_TOL_SOLID, glLineW));
+        drawer->SetFreeBoundaryAspect(new Prs3d_LineAspect(Quantity_NOC_BLACK, Aspect_TOL_SOLID, glLineW));
+        drawer->SetUnFreeBoundaryAspect(new Prs3d_LineAspect(Quantity_NOC_BLACK, Aspect_TOL_SOLID, glLineW));
 
-    // Apply or clear original STEP colors per part / face
-    g_app.coloredShape->ClearCustomAspects();
-    if (g_app.showStepColors && !g_app.stepColors.empty()) {
-        for (const auto& kv : g_app.stepColors) {
-            Handle(AIS_ColoredDrawer) subD = g_app.coloredShape->CustomAspects(kv.first);
-            if (!subD.IsNull()) {
-                subD->SetupOwnShadingAspect(drawer);
-                if (!subD->ShadingAspect().IsNull()) {
-                    ConfigureAspectSurface(subD->ShadingAspect()->Aspect(), kv.second, g_app.enableShading);
+        // Apply or clear original STEP colors per part / face safely
+        g_app.coloredShape->ClearCustomAspects();
+        if (g_app.showStepColors && !g_app.stepColors.empty()) {
+            for (const auto& kv : g_app.stepColors) {
+                if (kv.first.IsNull()) continue;
+                Handle(AIS_ColoredDrawer) subD = g_app.coloredShape->CustomAspects(kv.first);
+                if (!subD.IsNull()) {
+                    subD->SetupOwnShadingAspect(drawer);
+                    if (!subD->ShadingAspect().IsNull()) {
+                        ConfigureAspectSurface(subD->ShadingAspect()->Aspect(), kv.second, g_app.enableShading);
+                    }
                 }
             }
         }
-    }
 
-    if (!g_app.view.IsNull()) {
-        g_app.view->SetShadingModel(
-            g_app.enableShading ? Graphic3d_TypeOfShadingModel_Phong : Graphic3d_TypeOfShadingModel_Unlit);
-        g_app.view->SetComputedMode(Standard_False);
-        g_app.view->Camera()->SetProjectionType(
-            g_app.usePerspective
-                ? Graphic3d_Camera::Projection_Perspective
-                : Graphic3d_Camera::Projection_Orthographic);
-    }
+        if (!g_app.view.IsNull()) {
+            g_app.view->SetShadingModel(
+                g_app.enableShading ? Graphic3d_TypeOfShadingModel_Phong : Graphic3d_TypeOfShadingModel_Unlit);
+            g_app.view->SetComputedMode(Standard_False);
+            g_app.view->Camera()->SetProjectionType(
+                g_app.usePerspective
+                    ? Graphic3d_Camera::Projection_Perspective
+                    : Graphic3d_Camera::Projection_Orthographic);
+            g_app.view->ZFitAll(1.5);
+        }
 
-    if (recomputeGeometry) {
-        SetStatusBadge(true, L"正在更新模型外觀...", true);
-        HCURSOR prevCur = SetCursor(LoadCursor(nullptr, IDC_WAIT));
-        g_app.context->Redisplay(g_app.coloredShape, Standard_False);
-        SetCursor(prevCur);
-    } else {
-        g_app.coloredShape->SynchronizeAspects();
-    }
+        if (recomputeGeometry) {
+            SetStatusBadge(true, L"正在更新模型外觀...", true);
+            HCURSOR prevCur = SetCursor(LoadCursor(nullptr, IDC_WAIT));
+            g_app.context->Redisplay(g_app.coloredShape, Standard_False);
+            SetCursor(prevCur);
+        } else {
+            g_app.coloredShape->SynchronizeAspects();
+        }
 
-    if (updateComposite && !g_app.view.IsNull()) {
-        g_app.view->Redraw();
-        UpdateCompositeView();
-    }
+        if (updateComposite && !g_app.view.IsNull()) {
+            g_app.view->Redraw();
+            UpdateCompositeView();
+        }
+    });
 }
 
 static void DisplayShape(
@@ -1442,42 +1566,55 @@ static void DisplayShape(
     const gp_Pnt& center,
     const std::wstring& infoText)
 {
-    if (g_app.context.IsNull() || g_app.view.IsNull()) return;
+    if (g_app.context.IsNull() || g_app.view.IsNull() || shape.IsNull()) return;
 
-    HideCompositeOverlay();
-    g_app.context->RemoveAll(Standard_False);
+    std::wstring err;
+    bool ok = SafeInvoke([&]() {
+        HideCompositeOverlay();
+        g_app.context->RemoveAll(Standard_False);
+        g_app.coloredShape.Nullify();
+        g_app.depthShape.Nullify();
 
-    g_app.stepColors = colors;
-    g_app.modelCenter = center;
-    g_app.rotPivot = center;
+        g_app.stepColors = colors;
+        g_app.modelCenter = center;
+        g_app.rotPivot = center;
 
-    // 1. Main beauty display shape (supports STEP original colors + soft shading + B-Rep edges)
-    g_app.coloredShape = new AIS_ColoredShape(shape);
+        // 1. Main beauty display shape (supports STEP original colors + soft shading + B-Rep edges)
+        g_app.coloredShape = new AIS_ColoredShape(shape);
+        g_app.coloredShape->Attributes()->SetAutoTriangulation(Standard_False);
 
-    // 2. Hidden sibling depth+normal shader shape (shares exact same TopoDS_Shape, zero extra geometry!)
-    g_app.depthShape = new AIS_Shape(shape);
-    Handle(Prs3d_Drawer) dDrawer = g_app.depthShape->Attributes();
-    dDrawer->SetupOwnShadingAspect();
-    dDrawer->SetFaceBoundaryDraw(Standard_False);
-    if (!dDrawer->ShadingAspect().IsNull() && !dDrawer->ShadingAspect()->Aspect().IsNull()) {
-        auto asp = dDrawer->ShadingAspect()->Aspect();
-        asp->SetShadingModel(Graphic3d_TypeOfShadingModel_Unlit);
-        asp->SetFaceCulling(Graphic3d_TypeOfBackfacingModel_DoubleSided);
+        // 2. Hidden sibling depth+normal shader shape (shares pre-meshed TopoDS_Shape, no re-triangulation!)
         if (!g_app.depthNormalShader.IsNull()) {
-            asp->SetShaderProgram(g_app.depthNormalShader);
+            g_app.depthShape = new AIS_Shape(shape);
+            Handle(Prs3d_Drawer) dDrawer = g_app.depthShape->Attributes();
+            dDrawer->SetAutoTriangulation(Standard_False);
+            dDrawer->SetupOwnShadingAspect();
+            dDrawer->SetFaceBoundaryDraw(Standard_False);
+            if (!dDrawer->ShadingAspect().IsNull() && !dDrawer->ShadingAspect()->Aspect().IsNull()) {
+                auto asp = dDrawer->ShadingAspect()->Aspect();
+                asp->SetShadingModel(Graphic3d_TypeOfShadingModel_Unlit);
+                asp->SetFaceCulling(Graphic3d_TypeOfBackfacingModel_DoubleSided);
+                asp->SetShaderProgram(g_app.depthNormalShader);
+            }
         }
+
+        ApplyShapeAppearance(false, false);
+        g_app.context->Display(g_app.coloredShape, AIS_Shaded, 0, Standard_False);
+
+        g_app.view->SetProj(V3d_XposYnegZpos);
+        g_app.view->FitAll(0.08, Standard_False);
+        g_app.view->ZFitAll(1.5);
+        g_app.view->Redraw();
+
+        g_app.modelInfoText = infoText;
+        UpdateCompositeView();
+    }, &err);
+
+    if (!ok) {
+        SetStatusBadge(false, L"顯示模型時發生錯誤", true);
+        MessageBoxW(g_app.hwndMain, (L"顯示 3D 模型時發生例外，程式已安全復原：\n" + err).c_str(),
+                    L"顯示提醒", MB_OK | MB_ICONWARNING);
     }
-
-    ApplyShapeAppearance(false, false);
-    g_app.context->Display(g_app.coloredShape, AIS_Shaded, 0, Standard_False);
-
-    g_app.view->SetProj(V3d_XposYnegZpos);
-    g_app.view->FitAll(0.08, Standard_False);
-    g_app.view->ZFitAll(1.5);
-    g_app.view->Redraw();
-
-    g_app.modelInfoText = infoText;
-    UpdateCompositeView();
 }
 
 static TopoDS_Shape BuildDefaultDemoShape(gp_Pnt& outCenter, std::vector<ShapeColorPair>& outColors) {
@@ -1526,75 +1663,118 @@ static TopoDS_Shape BuildDefaultDemoShape(gp_Pnt& outCenter, std::vector<ShapeCo
 }
 
 // -----------------------------------------------------------------------------
-// Recursive XCAF STEP Color Extractor + Async STEP Loader
+// Iterative XCAF STEP Color Extractor + Crash-Proof 16MB-Stack Async STEP Loader
 // -----------------------------------------------------------------------------
 
 static bool QueryXCAFLabelColor(const Handle(XCAFDoc_ColorTool)& cTool, const TDF_Label& lbl, Quantity_Color& outCol) {
-    if (cTool.IsNull()) return false;
+    if (cTool.IsNull() || lbl.IsNull()) return false;
     if (cTool->GetColor(lbl, XCAFDoc_ColorSurf, outCol)) return true;
     if (cTool->GetColor(lbl, XCAFDoc_ColorGen, outCol)) return true;
     if (cTool->GetColor(lbl, XCAFDoc_ColorCurv, outCol)) return true;
     return false;
 }
 
-static void TraverseXCAFLabel(
-    const TDF_Label& label,
-    const TopLoc_Location& parentLoc,
-    bool hasInheritedCol,
-    const Quantity_Color& inheritedCol,
-    const Handle(XCAFDoc_ShapeTool)& sTool,
-    const Handle(XCAFDoc_ColorTool)& cTool,
-    BRep_Builder& builder,
-    TopoDS_Compound& rootComp,
+static bool ExtractXCAFShapesAndColors(
+    const Handle(TDocStd_Document)& doc,
+    TopoDS_Shape& outShape,
     std::vector<ShapeColorPair>& outColors)
 {
-    Quantity_Color curCol = inheritedCol;
-    bool hasCol = hasInheritedCol;
-    Quantity_Color ownCol;
-    if (QueryXCAFLabelColor(cTool, label, ownCol)) {
-        curCol = ownCol;
-        hasCol = true;
+    if (doc.IsNull()) return false;
+    Handle(XCAFDoc_ShapeTool) sTool = XCAFDoc_DocumentTool::ShapeTool(doc->Main());
+    Handle(XCAFDoc_ColorTool) cTool = XCAFDoc_DocumentTool::ColorTool(doc->Main());
+    if (sTool.IsNull()) return false;
+
+    NCollection_Sequence<TDF_Label> freeShapes;
+    sTool->GetFreeShapes(freeShapes);
+    if (freeShapes.IsEmpty()) return false;
+
+    struct Node {
+        TDF_Label label;
+        TopLoc_Location loc;
+        bool hasCol = false;
+        Quantity_Color col = Quantity_NOC_WHITE;
+        int depth = 0;
+    };
+
+    BRep_Builder builder;
+    TopoDS_Compound rootComp;
+    builder.MakeCompound(rootComp);
+
+    std::vector<Node> stack;
+    stack.reserve(256);
+    for (int i = freeShapes.Length(); i >= 1; --i) {
+        stack.push_back({freeShapes.Value(i), TopLoc_Location(), false, Quantity_NOC_WHITE, 0});
     }
 
-    if (XCAFDoc_ShapeTool::IsReference(label)) {
-        TopLoc_Location loc = parentLoc * XCAFDoc_ShapeTool::GetLocation(label);
-        TDF_Label refLabel;
-        if (XCAFDoc_ShapeTool::GetReferredShape(label, refLabel)) {
-            TraverseXCAFLabel(refLabel, loc, hasCol, curCol, sTool, cTool, builder, rootComp, outColors);
+    constexpr int kMaxDepth = 48;
+    constexpr size_t kMaxNodes = 250000;
+    constexpr size_t kMaxColorEntries = 8000;
+    size_t visited = 0;
+    size_t addedShapes = 0;
+
+    while (!stack.empty() && visited < kMaxNodes) {
+        Node cur = stack.back();
+        stack.pop_back();
+        ++visited;
+        if (cur.label.IsNull() || cur.depth > kMaxDepth) continue;
+
+        Quantity_Color curCol = cur.col;
+        bool hasCol = cur.hasCol;
+        Quantity_Color ownCol;
+        if (QueryXCAFLabelColor(cTool, cur.label, ownCol)) {
+            curCol = ownCol;
+            hasCol = true;
         }
-        return;
-    }
 
-    if (XCAFDoc_ShapeTool::IsAssembly(label)) {
-        NCollection_Sequence<TDF_Label> comps;
-        XCAFDoc_ShapeTool::GetComponents(label, comps);
-        for (int i = 1; i <= comps.Length(); ++i) {
-            TraverseXCAFLabel(comps.Value(i), parentLoc, hasCol, curCol, sTool, cTool, builder, rootComp, outColors);
+        if (XCAFDoc_ShapeTool::IsReference(cur.label)) {
+            TopLoc_Location nextLoc = cur.loc * XCAFDoc_ShapeTool::GetLocation(cur.label);
+            TDF_Label refLabel;
+            if (XCAFDoc_ShapeTool::GetReferredShape(cur.label, refLabel) && !refLabel.IsNull()) {
+                stack.push_back({refLabel, nextLoc, hasCol, curCol, cur.depth + 1});
+            }
+            continue;
         }
-        return;
-    }
 
-    TopoDS_Shape s = XCAFDoc_ShapeTool::GetShape(label);
-    if (s.IsNull()) return;
+        if (XCAFDoc_ShapeTool::IsAssembly(cur.label)) {
+            NCollection_Sequence<TDF_Label> comps;
+            XCAFDoc_ShapeTool::GetComponents(cur.label, comps);
+            for (int i = comps.Length(); i >= 1; --i) {
+                stack.push_back({comps.Value(i), cur.loc, hasCol, curCol, cur.depth + 1});
+            }
+            continue;
+        }
 
-    TopoDS_Shape located = s.Located(parentLoc * s.Location());
-    builder.Add(rootComp, located);
-    if (hasCol) {
-        outColors.emplace_back(located, curCol);
-    }
+        TopoDS_Shape s = XCAFDoc_ShapeTool::GetShape(cur.label);
+        if (s.IsNull()) continue;
 
-    // Check individual face / sub-shape color overrides
-    NCollection_Sequence<TDF_Label> subLabels;
-    XCAFDoc_ShapeTool::GetSubShapes(label, subLabels);
-    for (int i = 1; i <= subLabels.Length(); ++i) {
-        Quantity_Color subCol;
-        if (QueryXCAFLabelColor(cTool, subLabels.Value(i), subCol)) {
-            TopoDS_Shape subS = XCAFDoc_ShapeTool::GetShape(subLabels.Value(i));
-            if (!subS.IsNull()) {
-                outColors.emplace_back(subS.Located(parentLoc * subS.Location()), subCol);
+        TopLoc_Location fullLoc = cur.loc * s.Location();
+        TopoDS_Shape located = s.Located(fullLoc);
+        builder.Add(rootComp, located);
+        ++addedShapes;
+
+        if (hasCol && outColors.size() < kMaxColorEntries) {
+            outColors.emplace_back(located, curCol);
+        }
+
+        // Individual face / sub-shape color overrides (respecting fullLoc & safe cap)
+        if (!cTool.IsNull() && outColors.size() < kMaxColorEntries) {
+            NCollection_Sequence<TDF_Label> subLabels;
+            XCAFDoc_ShapeTool::GetSubShapes(cur.label, subLabels);
+            for (int i = 1; i <= subLabels.Length() && outColors.size() < kMaxColorEntries; ++i) {
+                Quantity_Color subCol;
+                if (QueryXCAFLabelColor(cTool, subLabels.Value(i), subCol)) {
+                    TopoDS_Shape subS = XCAFDoc_ShapeTool::GetShape(subLabels.Value(i));
+                    if (!subS.IsNull()) {
+                        outColors.emplace_back(subS.Located(fullLoc * subS.Location()), subCol);
+                    }
+                }
             }
         }
     }
+
+    if (addedShapes == 0) return false;
+    outShape = rootComp;
+    return true;
 }
 
 static std::wstring StatusToString(IFSelect_ReturnStatus st) {
@@ -1621,6 +1801,242 @@ static void PostFailMessage(const std::wstring& errText) {
     }
 }
 
+static void RunStepImportWorker(const std::wstring& wpath) {
+    auto t0 = std::chrono::steady_clock::now();
+    std::filesystem::path fsPath(wpath);
+    std::wstring fileName = fsPath.filename().wstring();
+    std::string utf8Name = WideToUtf8(fileName);
+
+    std::error_code ec;
+    uint64_t totalBytes = std::filesystem::file_size(fsPath, ec);
+    if (ec || totalBytes == 0) totalBytes = 1;
+    const double fileMB = static_cast<double>(totalBytes) / (1024.0 * 1024.0);
+
+    TopoDS_Shape shape;
+    std::vector<ShapeColorPair> extractedColors;
+    std::wstring stageErr;
+
+    // -------------------------------------------------------------------------
+    // Stage 1 + 2 (2% -> 72%) inside tight scope so STEP reader + XCAF doc
+    // (multiple GBs on huge assemblies) are completely freed BEFORE meshing!
+    // -------------------------------------------------------------------------
+    {
+        bool parsedOk = false;
+        IFSelect_ReturnStatus readStatus = IFSelect_RetFail;
+        bool openFailed = false;
+
+        bool stepSafe = SafeInvoke([&]() {
+            std::ifstream rawFile(fsPath, std::ios::binary);
+            if (!rawFile.is_open()) {
+                openFailed = true;
+                return;
+            }
+
+            CountingFileBuf countBuf(rawFile, totalBytes, g_app.loadProgress, 0.02, 0.40);
+            std::istream countingStream(&countBuf);
+
+            STEPCAFControl_Reader cafReader;
+            // ONLY enable color mode; disable heavy unused XCAF modes (volume/centroid props,
+            // GD&T, materials, layers, metadata, names) to cut RAM by 60%+ and avoid crashes!
+            cafReader.SetColorMode(true);
+            cafReader.SetNameMode(false);
+            cafReader.SetLayerMode(false);
+            cafReader.SetPropsMode(false);
+            cafReader.SetMetaMode(false);
+            cafReader.SetProductMetaMode(false);
+            cafReader.SetSHUOMode(false);
+            cafReader.SetGDTMode(false);
+            cafReader.SetMatMode(false);
+            cafReader.SetViewMode(false);
+
+            readStatus = cafReader.ReadStream(utf8Name.c_str(), countingStream);
+            rawFile.close();
+            if (readStatus != IFSelect_RetDone) {
+                return;
+            }
+            parsedOk = true;
+
+            // Stage 2 (40% -> 72%): Transfer into a thread-local TDocStd_Document (zero global leaks!)
+            g_app.loadProgress.store(0.40, std::memory_order_relaxed);
+            SetLoadingStage(L"轉換幾何與顏色");
+
+            std::wstring xcafErr;
+            bool xcafSafe = SafeInvoke([&]() {
+                Handle(TDocStd_Document) doc = new TDocStd_Document("MDTV-XCAF");
+                XCAFDoc_DocumentTool::Set(doc->Main());
+                Handle(AppProgressIndicator) piTransfer = new AppProgressIndicator(g_app.loadProgress, 0.40, 0.68);
+                bool okXcaf = cafReader.Transfer(doc, piTransfer->Start());
+                if (okXcaf) {
+                    SetLoadingStage(L"擷取模型色彩");
+                    ExtractXCAFShapesAndColors(doc, shape, extractedColors);
+                }
+            }, &xcafErr);
+
+            if (!xcafSafe || shape.IsNull()) {
+                // Seamless fallback to plain B-Rep geometry inside the already-loaded reader
+                extractedColors.clear();
+                SetLoadingStage(L"轉換幾何結構");
+                SafeInvoke([&]() {
+                    TopoDS_Shape existing = cafReader.Reader().OneShape();
+                    if (!existing.IsNull()) {
+                        shape = existing;
+                    } else {
+                        Handle(AppProgressIndicator) piFb = new AppProgressIndicator(g_app.loadProgress, 0.55, 0.72);
+                        cafReader.ChangeReader().TransferRoots(piFb->Start());
+                        shape = cafReader.Reader().OneShape();
+                    }
+                });
+            }
+        }, &stageErr);
+
+        if (openFailed) {
+            g_app.isLoading = false;
+            PostFailMessage(L"無法開啟檔案（請確認檔案存在且未被其他程式鎖定）：\n" + wpath);
+            return;
+        }
+        if (parsedOk && !stepSafe) {
+            // If cafReader threw mid-transfer, attempt clean plain STEPControl_Reader fallback!
+            extractedColors.clear();
+            shape.Nullify();
+            SetLoadingStage(L"安全模式讀取");
+            g_app.loadProgress.store(0.25, std::memory_order_relaxed);
+            SafeInvoke([&]() {
+                std::ifstream fbFile(fsPath, std::ios::binary);
+                if (!fbFile.is_open()) return;
+                CountingFileBuf fbBuf(fbFile, totalBytes, g_app.loadProgress, 0.25, 0.50);
+                std::istream fbStream(&fbBuf);
+                STEPControl_Reader plainReader;
+                if (plainReader.ReadStream(utf8Name.c_str(), fbStream) == IFSelect_RetDone) {
+                    Handle(AppProgressIndicator) piFb = new AppProgressIndicator(g_app.loadProgress, 0.50, 0.72);
+                    plainReader.TransferRoots(piFb->Start());
+                    shape = plainReader.OneShape();
+                }
+            }, &stageErr);
+        } else if (!parsedOk) {
+            g_app.isLoading = false;
+            if (!stepSafe && !stageErr.empty()) {
+                PostFailMessage(L"讀取 STEP 時發生例外（已安全攔截）：\n" + stageErr);
+            } else {
+                PostFailMessage(L"STEP 解析失敗 [" + StatusToString(readStatus) + L"]：\n" + fileName);
+            }
+            return;
+        }
+    } // <-- cafReader & TDocStd_Document are 100% freed here BEFORE meshing!
+
+    if (shape.IsNull()) {
+        g_app.isLoading = false;
+        PostFailMessage(L"此 STEP 檔未包含可顯示的 3D 幾何實體：\n" + fileName +
+                        (stageErr.empty() ? L"" : (L"\n詳細資訊：" + stageErr)));
+        return;
+    }
+
+    // Compute bounding box and adaptive deflection scaled safely for huge 400MB+ assemblies
+    double x1 = 0, y1 = 0, z1 = 0, x2 = 0, y2 = 0, z2 = 0;
+    double linDefl = 0.25;
+    double angDefl = (fileMB > 100.0) ? 0.35 : ((fileMB > 20.0) ? 0.28 : 0.22);
+    gp_Pnt center(0.0, 0.0, 0.0);
+
+    SafeInvoke([&]() {
+        Bnd_Box bbox;
+        BRepBndLib::Add(shape, bbox);
+        if (!bbox.IsVoid()) {
+            bbox.Get(x1, y1, z1, x2, y2, z2);
+            center = gp_Pnt((x1 + x2) * 0.5, (y1 + y2) * 0.5, (z1 + z2) * 0.5);
+            double dx = x2 - x1, dy = y2 - y1, dz = z2 - z1;
+            double diag = std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (diag > 1e-6) {
+                if (fileMB > 100.0) {
+                    linDefl = std::clamp(diag * 0.0010, 0.05, 2.2);
+                } else if (fileMB > 20.0) {
+                    linDefl = std::clamp(diag * 0.0008, 0.04, 1.5);
+                } else {
+                    linDefl = std::clamp(diag * 0.0006, 0.02, 1.0);
+                }
+            }
+        }
+    });
+
+    // Stage 3 (72% -> 98%): Adaptive multi-threaded meshing with safe single-threaded fallback
+    g_app.loadProgress.store(0.72, std::memory_order_relaxed);
+    SetLoadingStage(L"建立網格");
+
+    std::wstring meshErr;
+    bool meshOk = SafeInvoke([&]() {
+        Handle(AppProgressIndicator) piMesh = new AppProgressIndicator(g_app.loadProgress, 0.72, 0.98);
+        BRepMesh_IncrementalMesh mesher;
+        mesher.SetShape(shape);
+        mesher.ChangeParameters().Deflection = linDefl;
+        mesher.ChangeParameters().Relative = Standard_False;
+        mesher.ChangeParameters().Angle = angDefl;
+        mesher.ChangeParameters().InParallel = Standard_True;
+        mesher.Perform(piMesh->Start());
+    }, &meshErr);
+
+    if (!meshOk) {
+        // Fallback: memory-friendly single-threaded coarser triangulation
+        SetLoadingStage(L"安全網格重建");
+        g_app.loadProgress.store(0.78, std::memory_order_relaxed);
+        meshOk = SafeInvoke([&]() {
+            Handle(AppProgressIndicator) piMesh = new AppProgressIndicator(g_app.loadProgress, 0.78, 0.98);
+            BRepMesh_IncrementalMesh mesher;
+            mesher.SetShape(shape);
+            mesher.ChangeParameters().Deflection = linDefl * 2.0;
+            mesher.ChangeParameters().Relative = Standard_False;
+            mesher.ChangeParameters().Angle = 0.5;
+            mesher.ChangeParameters().InParallel = Standard_False;
+            mesher.Perform(piMesh->Start());
+        }, &meshErr);
+    }
+
+    if (!meshOk) {
+        g_app.isLoading = false;
+        PostFailMessage(L"建立 3D 網格時記憶體不足或發生例外（程式已安全保護）：\n" + meshErr);
+        return;
+    }
+
+    g_app.loadProgress.store(1.0, std::memory_order_relaxed);
+
+    auto t1 = std::chrono::steady_clock::now();
+    double sec = std::chrono::duration<double>(t1 - t0).count();
+
+    auto* res = new LoadedStepResult();
+    res->shape = shape;
+    res->colors = std::move(extractedColors);
+    res->fileName = fileName;
+    res->elapsedSec = sec;
+    res->sizeX = x2 - x1;
+    res->sizeY = y2 - y1;
+    res->sizeZ = z2 - z1;
+    res->center = center;
+
+    g_app.isLoading = false;
+    if (g_app.isClosing.load() ||
+        !PostMessageW(g_app.hwndMain, WM_STEP_LOADED, reinterpret_cast<WPARAM>(res), 0)) {
+        delete res;
+    }
+}
+
+static DWORD WINAPI StepLoaderThreadProc(LPVOID param) {
+    auto* pathPtr = static_cast<std::wstring*>(param);
+    if (!pathPtr) {
+        g_app.isLoading = false;
+        return 0;
+    }
+    std::wstring wpath = std::move(*pathPtr);
+    delete pathPtr;
+
+    std::wstring fatalErr;
+    bool ok = SafeInvoke([&]() {
+        RunStepImportWorker(wpath);
+    }, &fatalErr);
+
+    if (!ok) {
+        g_app.isLoading = false;
+        PostFailMessage(L"匯入 STEP 時發生非預期錯誤（已安全攔截，程式不會關閉）：\n" + fatalErr);
+    }
+    return 0;
+}
+
 static void LoadStepAsync(std::wstring wpath) {
     if (g_app.isLoading.exchange(true)) return;
 
@@ -1631,136 +2047,17 @@ static void LoadStepAsync(std::wstring wpath) {
     SetStatusBadge(true, L"載入中 · 讀取 STEP (0.0s)", true);
     SetTimer(g_app.hwndMain, TIMER_LOAD_TICK, 85, nullptr);
 
-    std::thread([wpath]() {
-        auto t0 = std::chrono::steady_clock::now();
-        std::filesystem::path fsPath(wpath);
-        std::wstring fileName = fsPath.filename().wstring();
-
-        try {
-            std::error_code ec;
-            uint64_t totalBytes = std::filesystem::file_size(fsPath, ec);
-            if (ec || totalBytes == 0) totalBytes = 1;
-
-            std::ifstream rawFile(fsPath, std::ios::binary);
-            if (!rawFile.is_open()) {
-                g_app.isLoading = false;
-                PostFailMessage(L"無法開啟檔案（請確認檔案存在且未被其他程式鎖定）：\n" + wpath);
-                return;
-            }
-
-            // Stage 1 (2% -> 40%): Load via STEPCAFControl_Reader to preserve all STEP colors!
-            CountingFileBuf countBuf(rawFile, totalBytes, g_app.loadProgress, 0.02, 0.40);
-            std::istream countingStream(&countBuf);
-
-            std::string utf8Name = WideToUtf8(fileName);
-            STEPCAFControl_Reader cafReader;
-            cafReader.SetColorMode(true);
-            IFSelect_ReturnStatus status = cafReader.ReadStream(utf8Name.c_str(), countingStream);
-            rawFile.close();
-
-            if (status != IFSelect_RetDone) {
-                g_app.isLoading = false;
-                PostFailMessage(L"STEP 解析失敗 [" + StatusToString(status) + L"]：\n" + fileName);
-                return;
-            }
-
-            // Stage 2 (40% -> 72%): Transfer XCAF document with colors + assembly hierarchy
-            g_app.loadProgress.store(0.40, std::memory_order_relaxed);
-            SetLoadingStage(L"轉換幾何與顏色");
-
-            Handle(TDocStd_Document) doc;
-            XCAFApp_Application::GetApplication()->NewDocument("MDTV-XCAF", doc);
-            Handle(AppProgressIndicator) piTransfer = new AppProgressIndicator(g_app.loadProgress, 0.40, 0.72);
-            bool okXcaf = cafReader.Transfer(doc, piTransfer->Start());
-
-            TopoDS_Shape shape;
-            std::vector<ShapeColorPair> extractedColors;
-            if (okXcaf && !doc.IsNull()) {
-                Handle(XCAFDoc_ShapeTool) sTool = XCAFDoc_DocumentTool::ShapeTool(doc->Main());
-                Handle(XCAFDoc_ColorTool) cTool = XCAFDoc_DocumentTool::ColorTool(doc->Main());
-                NCollection_Sequence<TDF_Label> freeShapes;
-                sTool->GetFreeShapes(freeShapes);
-
-                BRep_Builder builder;
-                TopoDS_Compound rootComp;
-                builder.MakeCompound(rootComp);
-                for (int i = 1; i <= freeShapes.Length(); ++i) {
-                    TraverseXCAFLabel(
-                        freeShapes.Value(i), TopLoc_Location(),
-                        false, Quantity_NOC_WHITE,
-                        sTool, cTool, builder, rootComp, extractedColors);
-                }
-                shape = rootComp;
-            }
-
-            if (shape.IsNull()) {
-                // Fallback to plain geometry reader if XCAF yielded empty compound
-                shape = cafReader.Reader().OneShape();
-            }
-
-            if (shape.IsNull()) {
-                g_app.isLoading = false;
-                PostFailMessage(L"此 STEP 檔未包含可顯示的 3D 幾何實體：\n" + fileName);
-                return;
-            }
-
-            Bnd_Box bbox;
-            BRepBndLib::Add(shape, bbox);
-            double x1 = 0, y1 = 0, z1 = 0, x2 = 0, y2 = 0, z2 = 0;
-            double linDefl = 0.2;
-            gp_Pnt center(0.0, 0.0, 0.0);
-            if (!bbox.IsVoid()) {
-                bbox.Get(x1, y1, z1, x2, y2, z2);
-                center = gp_Pnt((x1 + x2) * 0.5, (y1 + y2) * 0.5, (z1 + z2) * 0.5);
-                double dx = x2 - x1, dy = y2 - y1, dz = z2 - z1;
-                double diag = std::sqrt(dx * dx + dy * dy + dz * dz);
-                if (diag > 1e-6) {
-                    linDefl = std::clamp(diag * 0.0005, 0.02, 1.0);
-                }
-            }
-
-            // Stage 3 (72% -> 98%): Multi-threaded high-quality meshing (Angle = 0.18 rad prevents edge clipping)
-            g_app.loadProgress.store(0.72, std::memory_order_relaxed);
-            SetLoadingStage(L"建立網格");
-            Handle(AppProgressIndicator) piMesh = new AppProgressIndicator(g_app.loadProgress, 0.72, 0.98);
-            BRepMesh_IncrementalMesh mesher;
-            mesher.SetShape(shape);
-            mesher.ChangeParameters().Deflection = linDefl;
-            mesher.ChangeParameters().Relative = Standard_False;
-            mesher.ChangeParameters().Angle = 0.18;
-            mesher.ChangeParameters().InParallel = Standard_True;
-            mesher.Perform(piMesh->Start());
-
-            g_app.loadProgress.store(1.0, std::memory_order_relaxed);
-
-            auto t1 = std::chrono::steady_clock::now();
-            double sec = std::chrono::duration<double>(t1 - t0).count();
-
-            auto* res = new LoadedStepResult();
-            res->shape = shape;
-            res->colors = std::move(extractedColors);
-            res->fileName = fileName;
-            res->elapsedSec = sec;
-            res->sizeX = x2 - x1;
-            res->sizeY = y2 - y1;
-            res->sizeZ = z2 - z1;
-            res->center = center;
-
-            g_app.isLoading = false;
-            if (g_app.isClosing.load() ||
-                !PostMessageW(g_app.hwndMain, WM_STEP_LOADED, reinterpret_cast<WPARAM>(res), 0)) {
-                delete res;
-            }
-        } catch (const std::exception& ex) {
-            g_app.isLoading = false;
-            std::string whatStr = ex.what() ? ex.what() : "Unknown exception";
-            std::wstring wWhat(whatStr.begin(), whatStr.end());
-            PostFailMessage(L"讀取 STEP 時發生例外錯誤：\n" + wWhat);
-        } catch (...) {
-            g_app.isLoading = false;
-            PostFailMessage(L"讀取 STEP 時發生未知錯誤：\n" + fileName);
-        }
-    }).detach();
+    auto* pathCopy = new std::wstring(std::move(wpath));
+    // Explicit 16 MB thread stack prevents Windows 1MB stack overflow on deep STEP assemblies!
+    HANDLE hThread = CreateThread(nullptr, 16 * 1024 * 1024, StepLoaderThreadProc, pathCopy, 0, nullptr);
+    if (hThread) {
+        CloseHandle(hThread);
+    } else {
+        delete pathCopy;
+        g_app.isLoading = false;
+        KillTimer(g_app.hwndMain, TIMER_LOAD_TICK);
+        PostFailMessage(L"無法建立背景載入執行緒。");
+    }
 }
 
 static void OpenStepDialog() {
@@ -1817,42 +2114,49 @@ static void SaveScreenshotDialog() {
     std::vector<float> expNormZ;
     bool expHasDepth = false;
 
-    bool okCap = CaptureBeautyAndDepthNormal(
-        expW, expH, expBeauty, expInnerInk, expObjMask, expDepth, expNormZ, expHasDepth);
+    bool okCap = false;
+    bool okSave = false;
+    std::wstring expErr;
+    bool safeOk = SafeInvoke([&]() {
+        okCap = CaptureBeautyAndDepthNormal(
+            expW, expH, expBeauty, expInnerInk, expObjMask, expDepth, expNormZ, expHasDepth);
+        if (!okCap) return;
 
-    if (!okCap) {
-        SetCursor(prevCur);
+        std::vector<float> expOuterDist, expOuterWeight, expIntSilDist, expInnerDist;
+        std::vector<int> expOuterNearest, expOuterSeeds, expIntSilNearest;
+
+        ComputeOuterSilhouetteData(expW, expH, expObjMask, expOuterDist, expOuterNearest, expOuterSeeds);
+        ComputeOuterStyleWeights(expW, expH, expObjMask, expDepth, expHasDepth, expOuterSeeds, g_app.outerStyle, expOuterWeight);
+        if (g_app.enableInternalSil) {
+            ComputeInternalSilhouettesEDT(expW, expH, expObjMask, expDepth, expNormZ, expHasDepth, expIntSilDist, expIntSilNearest);
+        }
+        if (!useColorOrShade) {
+            ComputeInnerLinesEDT(expW, expH, expInnerInk, expInnerDist);
+        }
+
+        std::vector<uint8_t> expBGRA;
+        CompositeLineArtBGRA(
+            expW, expH,
+            useColorOrShade, expBeauty,
+            expInnerInk, expInnerDist,
+            expObjMask,
+            expOuterDist, expOuterNearest, expOuterWeight,
+            g_app.enableInternalSil, expIntSilDist,
+            g_app.outerWidth * scale, g_app.innerWidth * scale,
+            g_app.transparentExport, expBGRA);
+
+        okSave = SaveBGRAtoPNG(filename, expW, expH, expBGRA.data());
+    }, &expErr);
+
+    SetCursor(prevCur);
+
+    if (!safeOk || !okCap) {
         SetStatusBadge(false, L"匯出失敗", true);
-        MessageBoxW(g_app.hwndMain, L"無法擷取 3D 畫面（請嘗試關閉 2x 高解析度後再試）。",
-                    L"匯出失敗", MB_OK | MB_ICONERROR);
+        std::wstring msg = L"無法擷取 3D 畫面（請嘗試關閉 2x 高解析度後再試）。";
+        if (!expErr.empty()) msg += L"\n詳細資訊：" + expErr;
+        MessageBoxW(g_app.hwndMain, msg.c_str(), L"匯出失敗", MB_OK | MB_ICONERROR);
         return;
     }
-
-    std::vector<float> expOuterDist, expOuterWeight, expIntSilDist, expInnerDist;
-    std::vector<int> expOuterNearest, expOuterSeeds, expIntSilNearest;
-
-    ComputeOuterSilhouetteData(expW, expH, expObjMask, expOuterDist, expOuterNearest, expOuterSeeds);
-    ComputeOuterStyleWeights(expW, expH, expObjMask, expDepth, expHasDepth, expOuterSeeds, g_app.outerStyle, expOuterWeight);
-    if (g_app.enableInternalSil) {
-        ComputeInternalSilhouettesEDT(expW, expH, expObjMask, expDepth, expNormZ, expHasDepth, expIntSilDist, expIntSilNearest);
-    }
-    if (!useColorOrShade) {
-        ComputeInnerLinesEDT(expW, expH, expInnerInk, expInnerDist);
-    }
-
-    std::vector<uint8_t> expBGRA;
-    CompositeLineArtBGRA(
-        expW, expH,
-        useColorOrShade, expBeauty,
-        expInnerInk, expInnerDist,
-        expObjMask,
-        expOuterDist, expOuterNearest, expOuterWeight,
-        g_app.enableInternalSil, expIntSilDist,
-        g_app.outerWidth * scale, g_app.innerWidth * scale,
-        g_app.transparentExport, expBGRA);
-
-    bool okSave = SaveBGRAtoPNG(filename, expW, expH, expBGRA.data());
-    SetCursor(prevCur);
 
     if (okSave) {
         std::wostringstream oss;
@@ -2141,28 +2445,42 @@ static void ComputePanelLayout(int w, int h) {
     auto& L = g_app.layout;
     const float pad = Sf(14.0f);
     const float cw = static_cast<float>(w) - pad * 2.0f;
-    float y = Sf(10.0f);
+
+    // First compute natural content height to clamp scroll smoothly
+    const float statusH = g_app.isLoading.load() ? Sf(62.0f) : Sf(28.0f);
+    const float contentTop = Sf(10.0f);
+    const float fixedBlocksH =
+        Sf(30.0f) + statusH + Sf(7.0f) +   // Brand header + status/progress
+        Sf(39.0f) + Sf(32.0f) + Sf(32.0f) + // Open + Fit + 4 Views
+        Sf(156.0f) + Sf(7.0f) +             // Card 01
+        Sf(148.0f) + Sf(7.0f) +             // Card 02
+        Sf(116.0f) + Sf(7.0f) +             // Card 03
+        Sf(66.0f) + Sf(12.0f);              // Min Footer + bottom padding
+    const float totalNaturalH = contentTop + fixedBlocksH;
+    g_app.panelMaxScroll = std::max(0.0f, totalNaturalH - static_cast<float>(h));
+    g_app.panelScrollY = std::clamp(g_app.panelScrollY, 0.0f, g_app.panelMaxScroll);
+
+    float y = contentTop - g_app.panelScrollY;
 
     // Brand header + Status/Progress pill (expands cleanly to 62px when loading so cat never touches text!)
-    y += Sf(27.0f);
-    const float statusH = g_app.isLoading.load() ? Sf(62.0f) : Sf(28.0f);
+    y += Sf(30.0f);
     L.statusPill = {pad, y, cw, statusH};
     y += statusH + Sf(7.0f);
 
     // Action Buttons
-    L.btnOpen = {pad, y, cw, Sf(34.0f)};
-    y += Sf(40.0f);
+    L.btnOpen = {pad, y, cw, Sf(33.0f)};
+    y += Sf(39.0f);
 
-    L.btnFit = {pad, y, cw, Sf(28.0f)};
-    y += Sf(33.0f);
+    L.btnFit = {pad, y, cw, Sf(27.0f)};
+    y += Sf(32.0f);
 
     const float gap = Sf(5.0f);
     const float vw = (cw - gap * 3.0f) / 4.0f;
-    L.btnIso   = {pad + (vw + gap) * 0.0f, y, vw, Sf(26.0f)};
-    L.btnFront = {pad + (vw + gap) * 1.0f, y, vw, Sf(26.0f)};
-    L.btnRight = {pad + (vw + gap) * 2.0f, y, vw, Sf(26.0f)};
-    L.btnTop   = {pad + (vw + gap) * 3.0f, y, vw, Sf(26.0f)};
-    y += Sf(33.0f);
+    L.btnIso   = {pad + (vw + gap) * 0.0f, y, vw, Sf(25.0f)};
+    L.btnFront = {pad + (vw + gap) * 1.0f, y, vw, Sf(25.0f)};
+    L.btnRight = {pad + (vw + gap) * 2.0f, y, vw, Sf(25.0f)};
+    L.btnTop   = {pad + (vw + gap) * 3.0f, y, vw, Sf(25.0f)};
+    y += Sf(32.0f);
 
     // Card 01: Line Weights + 4-Mode Perspective Style Selector
     const float cPad = Sf(11.0f);
@@ -2200,7 +2518,7 @@ static void ComputePanelLayout(int w, int h) {
     y += L.cardExport.h + Sf(7.0f);
 
     // Footer Info Card
-    float remH = std::max(Sf(66.0f), static_cast<float>(h) - y - Sf(10.0f));
+    float remH = std::max(Sf(66.0f), static_cast<float>(h) - (y + g_app.panelScrollY) - Sf(10.0f));
     L.cardInfo = {pad, y, cw, remH};
 }
 
@@ -2378,9 +2696,14 @@ static void PaintSidebar(HWND hwnd, HDC hdc) {
         Gdiplus::Pen divPen(kColDivider, 1.0f);
         g.DrawLine(&divPen, static_cast<float>(w - 1), 0.0f, static_cast<float>(w - 1), static_cast<float>(h));
 
-        // Bold high-legibility Microsoft JhengHei (微軟正黑體) everywhere
+        // Bold high-legibility Microsoft JhengHei (微軟正黑體) for UI + Heavy Black font for "ID LineViewer" brand
         Gdiplus::FontFamily ff(L"Microsoft JhengHei");
-        Gdiplus::Font fBrand(&ff, Sf(17.5f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::FontFamily ffBrand(L"Segoe UI Black");
+        const Gdiplus::FontFamily* brandFam = ffBrand.IsAvailable() ? &ffBrand : nullptr;
+        Gdiplus::FontFamily ffArialBlack(L"Arial Black");
+        if (!brandFam) brandFam = ffArialBlack.IsAvailable() ? &ffArialBlack : &ff;
+
+        Gdiplus::Font fBrand(brandFam, Sf(18.5f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
         Gdiplus::Font fTag(&ff, Sf(10.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
         Gdiplus::Font fBtnPrimary(&ff, Sf(13.5f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
         Gdiplus::Font fBtn(&ff, Sf(12.5f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
@@ -2394,6 +2717,7 @@ static void PaintSidebar(HWND hwnd, HDC hdc) {
         const auto& L = g_app.layout;
         const float pad = Sf(14.0f);
         const float cPad = Sf(11.0f);
+        const float headerY = Sf(9.0f) - g_app.panelScrollY;
 
         Gdiplus::StringFormat sfLeft;
         sfLeft.SetAlignment(Gdiplus::StringAlignmentNear);
@@ -2409,19 +2733,24 @@ static void PaintSidebar(HWND hwnd, HDC hdc) {
         Gdiplus::SolidBrush whiteBr(kColWhite);
         Gdiplus::SolidBrush orangeBr(kColOrange);
 
-        // 1. Brand header with mini pixel cat badge
+        // 1. Brand header with matching-orientation pixel cat badge + extra-bold "ID LineViewer"
         float titleX = pad;
         if (g_app.catSprite) {
-            UiRect miniBg = {pad, Sf(10.0f), Sf(23.0f), Sf(23.0f)};
-            FillRoundRect(g, miniBg, Sf(7.0f), kColOrange);
+            UiRect miniBg = {pad, headerY + Sf(1.0f), Sf(26.0f), Sf(26.0f)};
+            FillRoundRect(g, miniBg, Sf(7.5f), kColOrange);
             g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
-            g.DrawImage(g_app.catSprite, miniBg.x + Sf(2.0f), miniBg.y + Sf(2.0f), Sf(19.0f), Sf(19.0f));
-            titleX += Sf(29.0f);
+            g.DrawImage(g_app.catSprite, miniBg.x + Sf(2.5f), miniBg.y + Sf(2.5f), Sf(21.0f), Sf(21.0f));
+            titleX += Sf(32.0f);
         }
 
-        g.DrawString(L"ID LineViewer", -1, &fBrand, Gdiplus::RectF(titleX, Sf(9.0f), Sf(148.0f), Sf(25.0f)), &sfLeft, &darkBr);
+        const wchar_t* brandTitle = L"ID LineViewer";
+        Gdiplus::RectF brandBox(titleX, headerY, Sf(180.0f), Sf(28.0f));
+        Gdiplus::RectF measuredBrand;
+        g.MeasureString(brandTitle, -1, &fBrand, brandBox, &sfLeft, &measuredBrand);
+        g.DrawString(brandTitle, -1, &fBrand, brandBox, &sfLeft, &darkBr);
 
-        UiRect occtBadge = {titleX + Sf(132.0f), Sf(13.0f), Sf(44.0f), Sf(18.0f)};
+        float badgeX = std::min(static_cast<float>(w) - pad - Sf(44.0f), titleX + measuredBrand.Width + Sf(6.0f));
+        UiRect occtBadge = {badgeX, headerY + Sf(5.0f), Sf(44.0f), Sf(18.0f)};
         FillRoundRect(g, occtBadge, Sf(9.0f), kColOrange);
         g.DrawString(L"OCCT", -1, &fTag, Gdiplus::RectF(occtBadge.x, occtBadge.y, occtBadge.w, occtBadge.h), &sfCenter, &whiteBr);
 
@@ -2572,6 +2901,15 @@ static void PaintSidebar(HWND hwnd, HDC hdc) {
             L.cardInfo.x + Sf(9.0f), L.cardInfo.y + Sf(7.0f),
             L.cardInfo.w - Sf(18.0f), L.cardInfo.h - Sf(10.0f));
         g.DrawString(g_app.modelInfoText.c_str(), -1, &fInfo, infoRc, &sfWrap, &infoBr);
+
+        // Subtle warm scrollbar thumb if sidebar overflows shorter screens
+        if (g_app.panelMaxScroll > 1.0f) {
+            float totalH = static_cast<float>(h) + g_app.panelMaxScroll;
+            float thumbH = std::max(Sf(28.0f), static_cast<float>(h) * (static_cast<float>(h) / totalH));
+            float thumbY = (g_app.panelScrollY / g_app.panelMaxScroll) * (static_cast<float>(h) - thumbH - Sf(8.0f)) + Sf(4.0f);
+            UiRect thumbRc = {static_cast<float>(w) - Sf(6.0f), thumbY, Sf(4.0f), thumbH};
+            FillRoundRect(g, thumbRc, Sf(2.0f), Gdiplus::Color(150, 200, 175, 150));
+        }
     }
 
     BitBlt(hdc, 0, 0, w, h, memDC, 0, 0, SRCCOPY);
@@ -2581,116 +2919,146 @@ static void PaintSidebar(HWND hwnd, HDC hdc) {
 }
 
 static void UpdateSliderFromMouseX(UiItemId sliderId, float mx, bool isRelease = false) {
+    if (g_app.isLoading.load()) return;
     const auto& L = g_app.layout;
-    if (sliderId == UiItemId::SliderOuter) {
-        float t = std::clamp((mx - L.sliderOuterTrack.x) / std::max(1.0f, L.sliderOuterTrack.w), 0.0f, 1.0f);
-        float newVal = std::round(t * 120.0f) / 10.0f;
-        if (std::fabs(newVal - g_app.outerWidth) > 0.01f) {
-            g_app.outerWidth = newVal;
-            RecompositeFromCache(L"已套用｜外框 " + FormatFloat1(g_app.outerWidth) + L" px");
-            RepaintPanelNow();
-        }
-    } else if (sliderId == UiItemId::SliderInner) {
-        float t = std::clamp((mx - L.sliderInnerTrack.x) / std::max(1.0f, L.sliderInnerTrack.w), 0.0f, 1.0f);
-        float newVal = std::round(t * 50.0f) / 10.0f;
-        bool changed = std::fabs(newVal - g_app.innerWidth) > 0.01f;
-        if (changed) {
-            g_app.innerWidth = newVal;
-        }
-        if (!g_app.cachedUsedColorOrShade) {
-            if (changed) {
-                RecompositeFromCache(L"已套用｜內線 " + FormatFloat1(g_app.innerWidth) + L" px");
+    SafeInvoke([&]() {
+        if (sliderId == UiItemId::SliderOuter) {
+            float t = std::clamp((mx - L.sliderOuterTrack.x) / std::max(1.0f, L.sliderOuterTrack.w), 0.0f, 1.0f);
+            float newVal = std::round(t * 120.0f) / 10.0f;
+            if (std::fabs(newVal - g_app.outerWidth) > 0.01f || isRelease) {
+                g_app.outerWidth = newVal;
+                RecompositeFromCache(L"已套用｜外框 " + FormatFloat1(g_app.outerWidth) + L" px");
                 RepaintPanelNow();
             }
-        } else {
+        } else if (sliderId == UiItemId::SliderInner) {
+            float t = std::clamp((mx - L.sliderInnerTrack.x) / std::max(1.0f, L.sliderInnerTrack.w), 0.0f, 1.0f);
+            float newVal = std::round(t * 50.0f) / 10.0f;
+            bool changed = std::fabs(newVal - g_app.innerWidth) > 0.01f;
             if (changed) {
-                SetStatusBadge(false, L"內線 " + FormatFloat1(g_app.innerWidth) + L" px（放開更新）", true);
+                g_app.innerWidth = newVal;
             }
-            if (isRelease) {
-                ApplyShapeAppearance(false, true);
+            if (!g_app.cachedUsedColorOrShade) {
+                if (changed || isRelease) {
+                    RecompositeFromCache(L"已套用｜內線 " + FormatFloat1(g_app.innerWidth) + L" px");
+                    RepaintPanelNow();
+                }
+            } else {
+                if (changed) {
+                    SetStatusBadge(false, L"內線 " + FormatFloat1(g_app.innerWidth) + L" px（放開更新）", true);
+                }
+                if (isRelease) {
+                    ApplyShapeAppearance(true, true);
+                }
             }
         }
+    });
+}
+
+static void HandlePanelMouseWheel(WPARAM wParam) {
+    if (g_app.panelMaxScroll <= 0.5f || !g_app.hwndPanel) return;
+    int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+    float step = -static_cast<float>(delta) * Sf(0.35f);
+    float next = std::clamp(g_app.panelScrollY + step, 0.0f, g_app.panelMaxScroll);
+    if (std::fabs(next - g_app.panelScrollY) > 0.5f) {
+        g_app.panelScrollY = next;
+        InvalidateRect(g_app.hwndPanel, nullptr, FALSE);
     }
 }
 
 static void ExecutePanelClick(UiItemId item) {
-    switch (item) {
-        case UiItemId::BtnOpen:
-            OpenStepDialog();
-            break;
-        case UiItemId::BtnFit:
-            ResetAndFitView();
-            break;
-        case UiItemId::BtnIso:
-            SetStandardView(V3d_XposYnegZpos);
-            break;
-        case UiItemId::BtnFront:
-            SetStandardView(V3d_Yneg);
-            break;
-        case UiItemId::BtnRight:
-            SetStandardView(V3d_Xpos);
-            break;
-        case UiItemId::BtnTop:
-            SetStandardView(V3d_Zpos);
-            break;
-        case UiItemId::StyleHybrid:
-            g_app.outerStyle = OuterLineStyle::Hybrid;
-            RecompositeFromCache(L"已切換｜綜合透視質感");
-            RepaintPanelNow();
-            break;
-        case UiItemId::StyleDepth:
-            g_app.outerStyle = OuterLineStyle::Depth;
-            RecompositeFromCache(L"已切換｜近粗遠細透視");
-            RepaintPanelNow();
-            break;
-        case UiItemId::StyleLight:
-            g_app.outerStyle = OuterLineStyle::Light;
-            RecompositeFromCache(L"已切換｜光影筆觸粗細");
-            RepaintPanelNow();
-            break;
-        case UiItemId::StyleUniform:
-            g_app.outerStyle = OuterLineStyle::Uniform;
-            RecompositeFromCache(L"已切換｜均勻工程外框");
-            RepaintPanelNow();
-            break;
-        case UiItemId::ToggleStepColor:
-            g_app.showStepColors = !g_app.showStepColors;
-            RepaintPanelNow();
-            ApplyShapeAppearance(true, true);
-            break;
-        case UiItemId::ToggleShading:
-            g_app.enableShading = !g_app.enableShading;
-            RepaintPanelNow();
-            ApplyShapeAppearance(g_app.showStepColors, true);
-            break;
-        case UiItemId::ToggleInternalSil:
-            g_app.enableInternalSil = !g_app.enableInternalSil;
-            RecompositeFromCache(g_app.enableInternalSil ? L"已開啟｜補齊內部遮擋線" : L"已關閉｜內部遮擋線");
-            RepaintPanelNow();
-            break;
-        case UiItemId::ToggleHideTangent:
-            g_app.hideTangentEdges = !g_app.hideTangentEdges;
-            RepaintPanelNow();
-            ApplyShapeAppearance(true, true);
-            break;
-        case UiItemId::TogglePerspective:
-            g_app.usePerspective = !g_app.usePerspective;
-            RepaintPanelNow();
-            ApplyShapeAppearance(false, true);
-            break;
-        case UiItemId::ToggleTransparent:
-            g_app.transparentExport = !g_app.transparentExport;
-            SetStatusBadge(false, g_app.transparentExport ? L"匯出設定｜去背透明底" : L"匯出設定｜純白底", true);
-            break;
-        case UiItemId::ToggleHighRes:
-            g_app.highResExport = !g_app.highResExport;
-            SetStatusBadge(false, g_app.highResExport ? L"匯出設定｜2x 高解析" : L"匯出設定｜1x 原始解析", true);
-            break;
-        case UiItemId::BtnExport:
-            SaveScreenshotDialog();
-            break;
-        default:
-            break;
+    if (g_app.isLoading.load()) {
+        SetStatusBadge(true, L"模型載入中，請稍候...", true);
+        return;
+    }
+
+    std::wstring err;
+    bool ok = SafeInvoke([&]() {
+        switch (item) {
+            case UiItemId::BtnOpen:
+                OpenStepDialog();
+                break;
+            case UiItemId::BtnFit:
+                ResetAndFitView();
+                break;
+            case UiItemId::BtnIso:
+                SetStandardView(V3d_XposYnegZpos);
+                break;
+            case UiItemId::BtnFront:
+                SetStandardView(V3d_Yneg);
+                break;
+            case UiItemId::BtnRight:
+                SetStandardView(V3d_Xpos);
+                break;
+            case UiItemId::BtnTop:
+                SetStandardView(V3d_Zpos);
+                break;
+            case UiItemId::StyleHybrid:
+                g_app.outerStyle = OuterLineStyle::Hybrid;
+                RecompositeFromCache(L"已切換｜綜合透視質感");
+                RepaintPanelNow();
+                break;
+            case UiItemId::StyleDepth:
+                g_app.outerStyle = OuterLineStyle::Depth;
+                RecompositeFromCache(L"已切換｜近粗遠細透視");
+                RepaintPanelNow();
+                break;
+            case UiItemId::StyleLight:
+                g_app.outerStyle = OuterLineStyle::Light;
+                RecompositeFromCache(L"已切換｜光影筆觸粗細");
+                RepaintPanelNow();
+                break;
+            case UiItemId::StyleUniform:
+                g_app.outerStyle = OuterLineStyle::Uniform;
+                RecompositeFromCache(L"已切換｜均勻工程外框");
+                RepaintPanelNow();
+                break;
+            case UiItemId::ToggleStepColor:
+                g_app.showStepColors = !g_app.showStepColors;
+                RepaintPanelNow();
+                if (g_app.showStepColors && g_app.stepColors.empty()) {
+                    SetStatusBadge(false, L"此模型無內嵌 STEP 顏色資料", true);
+                } else {
+                    ApplyShapeAppearance(true, true);
+                }
+                break;
+            case UiItemId::ToggleShading:
+                g_app.enableShading = !g_app.enableShading;
+                RepaintPanelNow();
+                ApplyShapeAppearance(true, true);
+                break;
+            case UiItemId::ToggleInternalSil:
+                g_app.enableInternalSil = !g_app.enableInternalSil;
+                RecompositeFromCache(g_app.enableInternalSil ? L"已開啟｜補齊內部遮擋線" : L"已關閉｜內部遮擋線");
+                RepaintPanelNow();
+                break;
+            case UiItemId::ToggleHideTangent:
+                g_app.hideTangentEdges = !g_app.hideTangentEdges;
+                RepaintPanelNow();
+                ApplyShapeAppearance(true, true);
+                break;
+            case UiItemId::TogglePerspective:
+                g_app.usePerspective = !g_app.usePerspective;
+                RepaintPanelNow();
+                ApplyShapeAppearance(false, true);
+                break;
+            case UiItemId::ToggleTransparent:
+                g_app.transparentExport = !g_app.transparentExport;
+                SetStatusBadge(false, g_app.transparentExport ? L"匯出設定｜去背透明底" : L"匯出設定｜純白底", true);
+                break;
+            case UiItemId::ToggleHighRes:
+                g_app.highResExport = !g_app.highResExport;
+                SetStatusBadge(false, g_app.highResExport ? L"匯出設定｜2x 高解析" : L"匯出設定｜1x 原始解析", true);
+                break;
+            case UiItemId::BtnExport:
+                SaveScreenshotDialog();
+                break;
+            default:
+                break;
+        }
+    }, &err);
+
+    if (!ok) {
+        SetStatusBadge(false, L"操作發生例外（已安全保護）", true);
     }
 }
 
@@ -2707,6 +3075,10 @@ static LRESULT CALLBACK PanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             HDC hdc = BeginPaint(hwnd, &ps);
             PaintSidebar(hwnd, hdc);
             EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_MOUSEWHEEL: {
+            HandlePanelMouseWheel(wParam);
             return 0;
         }
         case WM_SETCURSOR: {
@@ -2848,17 +3220,21 @@ static LRESULT CALLBACK ViewGLWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         case WM_PAINT: {
             PAINTSTRUCT ps;
             BeginPaint(hwnd, &ps);
-            if (!g_app.view.IsNull()) g_app.view->Redraw();
+            SafeInvoke([&]() {
+                if (!g_app.view.IsNull()) g_app.view->Redraw();
+            });
             EndPaint(hwnd, &ps);
             return 0;
         }
         case WM_SIZE: {
             HideCompositeOverlay();
-            if (!g_app.view.IsNull()) {
-                g_app.view->MustBeResized();
-                g_app.view->Redraw();
-                ScheduleRecomposite(150);
-            }
+            SafeInvoke([&]() {
+                if (!g_app.view.IsNull()) {
+                    g_app.view->MustBeResized();
+                    g_app.view->Redraw();
+                    ScheduleRecomposite(150);
+                }
+            });
             return 0;
         }
         case WM_TIMER: {
@@ -2895,22 +3271,24 @@ static LRESULT CALLBACK ViewGLWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             int y = GET_Y_LPARAM(lParam);
             int dx = x - g_app.lastX;
             int dy = y - g_app.lastY;
-            if (g_app.navMode == NavMode::Rotate) {
-                OrbitCameraAroundPivot(dx, dy);
-                g_app.lastX = x;
-                g_app.lastY = y;
-            } else if (g_app.navMode == NavMode::Pan && !g_app.view.IsNull()) {
-                g_app.view->Pan(dx, -dy);
-                g_app.lastX = x;
-                g_app.lastY = y;
-            } else if (g_app.navMode == NavMode::Zoom && !g_app.view.IsNull()) {
-                if (dy != 0) {
-                    g_app.view->ZoomAtPoint(0, 0, 0, -dy);
-                    g_app.view->Redraw();
+            SafeInvoke([&]() {
+                if (g_app.navMode == NavMode::Rotate) {
+                    OrbitCameraAroundPivot(dx, dy);
                     g_app.lastX = x;
                     g_app.lastY = y;
+                } else if (g_app.navMode == NavMode::Pan && !g_app.view.IsNull()) {
+                    g_app.view->Pan(dx, -dy);
+                    g_app.lastX = x;
+                    g_app.lastY = y;
+                } else if (g_app.navMode == NavMode::Zoom && !g_app.view.IsNull()) {
+                    if (dy != 0) {
+                        g_app.view->ZoomAtPoint(0, 0, 0, -dy);
+                        g_app.view->Redraw();
+                        g_app.lastX = x;
+                        g_app.lastY = y;
+                    }
                 }
-            }
+            });
             return 0;
         }
         case WM_MOUSEWHEEL: {
@@ -3016,6 +3394,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
 }
 
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
+    SetUnhandledExceptionFilter(AppUnhandledExceptionFilter);
     EnablePerMonitorDpiAwareness();
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
@@ -3103,52 +3482,66 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     SetWindowPos(g_app.hwndViewComp, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
 
     // Initialize OpenCASCADE OpenGL Engine + Soft Studio Lights + Depth/Normal Shader
-    g_app.displayConn = new Aspect_DisplayConnection();
-    g_app.graphicDriver = new OpenGl_GraphicDriver(g_app.displayConn);
-    g_app.viewer = new V3d_Viewer(g_app.graphicDriver);
-    SetupSoftStudioLights();
+    std::wstring initErr;
+    bool initOk = SafeInvoke([&]() {
+        g_app.displayConn = new Aspect_DisplayConnection();
+        g_app.graphicDriver = new OpenGl_GraphicDriver(g_app.displayConn);
+        g_app.viewer = new V3d_Viewer(g_app.graphicDriver);
+        SetupSoftStudioLights();
 
-    g_app.context = new AIS_InteractiveContext(g_app.viewer);
-    g_app.view = g_app.viewer->CreateView();
-    g_app.depthNormalShader = CreateDepthNormalShader();
+        g_app.context = new AIS_InteractiveContext(g_app.viewer);
+        g_app.view = g_app.viewer->CreateView();
+        g_app.depthNormalShader = CreateDepthNormalShader();
 
-    Handle(WNT_Window) wntWin = new WNT_Window(g_app.hwndViewGL);
-    g_app.view->SetWindow(wntWin);
-    if (!wntWin->IsMapped()) wntWin->Map();
+        Handle(WNT_Window) wntWin = new WNT_Window(g_app.hwndViewGL);
+        g_app.view->SetWindow(wntWin);
+        if (!wntWin->IsMapped()) wntWin->Map();
 
-    Quantity_Color whiteBg(kCanvasR / 255.0, kCanvasG / 255.0, kCanvasB / 255.0, Quantity_TOC_RGB);
-    g_app.view->SetBackgroundColor(whiteBg);
-    g_app.view->SetShadingModel(Graphic3d_TypeOfShadingModel_Unlit);
+        Quantity_Color whiteBg(kCanvasR / 255.0, kCanvasG / 255.0, kCanvasB / 255.0, Quantity_TOC_RGB);
+        g_app.view->SetBackgroundColor(whiteBg);
+        g_app.view->SetShadingModel(Graphic3d_TypeOfShadingModel_Unlit);
 
-    auto& rParams = g_app.view->ChangeRenderingParams();
-    rParams.NbMsaaSamples = 4;
-    rParams.LineFeather = 1.0f;
-    g_app.view->MustBeResized();
+        auto& rParams = g_app.view->ChangeRenderingParams();
+        rParams.NbMsaaSamples = 4;
+        rParams.LineFeather = 1.0f;
+        g_app.view->MustBeResized();
+    }, &initErr);
 
     ShowWindow(g_app.hwndMain, nCmdShow);
     UpdateWindow(g_app.hwndMain);
 
-    gp_Pnt demoCenter;
-    std::vector<ShapeColorPair> demoColors;
-    TopoDS_Shape demo = BuildDefaultDemoShape(demoCenter, demoColors);
-    DisplayShape(demo, demoColors, demoCenter,
-                 L"模型：範例方塊（支援拖放 STEP 保留原色）\n"
-                 L"中鍵定點旋轉｜Shift+中鍵平移｜滾輪縮放\n"
-                 L"按 F：找回模型 / 置中視角");
+    if (!initOk) {
+        MessageBoxW(g_app.hwndMain, (L"3D 繪圖引擎初始化失敗：\n" + initErr).c_str(),
+                    L"ID LineViewer OCCT", MB_OK | MB_ICONERROR);
+    } else {
+        gp_Pnt demoCenter;
+        std::vector<ShapeColorPair> demoColors;
+        TopoDS_Shape demo = BuildDefaultDemoShape(demoCenter, demoColors);
+        DisplayShape(demo, demoColors, demoCenter,
+                     L"模型：範例方塊（支援拖放 STEP 保留原色）\n"
+                     L"中鍵定點旋轉｜Shift+中鍵平移｜滾輪縮放\n"
+                     L"按 F：找回模型 / 置中視角");
+    }
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0)) {
         if (msg.message == WM_KEYDOWN && msg.wParam == 'F' &&
             (GetKeyState(VK_CONTROL) >= 0) && (GetKeyState(VK_MENU) >= 0)) {
-            ResetAndFitView();
+            if (!g_app.isLoading.load()) {
+                SafeInvoke([&]() { ResetAndFitView(); });
+            }
             continue;
         }
         if (msg.message == WM_MOUSEWHEEL) {
             POINT pt = {GET_X_LPARAM(msg.lParam), GET_Y_LPARAM(msg.lParam)};
-            RECT viewRc;
+            RECT panelRc, viewRc;
+            if (g_app.hwndPanel && GetWindowRect(g_app.hwndPanel, &panelRc) && PtInRect(&panelRc, pt)) {
+                HandlePanelMouseWheel(msg.wParam);
+                continue;
+            }
             if (g_app.hwndViewGL && GetWindowRect(g_app.hwndViewGL, &viewRc) && PtInRect(&viewRc, pt)) {
                 ScreenToClient(g_app.hwndViewGL, &pt);
-                HandleViewMouseWheel(msg.wParam, pt.x, pt.y);
+                SafeInvoke([&]() { HandleViewMouseWheel(msg.wParam, pt.x, pt.y); });
                 continue;
             }
         }
