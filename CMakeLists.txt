@@ -27,4 +27,5 @@ target_link_libraries(ID_LineViewer_OCCT PRIVATE
     windowscodecs
     ole32
     shell32
+    gdiplus
 )
