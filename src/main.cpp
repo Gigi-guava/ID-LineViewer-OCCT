@@ -25,6 +25,7 @@
 #include <streambuf>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace Gdiplus {
@@ -35,7 +36,9 @@ using std::min;
 
 #include "cat_sprite.h"
 
-// OpenCASCADE Core, Modeling, STEP & Visualization Headers
+// OpenCASCADE Core, Modeling, XCAF STEP Color, Shaders & Visualization Headers
+#include <AIS_ColoredDrawer.hxx>
+#include <AIS_ColoredShape.hxx>
 #include <AIS_InteractiveContext.hxx>
 #include <AIS_Shape.hxx>
 #include <Aspect_DisplayConnection.hxx>
@@ -47,6 +50,7 @@ using std::min;
 #include <BRepMesh_IncrementalMesh.hxx>
 #include <BRepPrimAPI_MakeBox.hxx>
 #include <BRepPrimAPI_MakeCylinder.hxx>
+#include <BRep_Builder.hxx>
 #include <Bnd_Box.hxx>
 #include <GeomAbs_Shape.hxx>
 #include <Graphic3d_AspectFillArea3d.hxx>
@@ -54,7 +58,10 @@ using std::min;
 #include <Graphic3d_Camera.hxx>
 #include <Graphic3d_MaterialAspect.hxx>
 #include <Graphic3d_RenderingParams.hxx>
+#include <Graphic3d_ShaderObject.hxx>
+#include <Graphic3d_ShaderProgram.hxx>
 #include <Graphic3d_TypeOfBackfacingModel.hxx>
+#include <Graphic3d_TypeOfShaderObject.hxx>
 #include <Graphic3d_TypeOfShadingModel.hxx>
 #include <Image_Format.hxx>
 #include <Image_PixMap.hxx>
@@ -65,15 +72,29 @@ using std::min;
 #include <Prs3d_LineAspect.hxx>
 #include <Prs3d_ShadingAspect.hxx>
 #include <Quantity_Color.hxx>
+#include <STEPCAFControl_Reader.hxx>
 #include <STEPControl_Reader.hxx>
 #include <SelectMgr_ViewerSelector.hxx>
+#include <NCollection_Sequence.hxx>
+#include <TCollection_AsciiString.hxx>
+#include <TDF_Label.hxx>
+#include <TDocStd_Document.hxx>
 #include <TopExp_Explorer.hxx>
+#include <TopLoc_Location.hxx>
 #include <TopoDS.hxx>
+#include <TopoDS_Compound.hxx>
 #include <TopoDS_Edge.hxx>
+#include <V3d_AmbientLight.hxx>
+#include <V3d_DirectionalLight.hxx>
 #include <V3d_ImageDumpOptions.hxx>
 #include <V3d_View.hxx>
 #include <V3d_Viewer.hxx>
 #include <WNT_Window.hxx>
+#include <XCAFApp_Application.hxx>
+#include <XCAFDoc_ColorTool.hxx>
+#include <XCAFDoc_ColorType.hxx>
+#include <XCAFDoc_DocumentTool.hxx>
+#include <XCAFDoc_ShapeTool.hxx>
 #include <gp_Ax1.hxx>
 #include <gp_Ax2.hxx>
 #include <gp_Dir.hxx>
@@ -87,7 +108,7 @@ using std::min;
 #define TIMER_RECOMPOSITE    2001
 #define TIMER_LOAD_TICK      2002
 
-// Pure crisp white 3D canvas for clean ID line-art
+// Pure crisp white 3D canvas
 static constexpr uint8_t kCanvasR = 255;
 static constexpr uint8_t kCanvasG = 255;
 static constexpr uint8_t kCanvasB = 255;
@@ -119,13 +140,26 @@ enum class UiItemId {
     BtnRight,
     BtnTop,
     SliderOuter,
+    StyleHybrid,
+    StyleDepth,
+    StyleLight,
+    StyleUniform,
     SliderInner,
-    ToggleInnerHoles,
+    ToggleStepColor,
+    ToggleShading,
+    ToggleInternalSil,
     ToggleHideTangent,
     TogglePerspective,
     ToggleTransparent,
     ToggleHighRes,
     BtnExport
+};
+
+enum class OuterLineStyle {
+    Hybrid = 0, // Depth perspective + Studio light/shadow taper (ID signature look)
+    Depth,      // Pure 3D depth perspective: closer foreground thicker, far background thinner
+    Light,      // Studio light/shadow weight: top-left thin, bottom-right bold
+    Uniform     // Classic uniform engineering outline
 };
 
 enum class NavMode {
@@ -154,11 +188,17 @@ struct PanelLayout {
     UiRect cardWeights;
     UiRect sliderOuterHit;
     UiRect sliderOuterTrack;
+    UiRect btnStyleHybrid;
+    UiRect btnStyleDepth;
+    UiRect btnStyleLight;
+    UiRect btnStyleUniform;
     UiRect sliderInnerHit;
     UiRect sliderInnerTrack;
 
     UiRect cardDisplay;
-    UiRect toggleInnerHoles;
+    UiRect toggleStepColor;
+    UiRect toggleShading;
+    UiRect toggleInternalSil;
     UiRect toggleHideTangent;
     UiRect togglePerspective;
 
@@ -170,8 +210,11 @@ struct PanelLayout {
     UiRect cardInfo;
 };
 
+using ShapeColorPair = std::pair<TopoDS_Shape, Quantity_Color>;
+
 struct LoadedStepResult {
     TopoDS_Shape shape;
+    std::vector<ShapeColorPair> colors;
     std::wstring fileName;
     double elapsedSec = 0.0;
     double sizeX = 0.0;
@@ -190,7 +233,7 @@ struct AppState {
     Gdiplus::Bitmap* catSprite = nullptr;
     IStream* catSpriteStream = nullptr;
     float dpiScale = 1.0f;
-    int panelWidth = 324;
+    int panelWidth = 328;
 
     // UI interactive state
     PanelLayout layout;
@@ -204,7 +247,7 @@ struct AppState {
     std::wstring statusBadgeText = L"已就緒";
     std::wstring modelInfoText;
     std::chrono::steady_clock::time_point loadStartTime;
-    std::atomic<double> loadProgress{0.0}; // 0.0 .. 1.0
+    std::atomic<double> loadProgress{0.0};
     uint32_t loadAnimTick = 0;
     std::mutex progressMutex;
     std::wstring loadingStageText;
@@ -215,14 +258,20 @@ struct AppState {
     Handle(V3d_Viewer) viewer;
     Handle(V3d_View) view;
     Handle(AIS_InteractiveContext) context;
-    Handle(AIS_Shape) currentShape;
+    Handle(AIS_ColoredShape) coloredShape;
+    Handle(AIS_Shape) depthShape;
+    Handle(Graphic3d_ShaderProgram) depthNormalShader;
+    std::vector<ShapeColorPair> stepColors;
     gp_Pnt modelCenter = gp_Pnt(0.0, 0.0, 0.0);
 
-    // Line-art settings
-    float outerWidth = 4.0f;          // 0.0 ~ 12.0 px (2D outermost silhouette)
-    float innerWidth = 1.0f;          // 0.0 ~ 5.0 px  (B-Rep inner feature lines)
-    bool includeInnerHoles = false;   // false = pure outermost perimeter only
-    bool hideTangentEdges = false;    // false = GeomAbs_CN (show ALL edges)
+    // Line-art & appearance settings
+    float outerWidth = 4.2f;                        // 0.0 ~ 12.0 px
+    float innerWidth = 1.0f;                        // 0.0 ~ 5.0 px
+    OuterLineStyle outerStyle = OuterLineStyle::Hybrid;
+    bool showStepColors = false;                    // Preserve original STEP colors
+    bool enableShading = false;                     // Soft studio shading / clay look
+    bool enableInternalSil = true;                  // Internal overlap & curved grazing silhouettes
+    bool hideTangentEdges = false;                  // false = GeomAbs_CN (keep all edges)
     bool usePerspective = false;
     bool transparentExport = false;
     bool highResExport = true;
@@ -236,16 +285,32 @@ struct AppState {
     std::atomic<bool> isLoading{false};
     std::atomic<bool> isClosing{false};
 
-    // Cached 2D screen-space buffers for 2ms instant Outer & Inner slider response
+    // Cached offscreen buffers for instant 2ms Outer/Style/Inner updates
     int compWidth = 0;
     int compHeight = 0;
     bool hasComposite = false;
-    std::vector<float> cachedInnerInk;    // W * H [0..1] anti-aliased B-Rep inner lines
-    std::vector<float> cachedInnerDist;   // W * H Euclidean distance to inner lines
-    std::vector<uint8_t> cachedObjMask;   // W * H (0 = background, 1 = model)
-    std::vector<float> cachedOuterDist;   // W * H Euclidean distance to 2D outermost silhouette
-    bool cachedInnerHolesFlag = false;
-    std::vector<uint8_t> compBGRA;        // W * H * 4 top-down BGRA for instant GDI display
+    bool cachedUsedColorOrShade = false;
+    std::vector<uint8_t> cachedBeautyRGB;  // W * H * 3 (full beauty color/shaded + B-Rep edges)
+    std::vector<float> cachedInnerInk;     // W * H [0..1] (pure white mode exact B-Rep ink)
+    std::vector<float> cachedInnerDist;    // W * H EDT of inner lines
+    std::vector<uint8_t> cachedObjMask;    // W * H (0 = background, 1 = model)
+    std::vector<float> cachedDepth01;      // W * H 16-bit eye-space depth [0..1]
+    std::vector<float> cachedNormalZ;      // W * H view-space |N.z| [0..1]
+    bool cachedHasValidDepth = false;
+
+    // Cached Voronoi EDT of outer silhouette & internal overlap silhouettes
+    std::vector<float> cachedOuterDist;    // W * H distance to outer contour
+    std::vector<int> cachedOuterNearest;   // W * H nearest outer contour seed index
+    std::vector<int> cachedOuterSeeds;     // list of outer contour pixel indices
+    std::vector<float> cachedOuterWeight;  // W * H smoothed local thickness multiplier for current style
+    OuterLineStyle cachedOuterWeightStyle = OuterLineStyle::Uniform;
+    bool cachedOuterWeightValid = false;
+
+    std::vector<float> cachedIntSilDist;   // W * H distance to internal overlap/grazing silhouettes
+    std::vector<int> cachedIntSilNearest;  // W * H nearest internal silhouette seed index
+    bool cachedIntSilComputed = false;
+
+    std::vector<uint8_t> compBGRA;         // W * H * 4 top-down BGRA for instant GDI display
 };
 
 static AppState g_app;
@@ -267,14 +332,10 @@ public:
 
 protected:
     int_type underflow() override {
-        if (gptr() < egptr()) {
-            return traits_type::to_int_type(*gptr());
-        }
+        if (gptr() < egptr()) return traits_type::to_int_type(*gptr());
         m_file.read(m_buf.data(), static_cast<std::streamsize>(m_buf.size()));
         std::streamsize n = m_file.gcount();
-        if (n <= 0) {
-            return traits_type::eof();
-        }
+        if (n <= 0) return traits_type::eof();
         m_read += static_cast<uint64_t>(n);
         double frac = std::min(1.0, static_cast<double>(m_read) / static_cast<double>(m_total));
         m_progress.store(m_start + m_span * frac, std::memory_order_relaxed);
@@ -327,7 +388,7 @@ private:
 };
 
 // -----------------------------------------------------------------------------
-// Helpers: DPI, UTF-8, Formatting, Immediate UI Feedback
+// Helpers: DPI, Windows 11 Deeper Warm Sand Title Bar, Cat Sprite, Formatting
 // -----------------------------------------------------------------------------
 
 static void EnablePerMonitorDpiAwareness() {
@@ -346,13 +407,13 @@ static void ApplyThemedTitleBar(HWND hwnd) {
     using DwmSetAttrFn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
     auto fn = reinterpret_cast<DwmSetAttrFn>(GetProcAddress(hDwm, "DwmSetWindowAttribute"));
     if (fn) {
-        // Windows 11 native title bar theming: warm cream #FAF3E8 caption + charcoal #1C1916 text
+        // Deeper warm toasted-sand title bar (#E8D5BE) for clear visual contrast against #FAF3E8 sidebar
         constexpr DWORD kDwmwaBorderColor  = 34;
         constexpr DWORD kDwmwaCaptionColor = 35;
         constexpr DWORD kDwmwaTextColor    = 36;
-        COLORREF captionCol = RGB(250, 243, 232);
+        COLORREF captionCol = RGB(232, 213, 190);
         COLORREF textCol    = RGB(28, 25, 22);
-        COLORREF borderCol  = RGB(230, 212, 192);
+        COLORREF borderCol  = RGB(210, 188, 162);
         fn(hwnd, kDwmwaCaptionColor, &captionCol, sizeof(captionCol));
         fn(hwnd, kDwmwaTextColor, &textCol, sizeof(textCol));
         fn(hwnd, kDwmwaBorderColor, &borderCol, sizeof(borderCol));
@@ -402,13 +463,8 @@ static float QuerySystemDpiScale() {
     return std::max(1.0f, dpiX / 96.0f);
 }
 
-static float Sf(float px) {
-    return px * g_app.dpiScale;
-}
-
-static int Si(float px) {
-    return static_cast<int>(std::lround(px * g_app.dpiScale));
-}
+static float Sf(float px) { return px * g_app.dpiScale; }
+static int Si(float px) { return static_cast<int>(std::lround(px * g_app.dpiScale)); }
 
 static std::string WideToUtf8(const std::wstring& w) {
     if (w.empty()) return {};
@@ -442,10 +498,43 @@ static void SetStatusBadge(bool busy, const std::wstring& text, bool repaintImme
 }
 
 // -----------------------------------------------------------------------------
-// Exact O(W*H) 2D Euclidean Distance Transform (Felzenszwalb & Huttenlocher)
+// Custom OCCT GLSL Shader: Encodes 16-bit Depth (R,G) + View Normal |N.z| (B)
 // -----------------------------------------------------------------------------
 
-static void EDT1D(const float* f, float* d, int n, std::vector<int>& v, std::vector<double>& z) {
+static Handle(Graphic3d_ShaderProgram) CreateDepthNormalShader() {
+    static const char* kVS =
+        "varying vec3 vNormal;\n"
+        "void main() {\n"
+        "  vec4 n = occWorldViewMatrixInverseTranspose * occModelWorldMatrixInverseTranspose * vec4(occNormal, 0.0);\n"
+        "  vNormal = normalize(n.xyz);\n"
+        "  gl_Position = occProjectionMatrix * occWorldViewMatrix * occModelWorldMatrix * occVertex;\n"
+        "}\n";
+
+    static const char* kFS =
+        "varying vec3 vNormal;\n"
+        "void main() {\n"
+        "  float z = clamp(gl_FragCoord.z, 0.0, 1.0) * 0.98 + 0.01;\n"
+        "  float zScaled = z * 255.0;\n"
+        "  float hi = floor(zScaled) / 255.0;\n"
+        "  float lo = fract(zScaled);\n"
+        "  float facing = clamp(abs(normalize(vNormal).z), 0.0, 1.0) * 0.95 + 0.05;\n"
+        "  occSetFragColor(vec4(hi, lo, facing, 1.0));\n"
+        "}\n";
+
+    Handle(Graphic3d_ShaderProgram) prog = new Graphic3d_ShaderProgram();
+    prog->AttachShader(Graphic3d_ShaderObject::CreateFromSource(Graphic3d_TOS_VERTEX, kVS));
+    prog->AttachShader(Graphic3d_ShaderObject::CreateFromSource(Graphic3d_TOS_FRAGMENT, kFS));
+    return prog;
+}
+
+// -----------------------------------------------------------------------------
+// Exact O(W*H) 2D Euclidean Distance + Voronoi Nearest-Seed Transform
+// -----------------------------------------------------------------------------
+
+static void EDT1DArg(
+    const float* f, float* d, int* argmin, int n,
+    std::vector<int>& v, std::vector<double>& z)
+{
     int k = 0;
     v[0] = 0;
     z[0] = -1e30;
@@ -480,48 +569,75 @@ static void EDT1D(const float* f, float* d, int n, std::vector<int>& v, std::vec
         int r = v[k];
         float diff = static_cast<float>(q - r);
         d[q] = diff * diff + f[r];
+        if (argmin) argmin[q] = r;
     }
 }
 
-static void RunEDT2D(int w, int h, std::vector<float>& grid) {
+static void RunEDT2DWithNearest(
+    int w, int h,
+    std::vector<float>& grid,
+    std::vector<int>* outNearest)
+{
+    const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
     const int maxDim = std::max(w, h);
     std::vector<int> v(static_cast<size_t>(maxDim));
     std::vector<double> z(static_cast<size_t>(maxDim) + 1);
     std::vector<float> colIn(static_cast<size_t>(h));
     std::vector<float> colOut(static_cast<size_t>(h));
-    std::vector<float> rowOut(static_cast<size_t>(w));
+    std::vector<int> colArg(static_cast<size_t>(h));
+    std::vector<int> colNearestY;
+    if (outNearest) {
+        colNearestY.assign(total, 0);
+        outNearest->assign(total, -1);
+    }
 
+    // Pass 1: along columns
     for (int x = 0; x < w; ++x) {
         for (int y = 0; y < h; ++y) {
             colIn[y] = grid[static_cast<size_t>(y) * w + x];
         }
-        EDT1D(colIn.data(), colOut.data(), h, v, z);
+        EDT1DArg(colIn.data(), colOut.data(), outNearest ? colArg.data() : nullptr, h, v, z);
         for (int y = 0; y < h; ++y) {
-            grid[static_cast<size_t>(y) * w + x] = colOut[y];
+            size_t idx = static_cast<size_t>(y) * w + x;
+            grid[idx] = colOut[y];
+            if (outNearest) colNearestY[idx] = colArg[y];
         }
     }
 
+    // Pass 2: along rows
+    std::vector<float> rowOut(static_cast<size_t>(w));
+    std::vector<int> rowArg(static_cast<size_t>(w));
     for (int y = 0; y < h; ++y) {
-        float* rowPtr = grid.data() + static_cast<size_t>(y) * w;
-        EDT1D(rowPtr, rowOut.data(), w, v, z);
+        size_t rowBase = static_cast<size_t>(y) * w;
+        float* rowPtr = grid.data() + rowBase;
+        EDT1DArg(rowPtr, rowOut.data(), outNearest ? rowArg.data() : nullptr, w, v, z);
         for (int x = 0; x < w; ++x) {
             rowPtr[x] = std::sqrt(std::max(0.0f, rowOut[x]));
+            if (outNearest) {
+                int sx = rowArg[x];
+                int sy = colNearestY[rowBase + sx];
+                (*outNearest)[rowBase + x] = sy * w + sx;
+            }
         }
     }
 }
 
-static void ComputeOuterSilhouetteEDT(
+// Compute 2D Outermost Silhouette Distance + Nearest Seed + Seed List
+static void ComputeOuterSilhouetteData(
     int w, int h,
     const std::vector<uint8_t>& objMask,
-    bool includeInnerHoles,
-    std::vector<float>& outDist)
+    std::vector<float>& outDist,
+    std::vector<int>& outNearest,
+    std::vector<int>& outSeeds)
 {
     const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
     constexpr float kInf = 1e9f;
     outDist.assign(total, kInf);
+    outNearest.assign(total, -1);
+    outSeeds.clear();
     if (objMask.size() != total) return;
 
-    // Step 1: Flood-fill exterior background from all 4 borders
+    // Flood-fill exterior background from all 4 borders
     std::vector<uint8_t> exteriorBg(total, 0);
     std::vector<int> queue;
     queue.reserve(total / 4);
@@ -554,42 +670,6 @@ static void ComputeOuterSilhouetteEDT(
         if (y + 1 < h) pushIfBg(x, y + 1);
     }
 
-    std::vector<uint8_t> bgBoundaryMask = exteriorBg;
-    if (includeInnerHoles) {
-        std::vector<uint8_t> visited(total, 0);
-        std::vector<int> comp;
-        for (size_t i = 0; i < total; ++i) {
-            if (objMask[i] == 0 && exteriorBg[i] == 0 && visited[i] == 0) {
-                comp.clear();
-                visited[i] = 1;
-                comp.push_back(static_cast<int>(i));
-                size_t ch = 0;
-                while (ch < comp.size()) {
-                    int cIdx = comp[ch++];
-                    int cx = cIdx % w;
-                    int cy = cIdx / w;
-                    auto tryN = [&](int nx, int ny) {
-                        size_t ni = static_cast<size_t>(ny) * w + nx;
-                        if (objMask[ni] == 0 && exteriorBg[ni] == 0 && visited[ni] == 0) {
-                            visited[ni] = 1;
-                            comp.push_back(static_cast<int>(ni));
-                        }
-                    };
-                    if (cx > 0) tryN(cx - 1, cy);
-                    if (cx + 1 < w) tryN(cx + 1, cy);
-                    if (cy > 0) tryN(cx, cy - 1);
-                    if (cy + 1 < h) tryN(cx, cy + 1);
-                }
-                if (comp.size() >= 24) {
-                    for (int cIdx : comp) {
-                        bgBoundaryMask[static_cast<size_t>(cIdx)] = 1;
-                    }
-                }
-            }
-        }
-    }
-
-    bool anySeed = false;
     for (int y = 0; y < h; ++y) {
         const size_t row = static_cast<size_t>(y) * w;
         for (int x = 0; x < w; ++x) {
@@ -597,20 +677,211 @@ static void ComputeOuterSilhouetteEDT(
             if (objMask[idx] == 0) continue;
 
             bool touchesBg = false;
-            if (x > 0 && bgBoundaryMask[idx - 1]) touchesBg = true;
-            else if (x + 1 < w && bgBoundaryMask[idx + 1]) touchesBg = true;
-            else if (y > 0 && bgBoundaryMask[idx - w]) touchesBg = true;
-            else if (y + 1 < h && bgBoundaryMask[idx + w]) touchesBg = true;
+            if (x > 0 && exteriorBg[idx - 1]) touchesBg = true;
+            else if (x + 1 < w && exteriorBg[idx + 1]) touchesBg = true;
+            else if (y > 0 && exteriorBg[idx - w]) touchesBg = true;
+            else if (y + 1 < h && exteriorBg[idx + w]) touchesBg = true;
 
             if (touchesBg) {
                 outDist[idx] = 0.0f;
-                anySeed = true;
+                outSeeds.push_back(static_cast<int>(idx));
+            }
+        }
+    }
+
+    if (!outSeeds.empty()) {
+        RunEDT2DWithNearest(w, h, outDist, &outNearest);
+    }
+}
+
+// Compute Perspective / Studio Light-Shadow Weight Multiplier along Outer Silhouette Seeds
+static void ComputeOuterStyleWeights(
+    int w, int h,
+    const std::vector<uint8_t>& objMask,
+    const std::vector<float>& depth01,
+    bool hasValidDepth,
+    const std::vector<int>& outerSeeds,
+    OuterLineStyle style,
+    std::vector<float>& outWeights)
+{
+    const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
+    outWeights.assign(total, 1.0f);
+    if (outerSeeds.empty() || style == OuterLineStyle::Uniform) return;
+
+    // Normalize 3D depth strictly across the outer contour seeds so foreground (Red arrow) = 1.0 and background (Blue arrow) = 0.0
+    float zMin = 1.0f, zMax = 0.0f;
+    if (hasValidDepth && depth01.size() == total) {
+        for (int idx : outerSeeds) {
+            float z = depth01[static_cast<size_t>(idx)];
+            if (z < zMin) zMin = z;
+            if (z > zMax) zMax = z;
+        }
+    }
+    const float zRange = std::max(zMax - zMin, 1e-4f);
+
+    std::vector<uint8_t> isSeed(total, 0);
+    for (int idx : outerSeeds) {
+        isSeed[static_cast<size_t>(idx)] = 1;
+        int x = idx % w;
+        int y = idx / w;
+
+        // 1. 3D Depth Proximity factor (1.0 = closest foreground, 0.0 = farthest background)
+        float depthNear = 0.5f;
+        if (hasValidDepth && depth01.size() == total && (zMax - zMin) > 1e-4f) {
+            depthNear = std::clamp(1.0f - (depth01[static_cast<size_t>(idx)] - zMin) / zRange, 0.0f, 1.0f);
+        } else {
+            // Fallback diagonal perspective if depth unavailable
+            depthNear = std::clamp(0.5f * (static_cast<float>(x) / w) + 0.5f * (static_cast<float>(y) / h), 0.0f, 1.0f);
+        }
+
+        // 2. 2D Outward Normal -> Studio Light/Shadow factor (top-left lit = thin, bottom-right grounded = bold)
+        float gx = 0.0f, gy = 0.0f;
+        for (int dy = -2; dy <= 2; ++dy) {
+            int ny = std::clamp(y + dy, 0, h - 1);
+            for (int dx = -2; dx <= 2; ++dx) {
+                int nx = std::clamp(x + dx, 0, w - 1);
+                float val = objMask[static_cast<size_t>(ny) * w + nx] ? 1.0f : 0.0f;
+                gx -= val * static_cast<float>(dx);
+                gy -= val * static_cast<float>(dy);
+            }
+        }
+        float gl = std::sqrt(gx * gx + gy * gy);
+        float shadowFactor = 0.5f;
+        if (gl > 1e-4f) {
+            gx /= gl;
+            gy /= gl;
+            // Light from top-left (-0.65, -0.76); opposite shadow side (+0.65, +0.76) gets heavier stroke!
+            float dotShadow = gx * 0.65f + gy * 0.76f;
+            shadowFactor = std::clamp((dotShadow + 1.0f) * 0.5f, 0.0f, 1.0f);
+        }
+
+        float wMult = 1.0f;
+        if (style == OuterLineStyle::Depth) {
+            // Red arrow foreground -> 1.50x thick; Blue arrow background -> 0.35x delicate
+            wMult = 0.35f + 1.15f * std::pow(depthNear, 0.85f);
+        } else if (style == OuterLineStyle::Light) {
+            // Hand-sketch studio light weight: lit top-left 0.40x -> shadow bottom-right 1.48x
+            wMult = 0.40f + 1.08f * shadowFactor;
+        } else {
+            // Hybrid ID signature: 65% depth perspective + 35% grounded light/shadow weight
+            float comb = 0.65f * depthNear + 0.35f * shadowFactor;
+            wMult = 0.38f + 1.14f * comb;
+        }
+        outWeights[static_cast<size_t>(idx)] = wMult;
+    }
+
+    // Smooth weights along the contour seeds (6 passes -> silky calligraphy taper!)
+    std::vector<float> tmp(outerSeeds.size());
+    for (int iter = 0; iter < 6; ++iter) {
+        for (size_t k = 0; k < outerSeeds.size(); ++k) {
+            int idx = outerSeeds[k];
+            int x = idx % w;
+            int y = idx / w;
+            float sum = outWeights[static_cast<size_t>(idx)] * 2.0f;
+            float cnt = 2.0f;
+            for (int dy = -2; dy <= 2; ++dy) {
+                int ny = y + dy;
+                if (ny < 0 || ny >= h) continue;
+                for (int dx = -2; dx <= 2; ++dx) {
+                    int nx = x + dx;
+                    if (nx < 0 || nx >= w) continue;
+                    size_t ni = static_cast<size_t>(ny) * w + nx;
+                    if (isSeed[ni]) {
+                        sum += outWeights[ni];
+                        cnt += 1.0f;
+                    }
+                }
+            }
+            tmp[k] = sum / cnt;
+        }
+        for (size_t k = 0; k < outerSeeds.size(); ++k) {
+            outWeights[static_cast<size_t>(outerSeeds[k])] = tmp[k];
+        }
+    }
+}
+
+// Compute Internal Part-Overlap & Curved Grazing Silhouettes (fixes disappearing curved edges!)
+static void ComputeInternalSilhouettesEDT(
+    int w, int h,
+    const std::vector<uint8_t>& objMask,
+    const std::vector<float>& depth01,
+    const std::vector<float>& normalZ,
+    bool hasValidDepth,
+    std::vector<float>& outDist,
+    std::vector<int>& outNearest)
+{
+    const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
+    constexpr float kInf = 1e9f;
+    outDist.assign(total, kInf);
+    outNearest.assign(total, -1);
+    if (!hasValidDepth || depth01.size() != total || objMask.size() != total) return;
+
+    float zMin = 1.0f, zMax = 0.0f;
+    for (size_t i = 0; i < total; ++i) {
+        if (objMask[i]) {
+            float z = depth01[i];
+            if (z < zMin) zMin = z;
+            if (z > zMax) zMax = z;
+        }
+    }
+    const float zRange = std::max(zMax - zMin, 1e-4f);
+    const float jumpThresh = zRange * 0.016f;
+    const float slopeBias = zRange * 0.0035f;
+    const float grazingDepthDiff = zRange * 0.0055f;
+
+    bool anySeed = false;
+    for (int y = 1; y < h - 2; ++y) {
+        const size_t row = static_cast<size_t>(y) * w;
+        for (int x = 1; x < w - 2; ++x) {
+            const size_t idx = row + x;
+            if (!objMask[idx]) continue;
+
+            // 1. Horizontal 2nd-order depth discontinuity (part overlapping part!)
+            if (objMask[idx - 1] && objMask[idx + 1] && objMask[idx + 2]) {
+                float d0 = std::fabs(depth01[idx] - depth01[idx - 1]);
+                float d1 = depth01[idx + 1] - depth01[idx];
+                float d2 = std::fabs(depth01[idx + 2] - depth01[idx + 1]);
+                float jump = std::fabs(d1);
+                float slope = std::max(d0, d2);
+                if (jump > jumpThresh && jump > slope * 3.8f + slopeBias) {
+                    size_t frontIdx = (d1 > 0.0f) ? idx : (idx + 1);
+                    outDist[frontIdx] = 0.0f;
+                    anySeed = true;
+                }
+            }
+
+            // 2. Vertical 2nd-order depth discontinuity
+            if (objMask[idx - w] && objMask[idx + w] && objMask[idx + 2 * w]) {
+                float d0 = std::fabs(depth01[idx] - depth01[idx - w]);
+                float d1 = depth01[idx + w] - depth01[idx];
+                float d2 = std::fabs(depth01[idx + 2 * w] - depth01[idx + w]);
+                float jump = std::fabs(d1);
+                float slope = std::max(d0, d2);
+                if (jump > jumpThresh && jump > slope * 3.8f + slopeBias) {
+                    size_t frontIdx = (d1 > 0.0f) ? idx : (idx + w);
+                    outDist[frontIdx] = 0.0f;
+                    anySeed = true;
+                }
+            }
+
+            // 3. Smooth curved grazing rim overlapping a recessed surface behind it (e.g. rounded head/speaker rim)
+            if (normalZ.size() == total && normalZ[idx] < 0.16f) {
+                float zCur = depth01[idx];
+                bool nearStep =
+                    (objMask[idx - 1] && (depth01[idx - 1] - zCur) > grazingDepthDiff) ||
+                    (objMask[idx + 1] && (depth01[idx + 1] - zCur) > grazingDepthDiff) ||
+                    (objMask[idx - w] && (depth01[idx - w] - zCur) > grazingDepthDiff) ||
+                    (objMask[idx + w] && (depth01[idx + w] - zCur) > grazingDepthDiff);
+                if (nearStep) {
+                    outDist[idx] = 0.0f;
+                    anySeed = true;
+                }
             }
         }
     }
 
     if (anySeed) {
-        RunEDT2D(w, h, outDist);
+        RunEDT2DWithNearest(w, h, outDist, &outNearest);
     }
 }
 
@@ -632,16 +903,22 @@ static void ComputeInnerLinesEDT(
         }
     }
     if (anySeed) {
-        RunEDT2D(w, h, outDist);
+        RunEDT2DWithNearest(w, h, outDist, nullptr);
     }
 }
 
 static void CompositeLineArtBGRA(
     int w, int h,
+    bool useBeautyColorOrShade,
+    const std::vector<uint8_t>& beautyRGB,
     const std::vector<float>& innerInk,
     const std::vector<float>& innerDist,
     const std::vector<uint8_t>& objMask,
     const std::vector<float>& outerDist,
+    const std::vector<int>& outerNearest,
+    const std::vector<float>& outerWeight,
+    bool drawInternalSil,
+    const std::vector<float>& intSilDist,
     float outerWidthPx,
     float innerWidthPx,
     bool transparentBg,
@@ -651,56 +928,90 @@ static void CompositeLineArtBGRA(
     outBGRA.resize(total * 4);
 
     const bool drawOuter = (outerWidthPx > 0.05f) && (outerDist.size() == total);
-    const float outerHalf = outerWidthPx * 0.5f;
+    const bool hasOuterNearest = (outerNearest.size() == total) && (outerWeight.size() == total);
 
-    const bool drawInner = (innerWidthPx > 0.05f) && (innerInk.size() == total);
+    const bool drawInner = (!useBeautyColorOrShade) && (innerWidthPx > 0.05f) && (innerInk.size() == total);
     const bool dilateInner = drawInner && (innerWidthPx > 1.05f) && (innerDist.size() == total);
     const float innerExtraHalf = (innerWidthPx - 1.0f) * 0.5f;
 
+    const bool doIntSil = drawInternalSil && (intSilDist.size() == total);
+    // Internal overlap contour thickness: clearly legible, between inner and outer weight
+    const float intSilHalf = std::max(std::max(0.75f, innerWidthPx * 0.65f), outerWidthPx * 0.24f);
+
     for (size_t i = 0; i < total; ++i) {
-        float inVal = 0.0f;
-        if (drawInner) {
+        // 1. Variable-thickness perspective outer silhouette ink
+        float outInk = 0.0f;
+        if (drawOuter) {
+            float dOut = outerDist[i];
+            if (dOut < outerWidthPx * 0.9f + 2.0f) {
+                float mult = 1.0f;
+                if (hasOuterNearest) {
+                    int sIdx = outerNearest[i];
+                    if (sIdx >= 0 && static_cast<size_t>(sIdx) < total) {
+                        mult = outerWeight[static_cast<size_t>(sIdx)];
+                    }
+                }
+                float localHalf = outerWidthPx * mult * 0.5f;
+                if (dOut < localHalf + 1.0f) {
+                    outInk = std::clamp(localHalf + 0.5f - dOut, 0.0f, 1.0f);
+                }
+            }
+        }
+
+        // 2. Internal part-overlap & curved grazing silhouette ink
+        float silInk = 0.0f;
+        if (doIntSil) {
+            float dSil = intSilDist[i];
+            if (dSil < intSilHalf + 1.0f) {
+                silInk = std::clamp(intSilHalf + 0.5f - dSil, 0.0f, 1.0f);
+            }
+        }
+
+        // 3. Base surface + B-Rep inner lines
+        float baseR = kCanvasR, baseG = kCanvasG, baseB = kCanvasB;
+        float lineInk = std::max(outInk, silInk);
+
+        if (useBeautyColorOrShade && beautyRGB.size() == total * 3) {
+            baseR = static_cast<float>(beautyRGB[i * 3 + 0]);
+            baseG = static_cast<float>(beautyRGB[i * 3 + 1]);
+            baseB = static_cast<float>(beautyRGB[i * 3 + 2]);
+        } else if (drawInner) {
+            float inVal = 0.0f;
             if (!dilateInner) {
                 inVal = std::clamp(innerInk[i] * innerWidthPx, 0.0f, 1.0f);
             } else {
-                float baseIn = innerInk[i];
                 float dIn = innerDist[i];
                 float dilIn = (dIn < innerExtraHalf + 1.0f)
                                   ? std::clamp(innerExtraHalf + 0.5f - dIn, 0.0f, 1.0f)
                                   : 0.0f;
-                inVal = std::max(baseIn, dilIn);
+                inVal = std::max(innerInk[i], dilIn);
             }
+            lineInk = std::max(lineInk, inVal);
         }
 
-        float outVal = 0.0f;
-        if (drawOuter) {
-            float dOut = outerDist[i];
-            if (dOut < outerHalf + 1.0f) {
-                outVal = std::clamp(outerHalf + 0.5f - dOut, 0.0f, 1.0f);
-            }
-        }
-
-        float ink = std::max(inVal, outVal);
+        // Blend dark ink (charcoal-black 18,18,20 looks richer & less harsh than flat 0,0,0)
+        const float inv = 1.0f - lineInk;
+        uint8_t finalR = static_cast<uint8_t>(std::lround(baseR * inv + 14.0f * lineInk));
+        uint8_t finalG = static_cast<uint8_t>(std::lround(baseG * inv + 14.0f * lineInk));
+        uint8_t finalB = static_cast<uint8_t>(std::lround(baseB * inv + 16.0f * lineInk));
 
         if (!transparentBg) {
-            float inv = 1.0f - ink;
-            outBGRA[i * 4 + 0] = static_cast<uint8_t>(std::lround(kCanvasB * inv));
-            outBGRA[i * 4 + 1] = static_cast<uint8_t>(std::lround(kCanvasG * inv));
-            outBGRA[i * 4 + 2] = static_cast<uint8_t>(std::lround(kCanvasR * inv));
+            outBGRA[i * 4 + 0] = finalB;
+            outBGRA[i * 4 + 1] = finalG;
+            outBGRA[i * 4 + 2] = finalR;
             outBGRA[i * 4 + 3] = 255;
         } else {
-            bool inside = (objMask.size() == total) ? (objMask[i] != 0) : (ink > 0.0f);
+            bool inside = (objMask.size() == total) ? (objMask[i] != 0) : (lineInk > 0.0f);
             if (inside) {
-                uint8_t c = static_cast<uint8_t>(std::lround(255.0f * (1.0f - ink)));
-                outBGRA[i * 4 + 0] = c;
-                outBGRA[i * 4 + 1] = c;
-                outBGRA[i * 4 + 2] = c;
+                outBGRA[i * 4 + 0] = finalB;
+                outBGRA[i * 4 + 1] = finalG;
+                outBGRA[i * 4 + 2] = finalR;
                 outBGRA[i * 4 + 3] = 255;
             } else {
-                uint8_t a = static_cast<uint8_t>(std::lround(255.0f * ink));
-                outBGRA[i * 4 + 0] = 0;
-                outBGRA[i * 4 + 1] = 0;
-                outBGRA[i * 4 + 2] = 0;
+                uint8_t a = static_cast<uint8_t>(std::lround(255.0f * lineInk));
+                outBGRA[i * 4 + 0] = 16;
+                outBGRA[i * 4 + 1] = 14;
+                outBGRA[i * 4 + 2] = 14;
                 outBGRA[i * 4 + 3] = a;
             }
         }
@@ -750,32 +1061,39 @@ static bool SaveBGRAtoPNG(const std::wstring& wpath, int width, int height, cons
 }
 
 // -----------------------------------------------------------------------------
-// Zero-Flash Offscreen Capture: Beauty RGB + Imperceptible White-Tint Mask RGB
+// Zero-Flash Offscreen Capture:
+//   Pass 1: Beauty RGB (4x MSAA, pure white or STEP color + optional studio shading + B-Rep edges)
+//   Pass 2: GLSL 16-bit Depth + View Normal + Exact Object Mask (0x MSAA, SetImmediateUpdate=false!)
 // -----------------------------------------------------------------------------
 
-static bool CaptureColorAndMask(
+static bool CaptureBeautyAndDepthNormal(
     int w, int h,
+    std::vector<uint8_t>& outBeautyRGB,
     std::vector<float>& outInnerInk,
-    std::vector<uint8_t>& outObjMask)
+    std::vector<uint8_t>& outObjMask,
+    std::vector<float>& outDepth01,
+    std::vector<float>& outNormalZ,
+    bool& outHasValidDepth)
 {
-    if (g_app.view.IsNull() || w <= 2 || h <= 2) return false;
+    if (g_app.view.IsNull() || g_app.context.IsNull() || w <= 2 || h <= 2) return false;
 
     const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
     Quantity_Color whiteBg(kCanvasR / 255.0, kCanvasG / 255.0, kCanvasB / 255.0, Quantity_TOC_RGB);
-    // Visually indistinguishable from white (#F4F9FF), yet B-R = 11 while grayscale model has B-R = 0!
-    // Eliminates any pink/magenta flash completely!
-    Quantity_Color subtleMaskBg(244.0 / 255.0, 249.0 / 255.0, 255.0 / 255.0, Quantity_TOC_RGB);
+    Quantity_Color blackBg(0.0, 0.0, 0.0, Quantity_TOC_RGB);
 
+    // CRITICAL: Disable immediate screen redraws so ZERO intermediate frames ever flash on screen!
+    bool prevImm = g_app.view->SetImmediateUpdate(Standard_False);
     auto& rParams = g_app.view->ChangeRenderingParams();
     int prevMsaa = rParams.NbMsaaSamples;
 
-    // Pass 1: Beauty Pass (MSAA 4x, pure white background + unlit white model + black 1px B-Rep lines)
+    // Pass 1: Beauty Pass (MSAA 4x)
     g_app.view->SetBackgroundColor(whiteBg);
     rParams.NbMsaaSamples = 4;
 
     Image_PixMap colorImg;
     if (!colorImg.InitZero(Image_Format_RGB, static_cast<size_t>(w), static_cast<size_t>(h))) {
         rParams.NbMsaaSamples = prevMsaa;
+        g_app.view->SetImmediateUpdate(prevImm);
         return false;
     }
     colorImg.SetTopDown(true);
@@ -788,13 +1106,16 @@ static bool CaptureColorAndMask(
 
     if (!g_app.view->ToPixMap(colorImg, optsColor)) {
         rParams.NbMsaaSamples = prevMsaa;
+        g_app.view->SetImmediateUpdate(prevImm);
         return false;
     }
 
+    outBeautyRGB.resize(total * 3);
     outInnerInk.resize(total);
     for (int y = 0; y < h; ++y) {
         const uint8_t* row = colorImg.Row(static_cast<size_t>(y));
         const size_t base = static_cast<size_t>(y) * w;
+        std::copy(row, row + static_cast<size_t>(w) * 3, outBeautyRGB.data() + base * 3);
         for (int x = 0; x < w; ++x) {
             uint8_t r = row[x * 3 + 0];
             uint8_t g = row[x * 3 + 1];
@@ -804,41 +1125,89 @@ static bool CaptureColorAndMask(
         }
     }
 
-    // Pass 2: Subtle White-Tint Mask Pass (MSAA 0 -> zero flash, 100% GPU-proof mask!)
-    g_app.view->SetBackgroundColor(subtleMaskBg);
-    rParams.NbMsaaSamples = 0;
-
-    Image_PixMap maskImg;
-    bool okMask = maskImg.InitZero(Image_Format_RGB, static_cast<size_t>(w), static_cast<size_t>(h));
-    if (okMask) {
-        maskImg.SetTopDown(true);
-        V3d_ImageDumpOptions optsMask;
-        optsMask.Width = w;
-        optsMask.Height = h;
-        optsMask.BufferType = Graphic3d_BT_RGB;
-        optsMask.ToAdjustAspect = true;
-        okMask = g_app.view->ToPixMap(maskImg, optsMask);
-    }
-
-    // Restore pure white background and MSAA immediately
-    g_app.view->SetBackgroundColor(whiteBg);
-    rParams.NbMsaaSamples = prevMsaa;
-
+    // Pass 2: 16-bit Depth + View Normal + Object Mask Pass using custom GLSL shader on depthShape
     outObjMask.assign(total, 0);
-    if (okMask) {
-        for (int y = 0; y < h; ++y) {
-            const uint8_t* row = maskImg.Row(static_cast<size_t>(y));
-            const size_t base = static_cast<size_t>(y) * w;
-            for (int x = 0; x < w; ++x) {
-                int r = row[x * 3 + 0];
-                int b = row[x * 3 + 2];
-                // Model pixels are strictly grayscale (|b - r| <= 1); subtle white bg has b - r == 11
-                bool isBg = (b - r) >= 5;
-                outObjMask[base + x] = isBg ? 0 : 1;
+    outDepth01.assign(total, 1.0f);
+    outNormalZ.assign(total, 1.0f);
+    outHasValidDepth = false;
+
+    if (!g_app.depthShape.IsNull() && !g_app.coloredShape.IsNull()) {
+        g_app.context->Erase(g_app.coloredShape, Standard_False);
+        g_app.context->Display(g_app.depthShape, AIS_Shaded, -1, Standard_False);
+        g_app.view->SetBackgroundColor(blackBg);
+        rParams.NbMsaaSamples = 0;
+
+        Image_PixMap dnImg;
+        bool okDN = dnImg.InitZero(Image_Format_RGB, static_cast<size_t>(w), static_cast<size_t>(h));
+        if (okDN) {
+            dnImg.SetTopDown(true);
+            V3d_ImageDumpOptions optsDN;
+            optsDN.Width = w;
+            optsDN.Height = h;
+            optsDN.BufferType = Graphic3d_BT_RGB;
+            optsDN.ToAdjustAspect = true;
+            okDN = g_app.view->ToPixMap(dnImg, optsDN);
+        }
+
+        // Restore coloredShape immediately
+        g_app.context->Erase(g_app.depthShape, Standard_False);
+        g_app.context->Display(g_app.coloredShape, AIS_Shaded, 0, Standard_False);
+
+        if (okDN) {
+            size_t nonBlack = 0;
+            for (int y = 0; y < h; ++y) {
+                const uint8_t* row = dnImg.Row(static_cast<size_t>(y));
+                const size_t base = static_cast<size_t>(y) * w;
+                for (int x = 0; x < w; ++x) {
+                    uint8_t r = row[x * 3 + 0];
+                    uint8_t g = row[x * 3 + 1];
+                    uint8_t b = row[x * 3 + 2];
+                    if (r != 0 || g != 0 || b != 0) {
+                        outObjMask[base + x] = 1;
+                        float zEnc = (static_cast<float>(r) / 255.0f) + (static_cast<float>(g) / 65025.0f);
+                        outDepth01[base + x] = std::clamp((zEnc - 0.01f) / 0.98f, 0.0f, 1.0f);
+                        outNormalZ[base + x] = std::clamp((static_cast<float>(b) / 255.0f - 0.05f) / 0.95f, 0.0f, 1.0f);
+                        ++nonBlack;
+                    }
+                }
+            }
+            if (nonBlack > 16) {
+                outHasValidDepth = true;
             }
         }
     }
 
+    // Fallback mask if shader wasn't supported on ancient hardware
+    if (!outHasValidDepth) {
+        Quantity_Color subtleBg(244.0 / 255.0, 249.0 / 255.0, 255.0 / 255.0, Quantity_TOC_RGB);
+        g_app.view->SetBackgroundColor(subtleBg);
+        rParams.NbMsaaSamples = 0;
+        Image_PixMap maskImg;
+        if (maskImg.InitZero(Image_Format_RGB, static_cast<size_t>(w), static_cast<size_t>(h))) {
+            maskImg.SetTopDown(true);
+            V3d_ImageDumpOptions optsM;
+            optsM.Width = w;
+            optsM.Height = h;
+            optsM.BufferType = Graphic3d_BT_RGB;
+            optsM.ToAdjustAspect = true;
+            if (g_app.view->ToPixMap(maskImg, optsM)) {
+                for (int y = 0; y < h; ++y) {
+                    const uint8_t* row = maskImg.Row(static_cast<size_t>(y));
+                    const size_t base = static_cast<size_t>(y) * w;
+                    for (int x = 0; x < w; ++x) {
+                        int r = row[x * 3 + 0];
+                        int b = row[x * 3 + 2];
+                        outObjMask[base + x] = ((b - r) >= 5) ? 0 : 1;
+                    }
+                }
+            }
+        }
+    }
+
+    // Restore clean white background, MSAA, and immediate-update state
+    g_app.view->SetBackgroundColor(whiteBg);
+    rParams.NbMsaaSamples = prevMsaa;
+    g_app.view->SetImmediateUpdate(prevImm);
     return true;
 }
 
@@ -851,19 +1220,37 @@ static void HideCompositeOverlay() {
 
 static void RecompositeFromCache(const std::wstring& doneLabel = L"") {
     if (g_app.compWidth <= 0 || g_app.compHeight <= 0 ||
-        g_app.cachedInnerInk.empty() || g_app.cachedObjMask.empty()) {
+        g_app.cachedBeautyRGB.empty() || g_app.cachedObjMask.empty()) {
         return;
     }
 
-    if (g_app.cachedOuterDist.empty() || g_app.cachedInnerHolesFlag != g_app.includeInnerHoles) {
-        ComputeOuterSilhouetteEDT(
+    if (g_app.cachedOuterDist.empty()) {
+        ComputeOuterSilhouetteData(
             g_app.compWidth, g_app.compHeight,
-            g_app.cachedObjMask, g_app.includeInnerHoles,
-            g_app.cachedOuterDist);
-        g_app.cachedInnerHolesFlag = g_app.includeInnerHoles;
+            g_app.cachedObjMask,
+            g_app.cachedOuterDist, g_app.cachedOuterNearest, g_app.cachedOuterSeeds);
+        g_app.cachedOuterWeightValid = false;
     }
 
-    if (g_app.cachedInnerDist.empty()) {
+    if (!g_app.cachedOuterWeightValid || g_app.cachedOuterWeightStyle != g_app.outerStyle) {
+        ComputeOuterStyleWeights(
+            g_app.compWidth, g_app.compHeight,
+            g_app.cachedObjMask, g_app.cachedDepth01, g_app.cachedHasValidDepth,
+            g_app.cachedOuterSeeds, g_app.outerStyle,
+            g_app.cachedOuterWeight);
+        g_app.cachedOuterWeightStyle = g_app.outerStyle;
+        g_app.cachedOuterWeightValid = true;
+    }
+
+    if (g_app.enableInternalSil && !g_app.cachedIntSilComputed) {
+        ComputeInternalSilhouettesEDT(
+            g_app.compWidth, g_app.compHeight,
+            g_app.cachedObjMask, g_app.cachedDepth01, g_app.cachedNormalZ, g_app.cachedHasValidDepth,
+            g_app.cachedIntSilDist, g_app.cachedIntSilNearest);
+        g_app.cachedIntSilComputed = true;
+    }
+
+    if (!g_app.cachedUsedColorOrShade && g_app.cachedInnerDist.empty()) {
         ComputeInnerLinesEDT(
             g_app.compWidth, g_app.compHeight,
             g_app.cachedInnerInk, g_app.cachedInnerDist);
@@ -871,8 +1258,12 @@ static void RecompositeFromCache(const std::wstring& doneLabel = L"") {
 
     CompositeLineArtBGRA(
         g_app.compWidth, g_app.compHeight,
+        g_app.cachedUsedColorOrShade,
+        g_app.cachedBeautyRGB,
         g_app.cachedInnerInk, g_app.cachedInnerDist,
-        g_app.cachedObjMask, g_app.cachedOuterDist,
+        g_app.cachedObjMask,
+        g_app.cachedOuterDist, g_app.cachedOuterNearest, g_app.cachedOuterWeight,
+        g_app.enableInternalSil, g_app.cachedIntSilDist,
         g_app.outerWidth, g_app.innerWidth, false, g_app.compBGRA);
 
     g_app.hasComposite = true;
@@ -901,10 +1292,14 @@ static void UpdateCompositeView() {
 
     auto t0 = std::chrono::steady_clock::now();
     if (!g_app.isLoading.load()) {
-        SetStatusBadge(true, L"正在運算 2D 最外圍輪廓...", true);
+        SetStatusBadge(true, L"正在運算透視輪廓...", true);
     }
 
-    if (!CaptureColorAndMask(w, h, g_app.cachedInnerInk, g_app.cachedObjMask)) {
+    if (!CaptureBeautyAndDepthNormal(
+            w, h,
+            g_app.cachedBeautyRGB, g_app.cachedInnerInk,
+            g_app.cachedObjMask, g_app.cachedDepth01, g_app.cachedNormalZ,
+            g_app.cachedHasValidDepth)) {
         HideCompositeOverlay();
         g_app.view->Redraw();
         if (!g_app.isLoading.load()) {
@@ -915,7 +1310,10 @@ static void UpdateCompositeView() {
 
     g_app.compWidth = w;
     g_app.compHeight = h;
+    g_app.cachedUsedColorOrShade = (g_app.showStepColors || g_app.enableShading);
     g_app.cachedOuterDist.clear();
+    g_app.cachedOuterWeightValid = false;
+    g_app.cachedIntSilComputed = false;
     g_app.cachedInnerDist.clear();
 
     RecompositeFromCache();
@@ -936,36 +1334,86 @@ static void ScheduleRecomposite(UINT delayMs = 140) {
 }
 
 // -----------------------------------------------------------------------------
-// OCCT Shape & Style Management
+// Studio Soft Lighting & OCCT Shape Appearance (STEP Colors + Soft Shading)
 // -----------------------------------------------------------------------------
 
-static void ApplyShapeLineStyles(bool recomputeGeometry, bool updateComposite) {
-    if (g_app.currentShape.IsNull() || g_app.context.IsNull()) return;
+static void SetupSoftStudioLights() {
+    if (g_app.viewer.IsNull()) return;
+    // Soft high-key industrial design clay/studio lighting (sculptural, never harsh black shadows)
+    Handle(V3d_AmbientLight) amb = new V3d_AmbientLight(Quantity_Color(0.58, 0.58, 0.58, Quantity_TOC_RGB));
+    Handle(V3d_DirectionalLight) key = new V3d_DirectionalLight(
+        gp_Dir(0.55, 0.45, -0.70), Quantity_Color(0.52, 0.51, 0.49, Quantity_TOC_RGB), true);
+    Handle(V3d_DirectionalLight) fill = new V3d_DirectionalLight(
+        gp_Dir(-0.65, -0.30, -0.50), Quantity_Color(0.24, 0.25, 0.27, Quantity_TOC_RGB), true);
+    g_app.viewer->AddLight(amb);
+    g_app.viewer->AddLight(key);
+    g_app.viewer->AddLight(fill);
+    g_app.viewer->SetLightOn();
+}
+
+static void ConfigureAspectSurface(const Handle(Graphic3d_AspectFillArea3d)& asp, const Quantity_Color& col, bool shaded) {
+    if (asp.IsNull()) return;
+    asp->SetShadingModel(shaded ? Graphic3d_TypeOfShadingModel_Phong : Graphic3d_TypeOfShadingModel_Unlit);
+    asp->SetFaceCulling(Graphic3d_TypeOfBackfacingModel_DoubleSided);
+    asp->SetPolygonOffsets(Aspect_POM_Fill, 4.0f, 10.0f);
+    if (shaded) {
+        Graphic3d_MaterialAspect mat(Graphic3d_NameOfMaterial_Plaster);
+        mat.SetColor(col);
+        mat.SetAmbientColor(col);
+        mat.SetDiffuseColor(col);
+        mat.SetSpecularColor(Quantity_Color(0.14, 0.14, 0.14, Quantity_TOC_RGB));
+        mat.SetShininess(0.18f);
+        asp->SetFrontMaterial(mat);
+        asp->SetBackMaterial(mat);
+    } else {
+        asp->SetInteriorColor(col);
+    }
+}
+
+static void ApplyShapeAppearance(bool recomputeGeometry, bool updateComposite) {
+    if (g_app.coloredShape.IsNull() || g_app.context.IsNull()) return;
 
     Quantity_Color whiteCol(kCanvasR / 255.0, kCanvasG / 255.0, kCanvasB / 255.0, Quantity_TOC_RGB);
-    Handle(Prs3d_Drawer) drawer = g_app.currentShape->Attributes();
+    Quantity_Color clayWhite(0.95, 0.94, 0.92, Quantity_TOC_RGB);
+    const Quantity_Color& baseSurfCol = g_app.enableShading ? clayWhite : whiteCol;
 
+    const bool colorOrShade = (g_app.showStepColors || g_app.enableShading);
+    const float glLineW = colorOrShade ? std::max(0.5f, g_app.innerWidth) : 1.0f;
+    const bool drawBRepEdges = (!colorOrShade) || (g_app.innerWidth > 0.05f);
+
+    Handle(Prs3d_Drawer) drawer = g_app.coloredShape->Attributes();
     drawer->SetupOwnShadingAspect();
-    Handle(Prs3d_ShadingAspect) shAspect = drawer->ShadingAspect();
-    if (!shAspect.IsNull() && !shAspect->Aspect().IsNull()) {
-        shAspect->Aspect()->SetShadingModel(Graphic3d_TypeOfShadingModel_Unlit);
-        shAspect->Aspect()->SetInteriorColor(whiteCol);
-        shAspect->Aspect()->SetFaceCulling(Graphic3d_TypeOfBackfacingModel_DoubleSided);
-        shAspect->Aspect()->SetPolygonOffsets(Aspect_POM_Fill, 2.0f, 4.0f);
+    if (!drawer->ShadingAspect().IsNull()) {
+        ConfigureAspectSurface(drawer->ShadingAspect()->Aspect(), baseSurfCol, g_app.enableShading);
     }
 
-    drawer->SetDeviationAngle(0.22);
-    drawer->SetDeviationCoefficient(0.0006);
-    drawer->SetFaceBoundaryDraw(Standard_True);
+    drawer->SetDeviationAngle(0.18);
+    drawer->SetDeviationCoefficient(0.0005);
+    drawer->SetFaceBoundaryDraw(drawBRepEdges ? Standard_True : Standard_False);
     drawer->SetFaceBoundaryUpperContinuity(g_app.hideTangentEdges ? GeomAbs_C0 : GeomAbs_CN);
     drawer->SetupOwnFaceBoundaryAspect();
-    drawer->SetFaceBoundaryAspect(new Prs3d_LineAspect(Quantity_NOC_BLACK, Aspect_TOL_SOLID, 1.0f));
-    drawer->SetWireAspect(new Prs3d_LineAspect(Quantity_NOC_BLACK, Aspect_TOL_SOLID, 1.0f));
-    drawer->SetFreeBoundaryAspect(new Prs3d_LineAspect(Quantity_NOC_BLACK, Aspect_TOL_SOLID, 1.0f));
-    drawer->SetUnFreeBoundaryAspect(new Prs3d_LineAspect(Quantity_NOC_BLACK, Aspect_TOL_SOLID, 1.0f));
+    drawer->SetFaceBoundaryAspect(new Prs3d_LineAspect(Quantity_NOC_BLACK, Aspect_TOL_SOLID, glLineW));
+    drawer->SetWireAspect(new Prs3d_LineAspect(Quantity_NOC_BLACK, Aspect_TOL_SOLID, glLineW));
+    drawer->SetFreeBoundaryAspect(new Prs3d_LineAspect(Quantity_NOC_BLACK, Aspect_TOL_SOLID, glLineW));
+    drawer->SetUnFreeBoundaryAspect(new Prs3d_LineAspect(Quantity_NOC_BLACK, Aspect_TOL_SOLID, glLineW));
+
+    // Apply or clear original STEP colors per part / face
+    g_app.coloredShape->ClearCustomAspects();
+    if (g_app.showStepColors && !g_app.stepColors.empty()) {
+        for (const auto& kv : g_app.stepColors) {
+            Handle(AIS_ColoredDrawer) subD = g_app.coloredShape->CustomAspects(kv.first);
+            if (!subD.IsNull()) {
+                subD->SetupOwnShadingAspect(drawer);
+                if (!subD->ShadingAspect().IsNull()) {
+                    ConfigureAspectSurface(subD->ShadingAspect()->Aspect(), kv.second, g_app.enableShading);
+                }
+            }
+        }
+    }
 
     if (!g_app.view.IsNull()) {
-        g_app.view->SetShadingModel(Graphic3d_TypeOfShadingModel_Unlit);
+        g_app.view->SetShadingModel(
+            g_app.enableShading ? Graphic3d_TypeOfShadingModel_Phong : Graphic3d_TypeOfShadingModel_Unlit);
         g_app.view->SetComputedMode(Standard_False);
         g_app.view->Camera()->SetProjectionType(
             g_app.usePerspective
@@ -974,12 +1422,12 @@ static void ApplyShapeLineStyles(bool recomputeGeometry, bool updateComposite) {
     }
 
     if (recomputeGeometry) {
-        SetStatusBadge(true, L"正在重新計算特徵邊...", true);
+        SetStatusBadge(true, L"正在更新模型外觀...", true);
         HCURSOR prevCur = SetCursor(LoadCursor(nullptr, IDC_WAIT));
-        g_app.context->Redisplay(g_app.currentShape, Standard_False);
+        g_app.context->Redisplay(g_app.coloredShape, Standard_False);
         SetCursor(prevCur);
     } else {
-        g_app.currentShape->SynchronizeAspects();
+        g_app.coloredShape->SynchronizeAspects();
     }
 
     if (updateComposite && !g_app.view.IsNull()) {
@@ -988,17 +1436,40 @@ static void ApplyShapeLineStyles(bool recomputeGeometry, bool updateComposite) {
     }
 }
 
-static void DisplayShape(const TopoDS_Shape& shape, const gp_Pnt& center, const std::wstring& infoText) {
+static void DisplayShape(
+    const TopoDS_Shape& shape,
+    const std::vector<ShapeColorPair>& colors,
+    const gp_Pnt& center,
+    const std::wstring& infoText)
+{
     if (g_app.context.IsNull() || g_app.view.IsNull()) return;
 
     HideCompositeOverlay();
     g_app.context->RemoveAll(Standard_False);
-    g_app.currentShape = new AIS_Shape(shape);
+
+    g_app.stepColors = colors;
     g_app.modelCenter = center;
     g_app.rotPivot = center;
 
-    ApplyShapeLineStyles(false, false);
-    g_app.context->Display(g_app.currentShape, AIS_Shaded, 0, Standard_False);
+    // 1. Main beauty display shape (supports STEP original colors + soft shading + B-Rep edges)
+    g_app.coloredShape = new AIS_ColoredShape(shape);
+
+    // 2. Hidden sibling depth+normal shader shape (shares exact same TopoDS_Shape, zero extra geometry!)
+    g_app.depthShape = new AIS_Shape(shape);
+    Handle(Prs3d_Drawer) dDrawer = g_app.depthShape->Attributes();
+    dDrawer->SetupOwnShadingAspect();
+    dDrawer->SetFaceBoundaryDraw(Standard_False);
+    if (!dDrawer->ShadingAspect().IsNull() && !dDrawer->ShadingAspect()->Aspect().IsNull()) {
+        auto asp = dDrawer->ShadingAspect()->Aspect();
+        asp->SetShadingModel(Graphic3d_TypeOfShadingModel_Unlit);
+        asp->SetFaceCulling(Graphic3d_TypeOfBackfacingModel_DoubleSided);
+        if (!g_app.depthNormalShader.IsNull()) {
+            asp->SetShaderProgram(g_app.depthNormalShader);
+        }
+    }
+
+    ApplyShapeAppearance(false, false);
+    g_app.context->Display(g_app.coloredShape, AIS_Shaded, 0, Standard_False);
 
     g_app.view->SetProj(V3d_XposYnegZpos);
     g_app.view->FitAll(0.08, Standard_False);
@@ -1009,8 +1480,9 @@ static void DisplayShape(const TopoDS_Shape& shape, const gp_Pnt& center, const 
     UpdateCompositeView();
 }
 
-static TopoDS_Shape BuildDefaultDemoShape(gp_Pnt& outCenter) {
+static TopoDS_Shape BuildDefaultDemoShape(gp_Pnt& outCenter, std::vector<ShapeColorPair>& outColors) {
     outCenter = gp_Pnt(0.0, 0.0, 27.0);
+    outColors.clear();
     try {
         TopoDS_Shape body = BRepPrimAPI_MakeBox(gp_Pnt(-50.0, -30.0, 0.0), gp_Pnt(50.0, 30.0, 36.0)).Shape();
 
@@ -1028,17 +1500,25 @@ static TopoDS_Shape BuildDefaultDemoShape(gp_Pnt& outCenter) {
         fil.Build();
         if (fil.IsDone()) body = fil.Shape();
 
-        TopoDS_Shape boss = BRepPrimAPI_MakeBox(gp_Pnt(-38.0, -18.0, 36.0), gp_Pnt(-4.0, 18.0, 54.0)).Shape();
-        BRepAlgoAPI_Fuse fuser(body, boss);
-        if (fuser.IsDone()) body = fuser.Shape();
-
         TopoDS_Shape cyl = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(22.0, 0.0, -5.0), gp_Dir(0.0, 0.0, 1.0)), 13.0, 50.0).Shape();
         BRepAlgoAPI_Cut cutter(body, cyl);
         if (cutter.IsDone()) body = cutter.Shape();
 
-        BRepMesh_IncrementalMesh mesher(body, 0.08, Standard_False, 0.2, Standard_True);
+        // Separate orange boss block so user can preview "STEP Color" + "Shading" right on startup!
+        TopoDS_Shape boss = BRepPrimAPI_MakeBox(gp_Pnt(-38.0, -18.0, 36.0), gp_Pnt(-4.0, 18.0, 54.0)).Shape();
+
+        BRep_Builder b;
+        TopoDS_Compound comp;
+        b.MakeCompound(comp);
+        b.Add(comp, body);
+        b.Add(comp, boss);
+
+        outColors.emplace_back(body, Quantity_Color(0.92, 0.90, 0.86, Quantity_TOC_RGB)); // Warm ID ivory
+        outColors.emplace_back(boss, Quantity_Color(0.95, 0.38, 0.12, Quantity_TOC_RGB)); // Signature orange
+
+        BRepMesh_IncrementalMesh mesher(comp, 0.08, Standard_False, 0.18, Standard_True);
         mesher.Perform();
-        return body;
+        return comp;
     } catch (...) {
         outCenter = gp_Pnt(50.0, 30.0, 20.0);
         return BRepPrimAPI_MakeBox(100.0, 60.0, 40.0).Shape();
@@ -1046,8 +1526,76 @@ static TopoDS_Shape BuildDefaultDemoShape(gp_Pnt& outCenter) {
 }
 
 // -----------------------------------------------------------------------------
-// Async STEP Loading with Real 0% -> 100% Progress Bar
+// Recursive XCAF STEP Color Extractor + Async STEP Loader
 // -----------------------------------------------------------------------------
+
+static bool QueryXCAFLabelColor(const Handle(XCAFDoc_ColorTool)& cTool, const TDF_Label& lbl, Quantity_Color& outCol) {
+    if (cTool.IsNull()) return false;
+    if (cTool->GetColor(lbl, XCAFDoc_ColorSurf, outCol)) return true;
+    if (cTool->GetColor(lbl, XCAFDoc_ColorGen, outCol)) return true;
+    if (cTool->GetColor(lbl, XCAFDoc_ColorCurv, outCol)) return true;
+    return false;
+}
+
+static void TraverseXCAFLabel(
+    const TDF_Label& label,
+    const TopLoc_Location& parentLoc,
+    bool hasInheritedCol,
+    const Quantity_Color& inheritedCol,
+    const Handle(XCAFDoc_ShapeTool)& sTool,
+    const Handle(XCAFDoc_ColorTool)& cTool,
+    BRep_Builder& builder,
+    TopoDS_Compound& rootComp,
+    std::vector<ShapeColorPair>& outColors)
+{
+    Quantity_Color curCol = inheritedCol;
+    bool hasCol = hasInheritedCol;
+    Quantity_Color ownCol;
+    if (QueryXCAFLabelColor(cTool, label, ownCol)) {
+        curCol = ownCol;
+        hasCol = true;
+    }
+
+    if (XCAFDoc_ShapeTool::IsReference(label)) {
+        TopLoc_Location loc = parentLoc * XCAFDoc_ShapeTool::GetLocation(label);
+        TDF_Label refLabel;
+        if (XCAFDoc_ShapeTool::GetReferredShape(label, refLabel)) {
+            TraverseXCAFLabel(refLabel, loc, hasCol, curCol, sTool, cTool, builder, rootComp, outColors);
+        }
+        return;
+    }
+
+    if (XCAFDoc_ShapeTool::IsAssembly(label)) {
+        NCollection_Sequence<TDF_Label> comps;
+        XCAFDoc_ShapeTool::GetComponents(label, comps);
+        for (int i = 1; i <= comps.Length(); ++i) {
+            TraverseXCAFLabel(comps.Value(i), parentLoc, hasCol, curCol, sTool, cTool, builder, rootComp, outColors);
+        }
+        return;
+    }
+
+    TopoDS_Shape s = XCAFDoc_ShapeTool::GetShape(label);
+    if (s.IsNull()) return;
+
+    TopoDS_Shape located = s.Located(parentLoc * s.Location());
+    builder.Add(rootComp, located);
+    if (hasCol) {
+        outColors.emplace_back(located, curCol);
+    }
+
+    // Check individual face / sub-shape color overrides
+    NCollection_Sequence<TDF_Label> subLabels;
+    XCAFDoc_ShapeTool::GetSubShapes(label, subLabels);
+    for (int i = 1; i <= subLabels.Length(); ++i) {
+        Quantity_Color subCol;
+        if (QueryXCAFLabelColor(cTool, subLabels.Value(i), subCol)) {
+            TopoDS_Shape subS = XCAFDoc_ShapeTool::GetShape(subLabels.Value(i));
+            if (!subS.IsNull()) {
+                outColors.emplace_back(subS.Located(parentLoc * subS.Location()), subCol);
+            }
+        }
+    }
+}
 
 static std::wstring StatusToString(IFSelect_ReturnStatus st) {
     switch (st) {
@@ -1081,7 +1629,7 @@ static void LoadStepAsync(std::wstring wpath) {
     g_app.loadAnimTick = 0;
     SetLoadingStage(L"讀取 STEP");
     SetStatusBadge(true, L"載入中 · 讀取 STEP (0.0s)", true);
-    SetTimer(g_app.hwndMain, TIMER_LOAD_TICK, 90, nullptr);
+    SetTimer(g_app.hwndMain, TIMER_LOAD_TICK, 85, nullptr);
 
     std::thread([wpath]() {
         auto t0 = std::chrono::steady_clock::now();
@@ -1100,13 +1648,14 @@ static void LoadStepAsync(std::wstring wpath) {
                 return;
             }
 
-            // Stage 1 (0% -> 40%): Stream read with real byte counter
+            // Stage 1 (2% -> 40%): Load via STEPCAFControl_Reader to preserve all STEP colors!
             CountingFileBuf countBuf(rawFile, totalBytes, g_app.loadProgress, 0.02, 0.40);
             std::istream countingStream(&countBuf);
 
             std::string utf8Name = WideToUtf8(fileName);
-            STEPControl_Reader reader;
-            IFSelect_ReturnStatus status = reader.ReadStream(utf8Name.c_str(), countingStream);
+            STEPCAFControl_Reader cafReader;
+            cafReader.SetColorMode(true);
+            IFSelect_ReturnStatus status = cafReader.ReadStream(utf8Name.c_str(), countingStream);
             rawFile.close();
 
             if (status != IFSelect_RetDone) {
@@ -1115,13 +1664,40 @@ static void LoadStepAsync(std::wstring wpath) {
                 return;
             }
 
-            // Stage 2 (40% -> 72%): Transfer B-Rep roots with OCCT progress indicator
+            // Stage 2 (40% -> 72%): Transfer XCAF document with colors + assembly hierarchy
             g_app.loadProgress.store(0.40, std::memory_order_relaxed);
-            SetLoadingStage(L"轉換幾何");
-            Handle(AppProgressIndicator) piTransfer = new AppProgressIndicator(g_app.loadProgress, 0.40, 0.72);
-            reader.TransferRoots(piTransfer->Start());
+            SetLoadingStage(L"轉換幾何與顏色");
 
-            TopoDS_Shape shape = reader.OneShape();
+            Handle(TDocStd_Document) doc;
+            XCAFApp_Application::GetApplication()->NewDocument("MDTV-XCAF", doc);
+            Handle(AppProgressIndicator) piTransfer = new AppProgressIndicator(g_app.loadProgress, 0.40, 0.72);
+            bool okXcaf = cafReader.Transfer(doc, piTransfer->Start());
+
+            TopoDS_Shape shape;
+            std::vector<ShapeColorPair> extractedColors;
+            if (okXcaf && !doc.IsNull()) {
+                Handle(XCAFDoc_ShapeTool) sTool = XCAFDoc_DocumentTool::ShapeTool(doc->Main());
+                Handle(XCAFDoc_ColorTool) cTool = XCAFDoc_DocumentTool::ColorTool(doc->Main());
+                NCollection_Sequence<TDF_Label> freeShapes;
+                sTool->GetFreeShapes(freeShapes);
+
+                BRep_Builder builder;
+                TopoDS_Compound rootComp;
+                builder.MakeCompound(rootComp);
+                for (int i = 1; i <= freeShapes.Length(); ++i) {
+                    TraverseXCAFLabel(
+                        freeShapes.Value(i), TopLoc_Location(),
+                        false, Quantity_NOC_WHITE,
+                        sTool, cTool, builder, rootComp, extractedColors);
+                }
+                shape = rootComp;
+            }
+
+            if (shape.IsNull()) {
+                // Fallback to plain geometry reader if XCAF yielded empty compound
+                shape = cafReader.Reader().OneShape();
+            }
+
             if (shape.IsNull()) {
                 g_app.isLoading = false;
                 PostFailMessage(L"此 STEP 檔未包含可顯示的 3D 幾何實體：\n" + fileName);
@@ -1131,7 +1707,7 @@ static void LoadStepAsync(std::wstring wpath) {
             Bnd_Box bbox;
             BRepBndLib::Add(shape, bbox);
             double x1 = 0, y1 = 0, z1 = 0, x2 = 0, y2 = 0, z2 = 0;
-            double linDefl = 0.25;
+            double linDefl = 0.2;
             gp_Pnt center(0.0, 0.0, 0.0);
             if (!bbox.IsVoid()) {
                 bbox.Get(x1, y1, z1, x2, y2, z2);
@@ -1139,11 +1715,11 @@ static void LoadStepAsync(std::wstring wpath) {
                 double dx = x2 - x1, dy = y2 - y1, dz = z2 - z1;
                 double diag = std::sqrt(dx * dx + dy * dy + dz * dz);
                 if (diag > 1e-6) {
-                    linDefl = std::clamp(diag * 0.0008, 0.02, 1.5);
+                    linDefl = std::clamp(diag * 0.0005, 0.02, 1.0);
                 }
             }
 
-            // Stage 3 (72% -> 98%): Multi-threaded meshing with OCCT progress indicator
+            // Stage 3 (72% -> 98%): Multi-threaded high-quality meshing (Angle = 0.18 rad prevents edge clipping)
             g_app.loadProgress.store(0.72, std::memory_order_relaxed);
             SetLoadingStage(L"建立網格");
             Handle(AppProgressIndicator) piMesh = new AppProgressIndicator(g_app.loadProgress, 0.72, 0.98);
@@ -1151,7 +1727,7 @@ static void LoadStepAsync(std::wstring wpath) {
             mesher.SetShape(shape);
             mesher.ChangeParameters().Deflection = linDefl;
             mesher.ChangeParameters().Relative = Standard_False;
-            mesher.ChangeParameters().Angle = 0.25;
+            mesher.ChangeParameters().Angle = 0.18;
             mesher.ChangeParameters().InParallel = Standard_True;
             mesher.Perform(piMesh->Start());
 
@@ -1162,6 +1738,7 @@ static void LoadStepAsync(std::wstring wpath) {
 
             auto* res = new LoadedStepResult();
             res->shape = shape;
+            res->colors = std::move(extractedColors);
             res->fileName = fileName;
             res->elapsedSec = sec;
             res->sizeX = x2 - x1;
@@ -1232,9 +1809,16 @@ static void SaveScreenshotDialog() {
     SetStatusBadge(true, L"正在算圖並匯出高畫質 PNG...", true);
     HCURSOR prevCur = SetCursor(LoadCursor(nullptr, IDC_WAIT));
 
+    const bool useColorOrShade = (g_app.showStepColors || g_app.enableShading);
+    std::vector<uint8_t> expBeauty;
     std::vector<float> expInnerInk;
     std::vector<uint8_t> expObjMask;
-    bool okCap = CaptureColorAndMask(expW, expH, expInnerInk, expObjMask);
+    std::vector<float> expDepth;
+    std::vector<float> expNormZ;
+    bool expHasDepth = false;
+
+    bool okCap = CaptureBeautyAndDepthNormal(
+        expW, expH, expBeauty, expInnerInk, expObjMask, expDepth, expNormZ, expHasDepth);
 
     if (!okCap) {
         SetCursor(prevCur);
@@ -1244,16 +1828,26 @@ static void SaveScreenshotDialog() {
         return;
     }
 
-    std::vector<float> expOuterDist;
-    std::vector<float> expInnerDist;
-    ComputeOuterSilhouetteEDT(expW, expH, expObjMask, g_app.includeInnerHoles, expOuterDist);
-    ComputeInnerLinesEDT(expW, expH, expInnerInk, expInnerDist);
+    std::vector<float> expOuterDist, expOuterWeight, expIntSilDist, expInnerDist;
+    std::vector<int> expOuterNearest, expOuterSeeds, expIntSilNearest;
+
+    ComputeOuterSilhouetteData(expW, expH, expObjMask, expOuterDist, expOuterNearest, expOuterSeeds);
+    ComputeOuterStyleWeights(expW, expH, expObjMask, expDepth, expHasDepth, expOuterSeeds, g_app.outerStyle, expOuterWeight);
+    if (g_app.enableInternalSil) {
+        ComputeInternalSilhouettesEDT(expW, expH, expObjMask, expDepth, expNormZ, expHasDepth, expIntSilDist, expIntSilNearest);
+    }
+    if (!useColorOrShade) {
+        ComputeInnerLinesEDT(expW, expH, expInnerInk, expInnerDist);
+    }
 
     std::vector<uint8_t> expBGRA;
     CompositeLineArtBGRA(
         expW, expH,
+        useColorOrShade, expBeauty,
         expInnerInk, expInnerDist,
-        expObjMask, expOuterDist,
+        expObjMask,
+        expOuterDist, expOuterNearest, expOuterWeight,
+        g_app.enableInternalSil, expIntSilDist,
         g_app.outerWidth * scale, g_app.innerWidth * scale,
         g_app.transparentExport, expBGRA);
 
@@ -1278,9 +1872,6 @@ static void SaveScreenshotDialog() {
 
 // -----------------------------------------------------------------------------
 // Creo-Style 3D Navigation + Exact Click-Point 3D Pivot Rotation
-//   - Middle Button Drag (MMB): Rotate around clicked 3D surface point
-//   - Shift + Middle Drag (or RMB): Pan
-//   - Mouse Wheel / Ctrl + Middle Drag: Zoom at cursor
 // -----------------------------------------------------------------------------
 
 static gp_Pnt PickRotationPivot(int x, int y) {
@@ -1301,7 +1892,6 @@ static gp_Pnt PickRotationPivot(int x, int y) {
 
 static void OrbitCameraAroundPivot(int dx, int dy) {
     if (g_app.view.IsNull() || (dx == 0 && dy == 0)) return;
-
     const Handle(Graphic3d_Camera)& cam = g_app.view->Camera();
     if (cam.IsNull()) return;
 
@@ -1374,7 +1964,6 @@ static void StartNavInteraction(NavMode mode, int x, int y) {
     g_app.lastY = y;
 
     if (mode == NavMode::Rotate) {
-        // Pick exact 3D surface point under cursor as rotation pivot!
         g_app.rotPivot = PickRotationPivot(x, y);
     } else if (mode == NavMode::Zoom) {
         g_app.view->StartZoomAtPoint(x, y);
@@ -1405,7 +1994,7 @@ static void FinishNavInteraction() {
 }
 
 // -----------------------------------------------------------------------------
-// Custom GDI+ Warm Orange + Cream Rounded Sidebar UI (Bold Microsoft JhengHei)
+// Custom GDI+ Warm Orange + Cream Rounded Sidebar UI + Flat 2D Walking Cat
 // -----------------------------------------------------------------------------
 
 static void AddRoundRect(Gdiplus::GraphicsPath& path, float x, float y, float w, float h, float r) {
@@ -1437,58 +2026,181 @@ static void DrawRoundRectBorder(Gdiplus::Graphics& g, const UiRect& rc, float r,
     g.DrawPath(&pen, &path);
 }
 
+// Cute flat 2D side-view walking cat (white + thick dark outline + orange ear/collar accent)
+static void DrawFlatWalkingCat(Gdiplus::Graphics& g, float cx, float footY, uint32_t tick) {
+    const double phase = static_cast<double>(tick) * 0.72;
+    const float s1 = static_cast<float>(std::sin(phase));
+    const float s2 = static_cast<float>(std::sin(phase + 3.14159));
+    const float bounce = -std::fabs(s1) * Sf(1.6f);
+
+    Gdiplus::SolidBrush whiteBr(kColWhite);
+    Gdiplus::SolidBrush darkBr(kColDark);
+    Gdiplus::SolidBrush orangeBr(kColOrange);
+    Gdiplus::Pen outlinePen(kColDark, Sf(1.7f));
+    outlinePen.SetLineJoin(Gdiplus::LineJoinRound);
+    outlinePen.SetStartCap(Gdiplus::LineCapRound);
+    outlinePen.SetEndCap(Gdiplus::LineCapRound);
+
+    // 1. Curving wagging tail on left
+    {
+        Gdiplus::GraphicsPath tail;
+        float tx0 = cx - Sf(9.5f);
+        float ty0 = footY - Sf(8.5f) + bounce;
+        float wag = s1 * Sf(2.2f);
+        tail.AddBezier(
+            tx0, ty0,
+            tx0 - Sf(5.0f), ty0 - Sf(1.0f),
+            tx0 - Sf(6.5f), ty0 - Sf(8.0f) + wag,
+            tx0 - Sf(3.0f), ty0 - Sf(9.5f) + wag);
+        Gdiplus::Pen tailOuter(kColDark, Sf(3.6f));
+        tailOuter.SetStartCap(Gdiplus::LineCapRound);
+        tailOuter.SetEndCap(Gdiplus::LineCapRound);
+        Gdiplus::Pen tailInner(kColWhite, Sf(1.6f));
+        tailInner.SetStartCap(Gdiplus::LineCapRound);
+        tailInner.SetEndCap(Gdiplus::LineCapRound);
+        g.DrawPath(&tailOuter, &tail);
+        g.DrawPath(&tailInner, &tail);
+    }
+
+    // 2. Back legs (slightly darker silhouette depth)
+    auto drawLeg = [&](float lx, float stride, float lift, bool front) {
+        float xTop = lx;
+        float yTop = footY - Sf(6.5f) + bounce;
+        float xBot = lx + stride;
+        float yBot = footY - lift;
+        Gdiplus::Pen legOut(kColDark, Sf(3.8f));
+        legOut.SetStartCap(Gdiplus::LineCapRound);
+        legOut.SetEndCap(Gdiplus::LineCapRound);
+        Gdiplus::Pen legIn(front ? kColWhite : Gdiplus::Color(255, 232, 224, 214), Sf(1.8f));
+        legIn.SetStartCap(Gdiplus::LineCapRound);
+        legIn.SetEndCap(Gdiplus::LineCapRound);
+        g.DrawLine(&legOut, xTop, yTop, xBot, yBot);
+        g.DrawLine(&legIn, xTop, yTop, xBot, yBot);
+    };
+
+    drawLeg(cx - Sf(6.5f), s2 * Sf(2.8f), std::max(0.0f, s2) * Sf(2.0f), false);
+    drawLeg(cx + Sf(3.5f), s1 * Sf(2.8f), std::max(0.0f, s1) * Sf(2.0f), false);
+
+    // 3. Flat rounded side-view cat torso
+    UiRect bodyRc = {cx - Sf(10.0f), footY - Sf(12.5f) + bounce, Sf(16.5f), Sf(8.2f)};
+    FillRoundRect(g, bodyRc, Sf(4.0f), kColWhite);
+    DrawRoundRectBorder(g, bodyRc, Sf(4.0f), kColDark, Sf(1.6f));
+
+    // 4. Front legs
+    drawLeg(cx - Sf(5.0f), s1 * Sf(3.0f), std::max(0.0f, s1) * Sf(2.2f), true);
+    drawLeg(cx + Sf(4.5f), s2 * Sf(3.0f), std::max(0.0f, s2) * Sf(2.2f), true);
+
+    // Cute tiny orange collar band
+    Gdiplus::Pen collarPen(kColOrange, Sf(2.0f));
+    g.DrawLine(&collarPen, cx + Sf(4.0f), footY - Sf(11.8f) + bounce, cx + Sf(6.8f), footY - Sf(8.2f) + bounce);
+
+    // 5. Flat 2D cat head (slightly bobbing forward)
+    const float hx = cx + Sf(2.5f);
+    const float hy = footY - Sf(19.5f) + bounce * 1.15f;
+    const float hw = Sf(11.5f);
+    const float hh = Sf(10.0f);
+
+    // Left & right pointed ears
+    Gdiplus::PointF ear1[3] = {
+        {hx + Sf(1.2f), hy + Sf(2.5f)},
+        {hx + Sf(2.2f), hy - Sf(3.2f)},
+        {hx + Sf(5.8f), hy + Sf(1.0f)}
+    };
+    Gdiplus::PointF ear2[3] = {
+        {hx + Sf(5.5f), hy + Sf(1.5f)},
+        {hx + Sf(8.5f), hy - Sf(3.2f)},
+        {hx + Sf(10.2f), hy + Sf(2.5f)}
+    };
+    g.FillPolygon(&whiteBr, ear1, 3);
+    g.DrawPolygon(&outlinePen, ear1, 3);
+    g.FillPolygon(&whiteBr, ear2, 3);
+    g.DrawPolygon(&outlinePen, ear2, 3);
+
+    // Tiny orange inner ear triangle on front ear
+    Gdiplus::PointF earIn[3] = {
+        {hx + Sf(6.8f), hy + Sf(1.0f)},
+        {hx + Sf(8.3f), hy - Sf(1.5f)},
+        {hx + Sf(9.2f), hy + Sf(1.4f)}
+    };
+    g.FillPolygon(&orangeBr, earIn, 3);
+
+    // Rounded head silhouette
+    UiRect headRc = {hx, hy, hw, hh};
+    FillRoundRect(g, headRc, Sf(4.8f), kColWhite);
+    DrawRoundRectBorder(g, headRc, Sf(4.8f), kColDark, Sf(1.65f));
+
+    // Cute flat eye + tiny orange nose + two delicate whiskers
+    g.FillEllipse(&darkBr, hx + Sf(7.2f), hy + Sf(3.6f), Sf(2.2f), Sf(2.4f));
+    g.FillEllipse(&orangeBr, hx + Sf(10.0f), hy + Sf(5.4f), Sf(2.0f), Sf(1.6f));
+    Gdiplus::Pen whiskPen(kColDark, Sf(1.0f));
+    g.DrawLine(&whiskPen, hx + Sf(10.5f), hy + Sf(6.6f), hx + Sf(13.5f), hy + Sf(5.9f));
+    g.DrawLine(&whiskPen, hx + Sf(10.5f), hy + Sf(7.5f), hx + Sf(13.3f), hy + Sf(7.8f));
+}
+
 static void ComputePanelLayout(int w, int h) {
     auto& L = g_app.layout;
-    const float pad = Sf(15.0f);
+    const float pad = Sf(14.0f);
     const float cw = static_cast<float>(w) - pad * 2.0f;
     float y = Sf(10.0f);
 
-    // Brand header + Status/Progress pill (expands smoothly for walking cat progress bar)
-    y += Sf(28.0f);
-    const float statusH = g_app.isLoading.load() ? Sf(48.0f) : Sf(28.0f);
+    // Brand header + Status/Progress pill (expands cleanly to 62px when loading so cat never touches text!)
+    y += Sf(27.0f);
+    const float statusH = g_app.isLoading.load() ? Sf(62.0f) : Sf(28.0f);
     L.statusPill = {pad, y, cw, statusH};
     y += statusH + Sf(7.0f);
 
-    // Primary import button + fit button + 4 view pills
-    L.btnOpen = {pad, y, cw, Sf(36.0f)};
-    y += Sf(42.0f);
+    // Action Buttons
+    L.btnOpen = {pad, y, cw, Sf(34.0f)};
+    y += Sf(40.0f);
 
-    L.btnFit = {pad, y, cw, Sf(30.0f)};
-    y += Sf(36.0f);
+    L.btnFit = {pad, y, cw, Sf(28.0f)};
+    y += Sf(33.0f);
 
-    const float gap = Sf(6.0f);
+    const float gap = Sf(5.0f);
     const float vw = (cw - gap * 3.0f) / 4.0f;
-    L.btnIso   = {pad + (vw + gap) * 0.0f, y, vw, Sf(27.0f)};
-    L.btnFront = {pad + (vw + gap) * 1.0f, y, vw, Sf(27.0f)};
-    L.btnRight = {pad + (vw + gap) * 2.0f, y, vw, Sf(27.0f)};
-    L.btnTop   = {pad + (vw + gap) * 3.0f, y, vw, Sf(27.0f)};
-    y += Sf(35.0f);
+    L.btnIso   = {pad + (vw + gap) * 0.0f, y, vw, Sf(26.0f)};
+    L.btnFront = {pad + (vw + gap) * 1.0f, y, vw, Sf(26.0f)};
+    L.btnRight = {pad + (vw + gap) * 2.0f, y, vw, Sf(26.0f)};
+    L.btnTop   = {pad + (vw + gap) * 3.0f, y, vw, Sf(26.0f)};
+    y += Sf(33.0f);
 
-    // Card 01: Line Weights
-    const float cPad = Sf(12.0f);
-    L.cardWeights = {pad, y, cw, Sf(130.0f)};
-    L.sliderOuterHit   = {pad + cPad, y + Sf(48.0f), cw - cPad * 2.0f, Sf(24.0f)};
-    L.sliderOuterTrack = {pad + cPad + Sf(8.0f), y + Sf(57.0f), cw - cPad * 2.0f - Sf(16.0f), Sf(6.0f)};
-    L.sliderInnerHit   = {pad + cPad, y + Sf(98.0f), cw - cPad * 2.0f, Sf(24.0f)};
-    L.sliderInnerTrack = {pad + cPad + Sf(8.0f), y + Sf(107.0f), cw - cPad * 2.0f - Sf(16.0f), Sf(6.0f)};
-    y += L.cardWeights.h + Sf(8.0f);
+    // Card 01: Line Weights + 4-Mode Perspective Style Selector
+    const float cPad = Sf(11.0f);
+    const float innerW = cw - cPad * 2.0f;
+    L.cardWeights = {pad, y, cw, Sf(156.0f)};
+    L.sliderOuterHit   = {pad + cPad, y + Sf(45.0f), innerW, Sf(22.0f)};
+    L.sliderOuterTrack = {pad + cPad + Sf(7.0f), y + Sf(53.0f), innerW - Sf(14.0f), Sf(6.0f)};
 
-    // Card 02: Display Options
-    L.cardDisplay = {pad, y, cw, Sf(110.0f)};
-    L.toggleInnerHoles  = {pad + cPad, y + Sf(28.0f), cw - cPad * 2.0f, Sf(24.0f)};
-    L.toggleHideTangent = {pad + cPad, y + Sf(54.0f), cw - cPad * 2.0f, Sf(24.0f)};
-    L.togglePerspective = {pad + cPad, y + Sf(80.0f), cw - cPad * 2.0f, Sf(24.0f)};
-    y += L.cardDisplay.h + Sf(8.0f);
+    const float sGap = Sf(4.0f);
+    const float sw = (innerW - sGap * 3.0f) / 4.0f;
+    const float sy = y + Sf(72.0f);
+    L.btnStyleHybrid  = {pad + cPad + (sw + sGap) * 0.0f, sy, sw, Sf(23.0f)};
+    L.btnStyleDepth   = {pad + cPad + (sw + sGap) * 1.0f, sy, sw, Sf(23.0f)};
+    L.btnStyleLight   = {pad + cPad + (sw + sGap) * 2.0f, sy, sw, Sf(23.0f)};
+    L.btnStyleUniform = {pad + cPad + (sw + sGap) * 3.0f, sy, sw, Sf(23.0f)};
 
-    // Card 03: Export Options & Primary Export CTA
-    L.cardExport = {pad, y, cw, Sf(128.0f)};
-    L.toggleTransparent = {pad + cPad, y + Sf(28.0f), cw - cPad * 2.0f, Sf(24.0f)};
-    L.toggleHighRes     = {pad + cPad, y + Sf(54.0f), cw - cPad * 2.0f, Sf(24.0f)};
-    L.btnExport         = {pad + cPad, y + Sf(82.0f), cw - cPad * 2.0f, Sf(36.0f)};
-    y += L.cardExport.h + Sf(8.0f);
+    L.sliderInnerHit   = {pad + cPad, y + Sf(124.0f), innerW, Sf(22.0f)};
+    L.sliderInnerTrack = {pad + cPad + Sf(7.0f), y + Sf(132.0f), innerW - Sf(14.0f), Sf(6.0f)};
+    y += L.cardWeights.h + Sf(7.0f);
+
+    // Card 02: Appearance & Display (STEP Color, Soft Shading, Internal Silhouettes, Tangent, Perspective)
+    L.cardDisplay = {pad, y, cw, Sf(148.0f)};
+    L.toggleStepColor   = {pad + cPad, y + Sf(26.0f), innerW, Sf(22.0f)};
+    L.toggleShading     = {pad + cPad, y + Sf(50.0f), innerW, Sf(22.0f)};
+    L.toggleInternalSil = {pad + cPad, y + Sf(74.0f), innerW, Sf(22.0f)};
+    L.toggleHideTangent = {pad + cPad, y + Sf(98.0f), innerW, Sf(22.0f)};
+    L.togglePerspective = {pad + cPad, y + Sf(122.0f), innerW, Sf(22.0f)};
+    y += L.cardDisplay.h + Sf(7.0f);
+
+    // Card 03: Export Options & CTA
+    L.cardExport = {pad, y, cw, Sf(116.0f)};
+    L.toggleTransparent = {pad + cPad, y + Sf(26.0f), innerW, Sf(22.0f)};
+    L.toggleHighRes     = {pad + cPad, y + Sf(50.0f), innerW, Sf(22.0f)};
+    L.btnExport         = {pad + cPad, y + Sf(75.0f), innerW, Sf(34.0f)};
+    y += L.cardExport.h + Sf(7.0f);
 
     // Footer Info Card
-    float remH = std::max(Sf(76.0f), static_cast<float>(h) - y - Sf(10.0f));
+    float remH = std::max(Sf(66.0f), static_cast<float>(h) - y - Sf(10.0f));
     L.cardInfo = {pad, y, cw, remH};
 }
 
@@ -1501,8 +2213,14 @@ static UiItemId HitTestPanel(float x, float y) {
     if (L.btnRight.Contains(x, y)) return UiItemId::BtnRight;
     if (L.btnTop.Contains(x, y)) return UiItemId::BtnTop;
     if (L.sliderOuterHit.Contains(x, y)) return UiItemId::SliderOuter;
+    if (L.btnStyleHybrid.Contains(x, y)) return UiItemId::StyleHybrid;
+    if (L.btnStyleDepth.Contains(x, y)) return UiItemId::StyleDepth;
+    if (L.btnStyleLight.Contains(x, y)) return UiItemId::StyleLight;
+    if (L.btnStyleUniform.Contains(x, y)) return UiItemId::StyleUniform;
     if (L.sliderInnerHit.Contains(x, y)) return UiItemId::SliderInner;
-    if (L.toggleInnerHoles.Contains(x, y)) return UiItemId::ToggleInnerHoles;
+    if (L.toggleStepColor.Contains(x, y)) return UiItemId::ToggleStepColor;
+    if (L.toggleShading.Contains(x, y)) return UiItemId::ToggleShading;
+    if (L.toggleInternalSil.Contains(x, y)) return UiItemId::ToggleInternalSil;
     if (L.toggleHideTangent.Contains(x, y)) return UiItemId::ToggleHideTangent;
     if (L.togglePerspective.Contains(x, y)) return UiItemId::TogglePerspective;
     if (L.toggleTransparent.Contains(x, y)) return UiItemId::ToggleTransparent;
@@ -1525,7 +2243,7 @@ static void DrawPillButton(
     float radius = rc.h * 0.5f;
     FillRoundRect(g, rc, radius, bg);
     if (drawBorder) {
-        DrawRoundRectBorder(g, rc, radius, border, Sf(1.4f));
+        DrawRoundRectBorder(g, rc, radius, border, Sf(1.3f));
     }
 
     Gdiplus::StringFormat sf;
@@ -1538,7 +2256,7 @@ static void DrawPillButton(
 
     if (orangeAccentDot) {
         float dotD = Sf(8.0f);
-        float dx = rc.x + rc.w - Sf(20.0f);
+        float dx = rc.x + rc.w - Sf(19.0f);
         float dy = rc.y + (rc.h - dotD) * 0.5f;
         Gdiplus::SolidBrush dotBr(kColOrange);
         g.FillEllipse(&dotBr, dx, dy, dotD, dotD);
@@ -1557,16 +2275,16 @@ static void DrawToggleRow(
     sf.SetAlignment(Gdiplus::StringAlignmentNear);
     sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
     Gdiplus::SolidBrush txtBr(hovered ? kColOrangeText : kColDark);
-    Gdiplus::RectF tr(rc.x, rc.y, rc.w - Sf(44.0f), rc.h);
+    Gdiplus::RectF tr(rc.x, rc.y, rc.w - Sf(42.0f), rc.h);
     g.DrawString(label.c_str(), -1, &font, tr, &sf, &txtBr);
 
-    float sw = Sf(36.0f);
-    float sh = Sf(20.0f);
+    float sw = Sf(34.0f);
+    float sh = Sf(18.0f);
     UiRect swRc = {rc.x + rc.w - sw, rc.y + (rc.h - sh) * 0.5f, sw, sh};
     FillRoundRect(g, swRc, sh * 0.5f, checked ? kColOrange : (hovered ? kColCardBorder : kColToggleOff));
 
-    float knobD = Sf(14.0f);
-    float knobPad = Sf(3.0f);
+    float knobD = Sf(12.5f);
+    float knobPad = Sf(2.75f);
     float kx = checked ? (swRc.x + sw - knobPad - knobD) : (swRc.x + knobPad);
     float ky = swRc.y + knobPad;
     Gdiplus::SolidBrush knobBr(kColWhite);
@@ -1587,11 +2305,11 @@ static void DrawCustomSlider(
     sfNear.SetAlignment(Gdiplus::StringAlignmentNear);
     sfNear.SetLineAlignment(Gdiplus::StringAlignmentCenter);
     Gdiplus::SolidBrush darkBr(kColDark);
-    g.DrawString(title.c_str(), -1, &labelFont, Gdiplus::RectF(labelX, labelY, labelW - Sf(62.0f), Sf(20.0f)), &sfNear, &darkBr);
+    g.DrawString(title.c_str(), -1, &labelFont, Gdiplus::RectF(labelX, labelY, labelW - Sf(60.0f), Sf(19.0f)), &sfNear, &darkBr);
 
     std::wstring valStr = FormatFloat1(value) + L" px";
-    UiRect badgeRc = {labelX + labelW - Sf(58.0f), labelY + Sf(0.5f), Sf(58.0f), Sf(19.0f)};
-    FillRoundRect(g, badgeRc, Sf(9.5f), active ? kColOrange : kColOrangeSoft);
+    UiRect badgeRc = {labelX + labelW - Sf(56.0f), labelY + Sf(0.5f), Sf(56.0f), Sf(18.0f)};
+    FillRoundRect(g, badgeRc, Sf(9.0f), active ? kColOrange : kColOrangeSoft);
     Gdiplus::StringFormat sfCenter;
     sfCenter.SetAlignment(Gdiplus::StringAlignmentCenter);
     sfCenter.SetLineAlignment(Gdiplus::StringAlignmentCenter);
@@ -1609,14 +2327,14 @@ static void DrawCustomSlider(
 
     float cx = trackRc.x + trackRc.w * t;
     float cy = trackRc.y + trackRc.h * 0.5f;
-    float r = active ? Sf(9.5f) : Sf(8.0f);
+    float r = active ? Sf(9.0f) : Sf(7.5f);
 
     if (active) {
         Gdiplus::SolidBrush haloBr(Gdiplus::Color(55, 242, 92, 25));
         g.FillEllipse(&haloBr, cx - r - Sf(3.0f), cy - r - Sf(3.0f), (r + Sf(3.0f)) * 2.0f, (r + Sf(3.0f)) * 2.0f);
     }
     Gdiplus::SolidBrush whiteBr(kColWhite);
-    Gdiplus::Pen ringPen(kColOrange, Sf(2.5f));
+    Gdiplus::Pen ringPen(kColOrange, Sf(2.3f));
     g.FillEllipse(&whiteBr, cx - r, cy - r, r * 2.0f, r * 2.0f);
     g.DrawEllipse(&ringPen, cx - r, cy - r, r * 2.0f, r * 2.0f);
 }
@@ -1635,8 +2353,8 @@ static void DrawSectionHeader(
     sf.SetAlignment(Gdiplus::StringAlignmentNear);
     sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
 
-    g.DrawString(num.c_str(), -1, &numFont, Gdiplus::RectF(x, y, Sf(24.0f), Sf(18.0f)), &sf, &orangeBr);
-    g.DrawString(title.c_str(), -1, &titleFont, Gdiplus::RectF(x + Sf(23.0f), y, Sf(200.0f), Sf(18.0f)), &sf, &secBr);
+    g.DrawString(num.c_str(), -1, &numFont, Gdiplus::RectF(x, y, Sf(22.0f), Sf(17.0f)), &sf, &orangeBr);
+    g.DrawString(title.c_str(), -1, &titleFont, Gdiplus::RectF(x + Sf(21.0f), y, Sf(220.0f), Sf(17.0f)), &sf, &secBr);
 }
 
 static void PaintSidebar(HWND hwnd, HDC hdc) {
@@ -1660,23 +2378,23 @@ static void PaintSidebar(HWND hwnd, HDC hdc) {
         Gdiplus::Pen divPen(kColDivider, 1.0f);
         g.DrawLine(&divPen, static_cast<float>(w - 1), 0.0f, static_cast<float>(w - 1), static_cast<float>(h));
 
-        // Bold, high-legibility Microsoft JhengHei (微軟正黑體) everywhere
+        // Bold high-legibility Microsoft JhengHei (微軟正黑體) everywhere
         Gdiplus::FontFamily ff(L"Microsoft JhengHei");
-        Gdiplus::Font fBrand(&ff, Sf(18.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-        Gdiplus::Font fTag(&ff, Sf(10.5f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-        Gdiplus::Font fBtnPrimary(&ff, Sf(14.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-        Gdiplus::Font fBtn(&ff, Sf(13.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-        Gdiplus::Font fLabel(&ff, Sf(13.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-        Gdiplus::Font fSecNum(&ff, Sf(12.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-        Gdiplus::Font fSecTitle(&ff, Sf(12.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-        Gdiplus::Font fBadge(&ff, Sf(12.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-        Gdiplus::Font fInfo(&ff, Sf(11.5f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font fBrand(&ff, Sf(17.5f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font fTag(&ff, Sf(10.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font fBtnPrimary(&ff, Sf(13.5f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font fBtn(&ff, Sf(12.5f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font fLabel(&ff, Sf(12.5f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font fMiniPill(&ff, Sf(11.2f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font fSecNum(&ff, Sf(11.5f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font fSecTitle(&ff, Sf(11.5f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font fBadge(&ff, Sf(11.5f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font fInfo(&ff, Sf(11.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
 
         const auto& L = g_app.layout;
-        const float pad = Sf(16.0f);
-        const float cPad = Sf(12.0f);
+        const float pad = Sf(14.0f);
+        const float cPad = Sf(11.0f);
 
-        // 1. Brand header with mini pixel cat badge
         Gdiplus::StringFormat sfLeft;
         sfLeft.SetAlignment(Gdiplus::StringAlignmentNear);
         sfLeft.SetLineAlignment(Gdiplus::StringAlignmentCenter);
@@ -1691,47 +2409,47 @@ static void PaintSidebar(HWND hwnd, HDC hdc) {
         Gdiplus::SolidBrush whiteBr(kColWhite);
         Gdiplus::SolidBrush orangeBr(kColOrange);
 
+        // 1. Brand header with mini pixel cat badge
         float titleX = pad;
         if (g_app.catSprite) {
-            UiRect miniBg = {pad, Sf(11.0f), Sf(24.0f), Sf(24.0f)};
+            UiRect miniBg = {pad, Sf(10.0f), Sf(23.0f), Sf(23.0f)};
             FillRoundRect(g, miniBg, Sf(7.0f), kColOrange);
             g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
-            g.DrawImage(g_app.catSprite, miniBg.x + Sf(2.0f), miniBg.y + Sf(2.0f), Sf(20.0f), Sf(20.0f));
-            titleX += Sf(30.0f);
+            g.DrawImage(g_app.catSprite, miniBg.x + Sf(2.0f), miniBg.y + Sf(2.0f), Sf(19.0f), Sf(19.0f));
+            titleX += Sf(29.0f);
         }
 
-        g.DrawString(L"ID LineViewer", -1, &fBrand, Gdiplus::RectF(titleX, Sf(10.0f), Sf(148.0f), Sf(26.0f)), &sfLeft, &darkBr);
+        g.DrawString(L"ID LineViewer", -1, &fBrand, Gdiplus::RectF(titleX, Sf(9.0f), Sf(148.0f), Sf(25.0f)), &sfLeft, &darkBr);
 
-        UiRect occtBadge = {titleX + Sf(134.0f), Sf(14.0f), Sf(46.0f), Sf(19.0f)};
-        FillRoundRect(g, occtBadge, Sf(9.5f), kColOrange);
+        UiRect occtBadge = {titleX + Sf(132.0f), Sf(13.0f), Sf(44.0f), Sf(18.0f)};
+        FillRoundRect(g, occtBadge, Sf(9.0f), kColOrange);
         g.DrawString(L"OCCT", -1, &fTag, Gdiplus::RectF(occtBadge.x, occtBadge.y, occtBadge.w, occtBadge.h), &sfCenter, &whiteBr);
 
-        // 2. Live Status / Walking Pixel Cat Progress Bar
+        // 2. Live Status / Flat 2D Walking Cat Progress Bar (ZERO text overlap!)
         if (g_app.isLoading.load()) {
             double prog = std::clamp(g_app.loadProgress.load(std::memory_order_relaxed), 0.0, 1.0);
             int pct = static_cast<int>(std::lround(prog * 100.0));
 
-            // Warm cream card with vibrant orange accent border
             FillRoundRect(g, L.statusPill, Sf(13.0f), kColCardBg);
             DrawRoundRectBorder(g, L.statusPill, Sf(13.0f), kColOrange, Sf(1.5f));
 
-            // Top row: stage label on left + bold orange percentage on right
+            // Top row (y+3 .. y+20): clean Chinese stage text + right-aligned bold orange %
             g.DrawString(g_app.statusBadgeText.c_str(), -1, &fBadge,
-                         Gdiplus::RectF(L.statusPill.x + Sf(10.0f), L.statusPill.y + Sf(2.0f),
-                                        L.statusPill.w - Sf(58.0f), Sf(18.0f)),
+                         Gdiplus::RectF(L.statusPill.x + Sf(10.0f), L.statusPill.y + Sf(3.0f),
+                                        L.statusPill.w - Sf(56.0f), Sf(17.0f)),
                          &sfLeft, &darkBr);
 
             std::wstring pctStr = std::to_wstring(pct) + L"%";
             g.DrawString(pctStr.c_str(), -1, &fBadge,
-                         Gdiplus::RectF(L.statusPill.x + L.statusPill.w - Sf(50.0f), L.statusPill.y + Sf(2.0f),
-                                        Sf(40.0f), Sf(18.0f)),
+                         Gdiplus::RectF(L.statusPill.x + L.statusPill.w - Sf(48.0f), L.statusPill.y + Sf(3.0f),
+                                        Sf(38.0f), Sf(17.0f)),
                          &sfRight, &orangeBr);
 
-            // Bottom row: smooth progress track + marching voxel pixel cat!
+            // Dedicated lower walking cat runway (y+24 .. y+58, cleanly separated from top text!)
             const float trackX = L.statusPill.x + Sf(12.0f);
             const float trackW = L.statusPill.w - Sf(24.0f);
-            const float trackY = L.statusPill.y + Sf(33.0f);
-            const float trackH = Sf(7.0f);
+            const float trackY = L.statusPill.y + Sf(49.0f);
+            const float trackH = Sf(6.0f);
             UiRect trackRc = {trackX, trackY, trackW, trackH};
             FillRoundRect(g, trackRc, trackH * 0.5f, kColTrackBg);
 
@@ -1739,68 +2457,22 @@ static void PaintSidebar(HWND hwnd, HDC hdc) {
             UiRect fillRc = {trackX, trackY, fillW, trackH};
             FillRoundRect(g, fillRc, trackH * 0.5f, kColOrange);
 
-            // Cute tiny cream paw-step dots trailing behind the walking cat
-            const float catCenterX = trackX + std::clamp(static_cast<float>(trackW * prog), Sf(10.0f), trackW - Sf(10.0f));
-            Gdiplus::SolidBrush pawTrailBr(Gdiplus::Color(210, 255, 251, 245));
-            for (float px = trackX + Sf(6.0f); px < catCenterX - Sf(12.0f); px += Sf(12.0f)) {
-                g.FillEllipse(&pawTrailBr, px - Sf(1.5f), trackY + Sf(2.0f), Sf(3.0f), Sf(3.0f));
+            // Cute trailing paw-print dots inside filled orange progress bar
+            const float catX = trackX + std::clamp(static_cast<float>(trackW * prog), Sf(16.0f), trackW - Sf(14.0f));
+            Gdiplus::SolidBrush trailBr(Gdiplus::Color(215, 255, 251, 245));
+            for (float px = trackX + Sf(6.0f); px < catX - Sf(15.0f); px += Sf(11.0f)) {
+                g.FillEllipse(&trailBr, px - Sf(1.4f), trackY + Sf(1.6f), Sf(2.8f), Sf(2.8f));
             }
 
-            // Animated walking voxel cat right at the leading edge of progress!
-            const double phase = static_cast<double>(g_app.loadAnimTick) * 0.85;
-            const float walkSin = static_cast<float>(std::sin(phase));
-            const float bounceY = -std::fabs(walkSin) * Sf(2.6f);
-            const float tiltDeg = walkSin * 6.5f;
-            const float legSwing = walkSin * Sf(3.2f);
-            const float footBaseY = trackY + Sf(3.0f);
-
-            // Draw two tiny alternating white+charcoal voxel legs underneath the cat
-            Gdiplus::Pen legPen(kColDark, Sf(1.4f));
-            auto drawLeg = [&](float lx, float liftY) {
-                UiRect legRc = {lx - Sf(2.2f), footBaseY - Sf(5.0f) - liftY, Sf(4.4f), Sf(5.5f)};
-                FillRoundRect(g, legRc, Sf(1.5f), kColWhite);
-                DrawRoundRectBorder(g, legRc, Sf(1.5f), kColDark, Sf(1.3f));
-            };
-            float liftA = std::max(0.0f, walkSin) * Sf(2.2f);
-            float liftB = std::max(0.0f, -walkSin) * Sf(2.2f);
-            drawLeg(catCenterX - Sf(4.5f) - legSwing * 0.6f, liftA);
-            drawLeg(catCenterX + Sf(3.5f) + legSwing * 0.6f, liftB);
-
-            // Cute little animated pixel tail behind the cat
-            {
-                float tailWag = walkSin * Sf(2.5f);
-                Gdiplus::Pen tailOutline(kColDark, Sf(3.4f));
-                tailOutline.SetStartCap(Gdiplus::LineCapRound);
-                tailOutline.SetEndCap(Gdiplus::LineCapRound);
-                Gdiplus::Pen tailInner(kColWhite, Sf(1.5f));
-                tailInner.SetStartCap(Gdiplus::LineCapRound);
-                tailInner.SetEndCap(Gdiplus::LineCapRound);
-                float tx1 = catCenterX - Sf(8.0f);
-                float ty1 = footBaseY - Sf(6.0f) + bounceY * 0.5f;
-                float tx2 = tx1 - Sf(5.5f);
-                float ty2 = ty1 - Sf(4.5f) + tailWag;
-                g.DrawLine(&tailOutline, tx1, ty1, tx2, ty2);
-                g.DrawLine(&tailInner, tx1, ty1, tx2, ty2);
-            }
-
-            // Draw the exact chosen pixel cat head bobbing & tilting as it walks!
-            if (g_app.catSprite) {
-                const float catSz = Sf(22.0f);
-                const float headCy = footBaseY - Sf(12.5f) + bounceY;
-                Gdiplus::GraphicsState st = g.Save();
-                g.TranslateTransform(catCenterX, headCy);
-                g.RotateTransform(tiltDeg);
-                g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
-                g.DrawImage(g_app.catSprite, -catSz * 0.5f, -catSz * 0.5f, catSz, catSz);
-                g.Restore(st);
-            }
+            // Flat 2D side-view walking cat right on top of the track (never touches top text!)
+            DrawFlatWalkingCat(g, catX, trackY + Sf(1.0f), g_app.loadAnimTick);
         } else {
             FillRoundRect(g, L.statusPill, L.statusPill.h * 0.5f, g_app.statusBusy ? kColOrange : kColDark);
             float dotD = Sf(8.0f);
             Gdiplus::SolidBrush dotBr(g_app.statusBusy ? kColWhite : kColOrange);
-            g.FillEllipse(&dotBr, L.statusPill.x + Sf(12.0f), L.statusPill.y + (L.statusPill.h - dotD) * 0.5f, dotD, dotD);
+            g.FillEllipse(&dotBr, L.statusPill.x + Sf(11.0f), L.statusPill.y + (L.statusPill.h - dotD) * 0.5f, dotD, dotD);
             g.DrawString(g_app.statusBadgeText.c_str(), -1, &fBadge,
-                         Gdiplus::RectF(L.statusPill.x + Sf(26.0f), L.statusPill.y, L.statusPill.w - Sf(34.0f), L.statusPill.h),
+                         Gdiplus::RectF(L.statusPill.x + Sf(25.0f), L.statusPill.y, L.statusPill.w - Sf(32.0f), L.statusPill.h),
                          &sfLeft, &whiteBr);
         }
 
@@ -1828,41 +2500,58 @@ static void PaintSidebar(HWND hwnd, HDC hdc) {
         drawViewPill(L.btnRight, UiItemId::BtnRight, L"右視");
         drawViewPill(L.btnTop,   UiItemId::BtnTop,   L"俯視");
 
-        // 4. Card 01: Line Weights
-        FillRoundRect(g, L.cardWeights, Sf(16.0f), kColCardBg);
-        DrawRoundRectBorder(g, L.cardWeights, Sf(16.0f), kColCardBorder, 1.2f);
-        DrawSectionHeader(g, L.cardWeights.x + cPad, L.cardWeights.y + Sf(9.0f), L"01", L"線稿粗細（即時預覽）", fSecNum, fSecTitle);
+        // 4. Card 01: Line Weights + 4-Mode Perspective Outer Style Selector
+        FillRoundRect(g, L.cardWeights, Sf(15.0f), kColCardBg);
+        DrawRoundRectBorder(g, L.cardWeights, Sf(15.0f), kColCardBorder, 1.2f);
+        DrawSectionHeader(g, L.cardWeights.x + cPad, L.cardWeights.y + Sf(7.0f), L"01", L"線稿粗細與透視質感", fSecNum, fSecTitle);
 
         DrawCustomSlider(
             g, L.sliderOuterTrack,
-            L.cardWeights.x + cPad, L.cardWeights.y + Sf(29.0f), L.cardWeights.w - cPad * 2.0f,
+            L.cardWeights.x + cPad, L.cardWeights.y + Sf(27.0f), L.cardWeights.w - cPad * 2.0f,
             L"最外圍輪廓 (Outer)", g_app.outerWidth, 0.0f, 12.0f,
             g_app.hoverItem == UiItemId::SliderOuter || g_app.draggingSlider == UiItemId::SliderOuter,
             fLabel, fBadge);
 
+        auto drawStylePill = [&](const UiRect& r, UiItemId id, OuterLineStyle st, const std::wstring& txt) {
+            bool sel = (g_app.outerStyle == st);
+            bool hov = isHov(id);
+            Gdiplus::Color bg = sel ? kColDark : (hov ? kColOrangeSoft : kColSidebarBg);
+            Gdiplus::Color bd = sel ? kColDark : (hov ? kColOrange : kColCardBorder);
+            Gdiplus::Color tc = sel ? kColWhite : (hov ? kColOrangeText : kColDark);
+            DrawPillButton(g, r, txt, fMiniPill, bg, bd, tc, !sel);
+        };
+        drawStylePill(L.btnStyleHybrid,  UiItemId::StyleHybrid,  OuterLineStyle::Hybrid,  L"綜合");
+        drawStylePill(L.btnStyleDepth,   UiItemId::StyleDepth,   OuterLineStyle::Depth,   L"近粗遠細");
+        drawStylePill(L.btnStyleLight,   UiItemId::StyleLight,   OuterLineStyle::Light,   L"光影");
+        drawStylePill(L.btnStyleUniform, UiItemId::StyleUniform, OuterLineStyle::Uniform, L"均勻");
+
         DrawCustomSlider(
             g, L.sliderInnerTrack,
-            L.cardWeights.x + cPad, L.cardWeights.y + Sf(79.0f), L.cardWeights.w - cPad * 2.0f,
+            L.cardWeights.x + cPad, L.cardWeights.y + Sf(105.0f), L.cardWeights.w - cPad * 2.0f,
             L"內部特徵線 (Inner)", g_app.innerWidth, 0.0f, 5.0f,
             g_app.hoverItem == UiItemId::SliderInner || g_app.draggingSlider == UiItemId::SliderInner,
             fLabel, fBadge);
 
-        // 5. Card 02: Display Options
-        FillRoundRect(g, L.cardDisplay, Sf(16.0f), kColCardBg);
-        DrawRoundRectBorder(g, L.cardDisplay, Sf(16.0f), kColCardBorder, 1.2f);
-        DrawSectionHeader(g, L.cardDisplay.x + cPad, L.cardDisplay.y + Sf(9.0f), L"02", L"顯示設定", fSecNum, fSecTitle);
+        // 5. Card 02: Appearance & Display Options
+        FillRoundRect(g, L.cardDisplay, Sf(15.0f), kColCardBg);
+        DrawRoundRectBorder(g, L.cardDisplay, Sf(15.0f), kColCardBorder, 1.2f);
+        DrawSectionHeader(g, L.cardDisplay.x + cPad, L.cardDisplay.y + Sf(7.0f), L"02", L"模型上色與顯示", fSecNum, fSecTitle);
 
-        DrawToggleRow(g, L.toggleInnerHoles,  L"包含內部鏤空孔洞外框", g_app.includeInnerHoles,
-                      g_app.hoverItem == UiItemId::ToggleInnerHoles, fLabel);
+        DrawToggleRow(g, L.toggleStepColor,   L"保留原 STEP 模型上色", g_app.showStepColors,
+                      g_app.hoverItem == UiItemId::ToggleStepColor, fLabel);
+        DrawToggleRow(g, L.toggleShading,     L"立體柔和陰影 (Shading)", g_app.enableShading,
+                      g_app.hoverItem == UiItemId::ToggleShading, fLabel);
+        DrawToggleRow(g, L.toggleInternalSil, L"補齊內部遮擋輪廓線", g_app.enableInternalSil,
+                      g_app.hoverItem == UiItemId::ToggleInternalSil, fLabel);
         DrawToggleRow(g, L.toggleHideTangent, L"隱藏平滑圓角相切邊", g_app.hideTangentEdges,
                       g_app.hoverItem == UiItemId::ToggleHideTangent, fLabel);
         DrawToggleRow(g, L.togglePerspective, L"透視投影 (Perspective)", g_app.usePerspective,
                       g_app.hoverItem == UiItemId::TogglePerspective, fLabel);
 
         // 6. Card 03: Export Options
-        FillRoundRect(g, L.cardExport, Sf(16.0f), kColCardBg);
-        DrawRoundRectBorder(g, L.cardExport, Sf(16.0f), kColCardBorder, 1.2f);
-        DrawSectionHeader(g, L.cardExport.x + cPad, L.cardExport.y + Sf(9.0f), L"03", L"匯出 PNG", fSecNum, fSecTitle);
+        FillRoundRect(g, L.cardExport, Sf(15.0f), kColCardBg);
+        DrawRoundRectBorder(g, L.cardExport, Sf(15.0f), kColCardBorder, 1.2f);
+        DrawSectionHeader(g, L.cardExport.x + cPad, L.cardExport.y + Sf(7.0f), L"03", L"匯出 PNG", fSecNum, fSecTitle);
 
         DrawToggleRow(g, L.toggleTransparent, L"去背透明底匯出 PNG", g_app.transparentExport,
                       g_app.hoverItem == UiItemId::ToggleTransparent, fLabel);
@@ -1874,14 +2563,14 @@ static void PaintSidebar(HWND hwnd, HDC hdc) {
                        kColDark, kColWhite, false, true);
 
         // 7. Footer Model Info & Creo Controls Hint Card
-        FillRoundRect(g, L.cardInfo, Sf(14.0f), kColFooterBg);
+        FillRoundRect(g, L.cardInfo, Sf(13.0f), kColFooterBg);
         Gdiplus::SolidBrush infoBr(kColInfoText);
         Gdiplus::StringFormat sfWrap;
         sfWrap.SetAlignment(Gdiplus::StringAlignmentNear);
         sfWrap.SetLineAlignment(Gdiplus::StringAlignmentNear);
         Gdiplus::RectF infoRc(
-            L.cardInfo.x + Sf(10.0f), L.cardInfo.y + Sf(8.0f),
-            L.cardInfo.w - Sf(20.0f), L.cardInfo.h - Sf(12.0f));
+            L.cardInfo.x + Sf(9.0f), L.cardInfo.y + Sf(7.0f),
+            L.cardInfo.w - Sf(18.0f), L.cardInfo.h - Sf(10.0f));
         g.DrawString(g_app.modelInfoText.c_str(), -1, &fInfo, infoRc, &sfWrap, &infoBr);
     }
 
@@ -1891,7 +2580,7 @@ static void PaintSidebar(HWND hwnd, HDC hdc) {
     DeleteDC(memDC);
 }
 
-static void UpdateSliderFromMouseX(UiItemId sliderId, float mx) {
+static void UpdateSliderFromMouseX(UiItemId sliderId, float mx, bool isRelease = false) {
     const auto& L = g_app.layout;
     if (sliderId == UiItemId::SliderOuter) {
         float t = std::clamp((mx - L.sliderOuterTrack.x) / std::max(1.0f, L.sliderOuterTrack.w), 0.0f, 1.0f);
@@ -1904,10 +2593,22 @@ static void UpdateSliderFromMouseX(UiItemId sliderId, float mx) {
     } else if (sliderId == UiItemId::SliderInner) {
         float t = std::clamp((mx - L.sliderInnerTrack.x) / std::max(1.0f, L.sliderInnerTrack.w), 0.0f, 1.0f);
         float newVal = std::round(t * 50.0f) / 10.0f;
-        if (std::fabs(newVal - g_app.innerWidth) > 0.01f) {
+        bool changed = std::fabs(newVal - g_app.innerWidth) > 0.01f;
+        if (changed) {
             g_app.innerWidth = newVal;
-            RecompositeFromCache(L"已套用｜內線 " + FormatFloat1(g_app.innerWidth) + L" px");
-            RepaintPanelNow();
+        }
+        if (!g_app.cachedUsedColorOrShade) {
+            if (changed) {
+                RecompositeFromCache(L"已套用｜內線 " + FormatFloat1(g_app.innerWidth) + L" px");
+                RepaintPanelNow();
+            }
+        } else {
+            if (changed) {
+                SetStatusBadge(false, L"內線 " + FormatFloat1(g_app.innerWidth) + L" px（放開更新）", true);
+            }
+            if (isRelease) {
+                ApplyShapeAppearance(false, true);
+            }
         }
     }
 }
@@ -1932,21 +2633,50 @@ static void ExecutePanelClick(UiItemId item) {
         case UiItemId::BtnTop:
             SetStandardView(V3d_Zpos);
             break;
-        case UiItemId::ToggleInnerHoles:
-            g_app.includeInnerHoles = !g_app.includeInnerHoles;
-            SetStatusBadge(true, L"正在更新輪廓範圍...", true);
-            RecompositeFromCache(g_app.includeInnerHoles ? L"已完成｜含內部鏤空" : L"已完成｜純最外圍輪廓");
+        case UiItemId::StyleHybrid:
+            g_app.outerStyle = OuterLineStyle::Hybrid;
+            RecompositeFromCache(L"已切換｜綜合透視質感");
+            RepaintPanelNow();
+            break;
+        case UiItemId::StyleDepth:
+            g_app.outerStyle = OuterLineStyle::Depth;
+            RecompositeFromCache(L"已切換｜近粗遠細透視");
+            RepaintPanelNow();
+            break;
+        case UiItemId::StyleLight:
+            g_app.outerStyle = OuterLineStyle::Light;
+            RecompositeFromCache(L"已切換｜光影筆觸粗細");
+            RepaintPanelNow();
+            break;
+        case UiItemId::StyleUniform:
+            g_app.outerStyle = OuterLineStyle::Uniform;
+            RecompositeFromCache(L"已切換｜均勻工程外框");
+            RepaintPanelNow();
+            break;
+        case UiItemId::ToggleStepColor:
+            g_app.showStepColors = !g_app.showStepColors;
+            RepaintPanelNow();
+            ApplyShapeAppearance(true, true);
+            break;
+        case UiItemId::ToggleShading:
+            g_app.enableShading = !g_app.enableShading;
+            RepaintPanelNow();
+            ApplyShapeAppearance(g_app.showStepColors, true);
+            break;
+        case UiItemId::ToggleInternalSil:
+            g_app.enableInternalSil = !g_app.enableInternalSil;
+            RecompositeFromCache(g_app.enableInternalSil ? L"已開啟｜補齊內部遮擋線" : L"已關閉｜內部遮擋線");
             RepaintPanelNow();
             break;
         case UiItemId::ToggleHideTangent:
             g_app.hideTangentEdges = !g_app.hideTangentEdges;
             RepaintPanelNow();
-            ApplyShapeLineStyles(true, true);
+            ApplyShapeAppearance(true, true);
             break;
         case UiItemId::TogglePerspective:
             g_app.usePerspective = !g_app.usePerspective;
             RepaintPanelNow();
-            ApplyShapeLineStyles(false, true);
+            ApplyShapeAppearance(false, true);
             break;
         case UiItemId::ToggleTransparent:
             g_app.transparentExport = !g_app.transparentExport;
@@ -1997,7 +2727,7 @@ static LRESULT CALLBACK PanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             float my = static_cast<float>(GET_Y_LPARAM(lParam));
 
             if (g_app.draggingSlider != UiItemId::None) {
-                UpdateSliderFromMouseX(g_app.draggingSlider, mx);
+                UpdateSliderFromMouseX(g_app.draggingSlider, mx, false);
                 return 0;
             }
 
@@ -2023,7 +2753,7 @@ static LRESULT CALLBACK PanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             if (hit == UiItemId::SliderOuter || hit == UiItemId::SliderInner) {
                 g_app.draggingSlider = hit;
                 SetCapture(hwnd);
-                UpdateSliderFromMouseX(hit, mx);
+                UpdateSliderFromMouseX(hit, mx, false);
                 return 0;
             }
             if (hit != UiItemId::None) {
@@ -2035,8 +2765,11 @@ static LRESULT CALLBACK PanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         }
         case WM_LBUTTONUP: {
             if (g_app.draggingSlider != UiItemId::None) {
+                UiItemId sl = g_app.draggingSlider;
+                float mx = static_cast<float>(GET_X_LPARAM(lParam));
                 g_app.draggingSlider = UiItemId::None;
                 ReleaseCapture();
+                UpdateSliderFromMouseX(sl, mx, true);
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
@@ -2171,7 +2904,6 @@ static LRESULT CALLBACK ViewGLWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 g_app.lastX = x;
                 g_app.lastY = y;
             } else if (g_app.navMode == NavMode::Zoom && !g_app.view.IsNull()) {
-                // Creo Ctrl + MMB smooth zoom: push up = zoom in, pull down = zoom out
                 if (dy != 0) {
                     g_app.view->ZoomAtPoint(0, 0, 0, -dy);
                     g_app.view->Redraw();
@@ -2238,10 +2970,12 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 oss << L"模型：" << res->fileName << L" ("
                     << std::fixed << std::setprecision(1) << res->elapsedSec << L"s)\n"
                     << L"尺寸：" << std::setprecision(1)
-                    << res->sizeX << L" × " << res->sizeY << L" × " << res->sizeZ << L"\n"
-                    << L"中鍵：定點旋轉｜Shift+中鍵：平移\n"
-                    << L"滾輪 / Ctrl+中鍵：縮放｜F：置中";
-                DisplayShape(res->shape, res->center, oss.str());
+                    << res->sizeX << L" × " << res->sizeY << L" × " << res->sizeZ;
+                if (!res->colors.empty()) {
+                    oss << L"｜含 " << res->colors.size() << L" 組上色";
+                }
+                oss << L"\n中鍵定點旋轉｜Shift+中鍵平移｜滾輪縮放";
+                DisplayShape(res->shape, res->colors, res->center, oss.str());
                 delete res;
             }
             return 0;
@@ -2290,7 +3024,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     LoadEmbeddedCatSprite();
 
     g_app.dpiScale = QuerySystemDpiScale();
-    g_app.panelWidth = Si(324.0f);
+    g_app.panelWidth = Si(328.0f);
 
     HICON hIconBig = static_cast<HICON>(LoadImageW(
         hInstance, MAKEINTRESOURCEW(101), IMAGE_ICON,
@@ -2332,8 +3066,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
 
     RECT wa = {0, 0, 1440, 900};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
-    int winW = std::min(Si(1360.0f), static_cast<int>(wa.right - wa.left - 36));
-    int winH = std::min(Si(820.0f), static_cast<int>(wa.bottom - wa.top - 36));
+    int winW = std::min(Si(1380.0f), static_cast<int>(wa.right - wa.left - 32));
+    int winH = std::min(Si(830.0f), static_cast<int>(wa.bottom - wa.top - 32));
 
     g_app.hwndMain = CreateWindowExW(
         0, L"IDLineViewerMain", L"ID LineViewer · 3D 線稿檢視器 (OpenCASCADE)",
@@ -2368,12 +3102,15 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         g_app.hwndMain, nullptr, hInstance, nullptr);
     SetWindowPos(g_app.hwndViewComp, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
 
-    // Initialize OpenCASCADE OpenGL Engine
+    // Initialize OpenCASCADE OpenGL Engine + Soft Studio Lights + Depth/Normal Shader
     g_app.displayConn = new Aspect_DisplayConnection();
     g_app.graphicDriver = new OpenGl_GraphicDriver(g_app.displayConn);
     g_app.viewer = new V3d_Viewer(g_app.graphicDriver);
+    SetupSoftStudioLights();
+
     g_app.context = new AIS_InteractiveContext(g_app.viewer);
     g_app.view = g_app.viewer->CreateView();
+    g_app.depthNormalShader = CreateDepthNormalShader();
 
     Handle(WNT_Window) wntWin = new WNT_Window(g_app.hwndViewGL);
     g_app.view->SetWindow(wntWin);
@@ -2392,11 +3129,11 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     UpdateWindow(g_app.hwndMain);
 
     gp_Pnt demoCenter;
-    TopoDS_Shape demo = BuildDefaultDemoShape(demoCenter);
-    DisplayShape(demo, demoCenter,
-                 L"模型：範例方塊（支援拖放 STEP）\n"
-                 L"中鍵拖曳：以點擊處定點旋轉\n"
-                 L"Shift+中鍵：平移｜滾輪/Ctrl+中鍵：縮放\n"
+    std::vector<ShapeColorPair> demoColors;
+    TopoDS_Shape demo = BuildDefaultDemoShape(demoCenter, demoColors);
+    DisplayShape(demo, demoColors, demoCenter,
+                 L"模型：範例方塊（支援拖放 STEP 保留原色）\n"
+                 L"中鍵定點旋轉｜Shift+中鍵平移｜滾輪縮放\n"
                  L"按 F：找回模型 / 置中視角");
 
     MSG msg;
