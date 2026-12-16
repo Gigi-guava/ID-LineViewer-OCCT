@@ -33,8 +33,16 @@ jobs:
         run: |
           cmake --build build --config Release
 
+      - name: Package Clean Distribution
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "dist\lib" | Out-Null
+          Copy-Item "build\Release\ID_LineViewer.exe" "dist\ID_LineViewer.exe"
+          Copy-Item "build\Release\ID_LineViewer_Core.exe" "dist\lib\ID_LineViewer_Core.exe"
+          Copy-Item "build\Release\*.dll" "dist\lib\" -ErrorAction SilentlyContinue
+
       - name: Upload EXE Artifact
         uses: actions/upload-artifact@v4
         with:
           name: ID_LineViewer_OCCT_Win64
-          path: build/Release/
+          path: dist/

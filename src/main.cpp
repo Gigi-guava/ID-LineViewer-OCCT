@@ -72,6 +72,7 @@ using std::min;
 #include <Prs3d_LineAspect.hxx>
 #include <Prs3d_ShadingAspect.hxx>
 #include <Quantity_Color.hxx>
+#include <Interface_InterfaceModel.hxx>
 #include <STEPCAFControl_Reader.hxx>
 #include <STEPConstruct.hxx>
 #include <STEPConstruct_RenderingProperties.hxx>
@@ -79,14 +80,19 @@ using std::min;
 #include <STEPControl_Reader.hxx>
 #include <SelectMgr_ViewerSelector.hxx>
 #include <Standard_Failure.hxx>
+#include <StepBasic_Product.hxx>
+#include <StepBasic_ProductDefinition.hxx>
+#include <StepBasic_ProductDefinitionFormation.hxx>
 #include <StepGeom_GeometricRepresentationItem.hxx>
 #include <StepRepr_RepresentationItem.hxx>
+#include <StepShape_ShapeRepresentation.hxx>
 #include <StepShape_TopologicalRepresentationItem.hxx>
 #include <StepVisual_Colour.hxx>
 #include <StepVisual_StyledItem.hxx>
 #include <StepVisual_StyledItemTarget.hxx>
 #include <NCollection_Sequence.hxx>
 #include <TCollection_AsciiString.hxx>
+#include <TCollection_HAsciiString.hxx>
 #include <TDF_Label.hxx>
 #include <TDocStd_Document.hxx>
 #include <TopExp_Explorer.hxx>
@@ -95,6 +101,7 @@ using std::min;
 #include <TopoDS_Compound.hxx>
 #include <TopoDS_Edge.hxx>
 #include <TopoDS_Iterator.hxx>
+#include <TransferBRep.hxx>
 #include <Transfer_TransientProcess.hxx>
 #include <V3d_AmbientLight.hxx>
 #include <V3d_DirectionalLight.hxx>
@@ -122,6 +129,8 @@ using std::min;
 
 #define TIMER_RECOMPOSITE    2001
 #define TIMER_LOAD_TICK      2002
+#define TIMER_PARTS_APPLY    2003
+#define TIMER_COPY_FEEDBACK  2004
 
 // Pure crisp white 3D canvas
 static constexpr uint8_t kCanvasR = 255;
@@ -145,15 +154,11 @@ static const Gdiplus::Color kColTrackBg(255, 232, 215, 198);     // #E8D7C6 滑�
 static const Gdiplus::Color kColToggleOff(255, 218, 200, 181);   // #DAC8B5 開關關閉色
 static const Gdiplus::Color kColDivider(255, 230, 212, 192);     // #E6D4C0 分隔線
 static const Gdiplus::Color kColWhite(255, 255, 255, 255);
+static const Gdiplus::Color kColSuccess(255, 34, 139, 76);       // #228B4C 複製成功綠
 
 enum class UiItemId {
     None = 0,
     BtnOpen,
-    BtnFit,
-    BtnIso,
-    BtnFront,
-    BtnRight,
-    BtnTop,
     SliderOuter,
     StyleHybrid,
     StyleDepth,
@@ -168,6 +173,26 @@ enum class UiItemId {
     ToggleTransparent,
     ToggleHighRes,
     BtnExport
+};
+
+enum class TopBarItemId {
+    None = 0,
+    BtnFit,
+    BtnIso,
+    BtnFront,
+    BtnBack,
+    BtnRight,
+    BtnLeft,
+    BtnTop,
+    BtnPartsToggle,
+    BtnCopyPpt
+};
+
+enum class PartsActionId {
+    None = 0,
+    ShowAll,
+    HideAll,
+    CloseDrawer
 };
 
 enum class OuterLineStyle {
@@ -194,11 +219,6 @@ struct UiRect {
 struct PanelLayout {
     UiRect statusPill;
     UiRect btnOpen;
-    UiRect btnFit;
-    UiRect btnIso;
-    UiRect btnFront;
-    UiRect btnRight;
-    UiRect btnTop;
 
     UiRect cardWeights;
     UiRect sliderOuterHit;
@@ -225,11 +245,38 @@ struct PanelLayout {
     UiRect cardInfo;
 };
 
+struct TopBarLayout {
+    UiRect btnFit;
+    UiRect btnIso;
+    UiRect btnFront;
+    UiRect btnBack;
+    UiRect btnRight;
+    UiRect btnLeft;
+    UiRect btnTop;
+    UiRect btnPartsToggle;
+    UiRect btnCopyPpt;
+};
+
+struct PartsPanelLayout {
+    UiRect btnShowAll;
+    UiRect btnHideAll;
+    UiRect btnClose;
+    UiRect listRect;
+    float rowHeight = 30.0f;
+};
+
+struct PartEntry {
+    std::wstring name;
+    TopoDS_Shape shape;
+    bool visible = true;
+};
+
 using ShapeColorPair = std::pair<TopoDS_Shape, Quantity_Color>;
 
 struct LoadedStepResult {
     TopoDS_Shape shape;
     std::vector<ShapeColorPair> colors;
+    std::vector<PartEntry> parts;
     std::wstring fileName;
     double elapsedSec = 0.0;
     double sizeX = 0.0;
@@ -241,6 +288,8 @@ struct LoadedStepResult {
 struct AppState {
     HWND hwndMain = nullptr;
     HWND hwndPanel = nullptr;
+    HWND hwndTopBar = nullptr;
+    HWND hwndPartsPanel = nullptr;
     HWND hwndViewGL = nullptr;
     HWND hwndViewComp = nullptr;
 
@@ -249,8 +298,10 @@ struct AppState {
     IStream* catSpriteStream = nullptr;
     float dpiScale = 1.0f;
     int panelWidth = 328;
+    int topBarHeight = 46;
+    int partsPanelWidth = 272;
 
-    // UI interactive state
+    // Left sidebar UI state
     PanelLayout layout;
     UiItemId hoverItem = UiItemId::None;
     UiItemId pressedItem = UiItemId::None;
@@ -258,6 +309,26 @@ struct AppState {
     bool trackingMouse = false;
     float panelScrollY = 0.0f;
     float panelMaxScroll = 0.0f;
+
+    // Top view & PPT copy toolbar state
+    TopBarLayout topLayout;
+    TopBarItemId topHover = TopBarItemId::None;
+    TopBarItemId topPressed = TopBarItemId::None;
+    bool trackingTopBar = false;
+    bool copyFeedbackActive = false;
+
+    // Right collapsible Parts List drawer state
+    bool showPartsPanel = false;
+    PartsPanelLayout partsLayout;
+    std::vector<PartEntry> parts;
+    float partsScrollY = 0.0f;
+    float partsMaxScroll = 0.0f;
+    int partsHoverRow = -1;
+    bool partsHoverIsolate = false;
+    PartsActionId partsActionHover = PartsActionId::None;
+    PartsActionId partsActionPressed = PartsActionId::None;
+    bool trackingPartsPanel = false;
+    bool pendingPartsRefit = false;
 
     // Status feedback badge, progress bar & info text
     bool statusBusy = false;
@@ -278,6 +349,7 @@ struct AppState {
     Handle(AIS_ColoredShape) coloredShape;
     Handle(AIS_Shape) depthShape;
     Handle(Graphic3d_ShaderProgram) depthNormalShader;
+    TopoDS_Shape fullShape;
     std::vector<ShapeColorPair> stepColors;
     gp_Pnt modelCenter = gp_Pnt(0.0, 0.0, 0.0);
 
@@ -287,7 +359,7 @@ struct AppState {
     OuterLineStyle outerStyle = OuterLineStyle::Hybrid;
     bool showStepColors = false;                    // Preserve original STEP colors
     bool enableShading = false;                     // Soft studio shading / clay look
-    bool enableInternalSil = true;                  // Internal overlap & curved grazing silhouettes
+    bool enableInternalSil = true;                  // Internal overlap silhouettes
     bool hideTangentEdges = false;                  // false = GeomAbs_CN (keep all edges)
     bool usePerspective = false;
     bool transparentExport = false;
@@ -576,6 +648,21 @@ static std::string WideToUtf8(const std::wstring& w) {
     return out;
 }
 
+static std::wstring Utf8ToWide(const std::string& s) {
+    if (s.empty()) return {};
+    int len = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+    if (len <= 0) {
+        len = MultiByteToWideChar(CP_ACP, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+        if (len <= 0) return std::wstring(s.begin(), s.end());
+        std::wstring out(static_cast<size_t>(len), L'\0');
+        MultiByteToWideChar(CP_ACP, 0, s.c_str(), static_cast<int>(s.size()), &out[0], len);
+        return out;
+    }
+    std::wstring out(static_cast<size_t>(len), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), &out[0], len);
+    return out;
+}
+
 static std::wstring FormatFloat1(float val) {
     std::wostringstream oss;
     oss << std::fixed << std::setprecision(1) << val;
@@ -586,6 +673,18 @@ static void RepaintPanelNow() {
     if (!g_app.hwndPanel) return;
     InvalidateRect(g_app.hwndPanel, nullptr, FALSE);
     UpdateWindow(g_app.hwndPanel);
+}
+
+static void RepaintTopBarNow() {
+    if (!g_app.hwndTopBar) return;
+    InvalidateRect(g_app.hwndTopBar, nullptr, FALSE);
+    UpdateWindow(g_app.hwndTopBar);
+}
+
+static void RepaintPartsPanelNow() {
+    if (!g_app.hwndPartsPanel || !g_app.showPartsPanel) return;
+    InvalidateRect(g_app.hwndPartsPanel, nullptr, FALSE);
+    UpdateWindow(g_app.hwndPartsPanel);
 }
 
 static void SetStatusBadge(bool busy, const std::wstring& text, bool repaintImmediately = true) {
@@ -1202,6 +1301,152 @@ static bool SaveBGRAtoPNG(const std::wstring& wpath, int width, int height, cons
     return SUCCEEDED(hr);
 }
 
+static bool EncodeBGRAtoPNGMemory(int width, int height, const uint8_t* bgraData, std::vector<uint8_t>& outPng) {
+    if (!bgraData || width <= 0 || height <= 0) return false;
+    outPng.clear();
+
+    IWICImagingFactory* factory = nullptr;
+    IStream* memStream = nullptr;
+    IWICBitmapEncoder* encoder = nullptr;
+    IWICBitmapFrameEncode* frame = nullptr;
+
+    HRESULT hr = CoCreateInstance(
+        CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
+    if (SUCCEEDED(hr)) hr = CreateStreamOnHGlobal(nullptr, TRUE, &memStream);
+    if (SUCCEEDED(hr)) hr = factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder);
+    if (SUCCEEDED(hr)) hr = encoder->Initialize(memStream, WICBitmapEncoderNoCache);
+    if (SUCCEEDED(hr)) hr = encoder->CreateNewFrame(&frame, nullptr);
+    if (SUCCEEDED(hr)) hr = frame->Initialize(nullptr);
+    if (SUCCEEDED(hr)) hr = frame->SetSize(static_cast<UINT>(width), static_cast<UINT>(height));
+
+    WICPixelFormatGUID pixFmt = GUID_WICPixelFormat32bppBGRA;
+    if (SUCCEEDED(hr)) hr = frame->SetPixelFormat(&pixFmt);
+
+    const UINT stride = static_cast<UINT>(width) * 4;
+    const UINT bufSize = stride * static_cast<UINT>(height);
+    if (SUCCEEDED(hr)) {
+        hr = frame->WritePixels(static_cast<UINT>(height), stride, bufSize, const_cast<BYTE*>(bgraData));
+    }
+    if (SUCCEEDED(hr)) hr = frame->Commit();
+    if (SUCCEEDED(hr)) hr = encoder->Commit();
+
+    if (SUCCEEDED(hr)) {
+        STATSTG st = {};
+        if (SUCCEEDED(memStream->Stat(&st, STATFLAG_NONAME)) && st.cbSize.QuadPart > 0) {
+            HGLOBAL hMem = nullptr;
+            if (SUCCEEDED(GetHGlobalFromStream(memStream, &hMem)) && hMem) {
+                const size_t sz = static_cast<size_t>(st.cbSize.QuadPart);
+                void* src = GlobalLock(hMem);
+                if (src) {
+                    outPng.resize(sz);
+                    memcpy(outPng.data(), src, sz);
+                    GlobalUnlock(hMem);
+                }
+            }
+        }
+    }
+
+    if (frame) frame->Release();
+    if (encoder) encoder->Release();
+    if (memStream) memStream->Release();
+    if (factory) factory->Release();
+    return !outPng.empty();
+}
+
+// Copies BOTH native "PNG" (full alpha transparency in PowerPoint!) and CF_DIB (universal paste)
+static bool CopyBGRAtoClipboardForPPT(HWND owner, int width, int height, const uint8_t* bgraData) {
+    if (!bgraData || width <= 0 || height <= 0) return false;
+
+    std::vector<uint8_t> pngBytes;
+    bool hasPng = EncodeBGRAtoPNGMemory(width, height, bgraData, pngBytes);
+
+    // Prepare bottom-up 24-bit white-composited CF_DIB for universal app compatibility
+    const int rowStride24 = ((width * 3) + 3) & ~3;
+    const size_t dibPixelsSize = static_cast<size_t>(rowStride24) * static_cast<size_t>(height);
+    const size_t dibTotalSize = sizeof(BITMAPINFOHEADER) + dibPixelsSize;
+
+    HGLOBAL hDib = GlobalAlloc(GMEM_MOVEABLE, dibTotalSize);
+    if (!hDib) return false;
+    uint8_t* dibPtr = static_cast<uint8_t*>(GlobalLock(hDib));
+    if (!dibPtr) {
+        GlobalFree(hDib);
+        return false;
+    }
+    BITMAPINFOHEADER* bih = reinterpret_cast<BITMAPINFOHEADER*>(dibPtr);
+    memset(bih, 0, sizeof(BITMAPINFOHEADER));
+    bih->biSize = sizeof(BITMAPINFOHEADER);
+    bih->biWidth = width;
+    bih->biHeight = height; // positive = bottom-up DIB
+    bih->biPlanes = 1;
+    bih->biBitCount = 24;
+    bih->biCompression = BI_RGB;
+    bih->biSizeImage = static_cast<DWORD>(dibPixelsSize);
+
+    uint8_t* dstBase = dibPtr + sizeof(BITMAPINFOHEADER);
+    for (int y = 0; y < height; ++y) {
+        const uint8_t* srcRow = bgraData + static_cast<size_t>(y) * width * 4;
+        uint8_t* dstRow = dstBase + static_cast<size_t>(height - 1 - y) * rowStride24;
+        for (int x = 0; x < width; ++x) {
+            uint8_t b = srcRow[x * 4 + 0];
+            uint8_t g = srcRow[x * 4 + 1];
+            uint8_t r = srcRow[x * 4 + 2];
+            uint8_t a = srcRow[x * 4 + 3];
+            if (a == 255) {
+                dstRow[x * 3 + 0] = b;
+                dstRow[x * 3 + 1] = g;
+                dstRow[x * 3 + 2] = r;
+            } else {
+                const float fa = static_cast<float>(a) / 255.0f;
+                const float inv = 1.0f - fa;
+                dstRow[x * 3 + 0] = static_cast<uint8_t>(std::lround(b * fa + 255.0f * inv));
+                dstRow[x * 3 + 1] = static_cast<uint8_t>(std::lround(g * fa + 255.0f * inv));
+                dstRow[x * 3 + 2] = static_cast<uint8_t>(std::lround(r * fa + 255.0f * inv));
+            }
+        }
+    }
+    GlobalUnlock(hDib);
+
+    HGLOBAL hPng = nullptr;
+    if (hasPng) {
+        hPng = GlobalAlloc(GMEM_MOVEABLE, pngBytes.size());
+        if (hPng) {
+            void* p = GlobalLock(hPng);
+            if (p) {
+                memcpy(p, pngBytes.data(), pngBytes.size());
+                GlobalUnlock(hPng);
+            } else {
+                GlobalFree(hPng);
+                hPng = nullptr;
+            }
+        }
+    }
+
+    if (!OpenClipboard(owner)) {
+        GlobalFree(hDib);
+        if (hPng) GlobalFree(hPng);
+        return false;
+    }
+
+    EmptyClipboard();
+    bool okAny = false;
+    if (hPng) {
+        UINT cfPng = RegisterClipboardFormatW(L"PNG");
+        if (cfPng && SetClipboardData(cfPng, hPng)) {
+            hPng = nullptr; // owned by clipboard now
+            okAny = true;
+        }
+    }
+    if (SetClipboardData(CF_DIB, hDib)) {
+        hDib = nullptr; // owned by clipboard now
+        okAny = true;
+    }
+    CloseClipboard();
+
+    if (hDib) GlobalFree(hDib);
+    if (hPng) GlobalFree(hPng);
+    return okAny;
+}
+
 // -----------------------------------------------------------------------------
 // Zero-Flash Offscreen Capture:
 //   Pass 1: Beauty RGB (4x MSAA, pure white or STEP color + optional studio shading + B-Rep edges)
@@ -1615,9 +1860,118 @@ static void ApplyShapeAppearance(bool recomputeGeometry, bool updateComposite) {
     });
 }
 
+static void SetDisplayedShapeGeometry(const TopoDS_Shape& shape, bool resetCamera, bool fitCamera) {
+    if (g_app.context.IsNull() || g_app.view.IsNull()) return;
+
+    HideCompositeOverlay();
+    g_app.context->RemoveAll(Standard_False);
+    g_app.coloredShape.Nullify();
+    g_app.depthShape.Nullify();
+
+    if (shape.IsNull()) {
+        g_app.cachedBeautyRGB.clear();
+        g_app.cachedObjMask.clear();
+        g_app.view->Redraw();
+        return;
+    }
+
+    // 1. Main beauty display shape (supports STEP original colors + soft shading + B-Rep edges)
+    g_app.coloredShape = new AIS_ColoredShape(shape);
+    g_app.coloredShape->Attributes()->SetAutoTriangulation(Standard_False);
+
+    // 2. Hidden sibling depth+normal shader shape (shares pre-meshed TopoDS_Shape, no re-triangulation!)
+    if (!g_app.depthNormalShader.IsNull()) {
+        g_app.depthShape = new AIS_Shape(shape);
+        Handle(Prs3d_Drawer) dDrawer = g_app.depthShape->Attributes();
+        dDrawer->SetAutoTriangulation(Standard_False);
+        dDrawer->SetupOwnShadingAspect();
+        dDrawer->SetFaceBoundaryDraw(Standard_False);
+        if (!dDrawer->ShadingAspect().IsNull() && !dDrawer->ShadingAspect()->Aspect().IsNull()) {
+            auto asp = dDrawer->ShadingAspect()->Aspect();
+            asp->SetShadingModel(Graphic3d_TypeOfShadingModel_Unlit);
+            asp->SetFaceCulling(Graphic3d_TypeOfBackfacingModel_DoubleSided);
+            asp->SetShaderProgram(g_app.depthNormalShader);
+        }
+    }
+
+    ApplyShapeAppearance(false, false);
+    g_app.context->Display(g_app.coloredShape, AIS_Shaded, 0, Standard_False);
+
+    if (resetCamera) {
+        g_app.view->SetProj(V3d_XposYnegZpos);
+    }
+    if (resetCamera || fitCamera) {
+        g_app.view->FitAll(0.08, Standard_False);
+    }
+    g_app.view->ZFitAll(1.5);
+    g_app.view->Redraw();
+    UpdateCompositeView();
+}
+
+static int CountVisibleParts() {
+    int vis = 0;
+    for (const auto& p : g_app.parts) {
+        if (p.visible) ++vis;
+    }
+    return vis;
+}
+
+static void RebuildVisiblePartsDisplay(bool refitCamera) {
+    if (g_app.context.IsNull() || g_app.view.IsNull()) return;
+
+    std::wstring err;
+    bool ok = SafeInvoke([&]() {
+        const int totalParts = static_cast<int>(g_app.parts.size());
+        const int visCount = CountVisibleParts();
+
+        TopoDS_Shape activeShape;
+        if (totalParts == 0 || visCount == totalParts) {
+            activeShape = g_app.fullShape;
+        } else if (visCount > 0) {
+            BRep_Builder b;
+            TopoDS_Compound comp;
+            b.MakeCompound(comp);
+            for (const auto& p : g_app.parts) {
+                if (p.visible && !p.shape.IsNull()) {
+                    b.Add(comp, p.shape);
+                }
+            }
+            activeShape = comp;
+        }
+
+        if (!activeShape.IsNull()) {
+            Bnd_Box bb;
+            BRepBndLib::Add(activeShape, bb);
+            if (!bb.IsVoid()) {
+                double x1, y1, z1, x2, y2, z2;
+                bb.Get(x1, y1, z1, x2, y2, z2);
+                g_app.modelCenter = gp_Pnt((x1 + x2) * 0.5, (y1 + y2) * 0.5, (z1 + z2) * 0.5);
+                if (refitCamera) g_app.rotPivot = g_app.modelCenter;
+            }
+        }
+
+        SetDisplayedShapeGeometry(activeShape, false, refitCamera);
+
+        if (visCount == 0 && totalParts > 0) {
+            SetStatusBadge(false, L"已隱藏所有零件（可點擊「全部顯示」）", true);
+        } else if (totalParts > 0) {
+            std::wostringstream oss;
+            oss << L"已更新顯示｜" << visCount << L" / " << totalParts << L" 個零件";
+            SetStatusBadge(false, oss.str(), true);
+        }
+        RepaintTopBarNow();
+        RepaintPartsPanelNow();
+    }, &err);
+
+    if (!ok) {
+        SetStatusBadge(false, L"更新零件顯示發生例外（已安全保護）", true);
+    }
+}
+
 static void DisplayShape(
     const TopoDS_Shape& shape,
     const std::vector<ShapeColorPair>& colors,
+    const std::vector<PartEntry>& parts,
     const gp_Pnt& center,
     const std::wstring& infoText)
 {
@@ -1625,44 +1979,18 @@ static void DisplayShape(
 
     std::wstring err;
     bool ok = SafeInvoke([&]() {
-        HideCompositeOverlay();
-        g_app.context->RemoveAll(Standard_False);
-        g_app.coloredShape.Nullify();
-        g_app.depthShape.Nullify();
-
+        g_app.fullShape = shape;
         g_app.stepColors = colors;
+        g_app.parts = parts;
+        g_app.partsScrollY = 0.0f;
+        g_app.partsHoverRow = -1;
         g_app.modelCenter = center;
         g_app.rotPivot = center;
-
-        // 1. Main beauty display shape (supports STEP original colors + soft shading + B-Rep edges)
-        g_app.coloredShape = new AIS_ColoredShape(shape);
-        g_app.coloredShape->Attributes()->SetAutoTriangulation(Standard_False);
-
-        // 2. Hidden sibling depth+normal shader shape (shares pre-meshed TopoDS_Shape, no re-triangulation!)
-        if (!g_app.depthNormalShader.IsNull()) {
-            g_app.depthShape = new AIS_Shape(shape);
-            Handle(Prs3d_Drawer) dDrawer = g_app.depthShape->Attributes();
-            dDrawer->SetAutoTriangulation(Standard_False);
-            dDrawer->SetupOwnShadingAspect();
-            dDrawer->SetFaceBoundaryDraw(Standard_False);
-            if (!dDrawer->ShadingAspect().IsNull() && !dDrawer->ShadingAspect()->Aspect().IsNull()) {
-                auto asp = dDrawer->ShadingAspect()->Aspect();
-                asp->SetShadingModel(Graphic3d_TypeOfShadingModel_Unlit);
-                asp->SetFaceCulling(Graphic3d_TypeOfBackfacingModel_DoubleSided);
-                asp->SetShaderProgram(g_app.depthNormalShader);
-            }
-        }
-
-        ApplyShapeAppearance(false, false);
-        g_app.context->Display(g_app.coloredShape, AIS_Shaded, 0, Standard_False);
-
-        g_app.view->SetProj(V3d_XposYnegZpos);
-        g_app.view->FitAll(0.08, Standard_False);
-        g_app.view->ZFitAll(1.5);
-        g_app.view->Redraw();
-
         g_app.modelInfoText = infoText;
-        UpdateCompositeView();
+
+        SetDisplayedShapeGeometry(shape, true, true);
+        RepaintTopBarNow();
+        RepaintPartsPanelNow();
     }, &err);
 
     if (!ok) {
@@ -1672,9 +2000,14 @@ static void DisplayShape(
     }
 }
 
-static TopoDS_Shape BuildDefaultDemoShape(gp_Pnt& outCenter, std::vector<ShapeColorPair>& outColors) {
+static TopoDS_Shape BuildDefaultDemoShape(
+    gp_Pnt& outCenter,
+    std::vector<ShapeColorPair>& outColors,
+    std::vector<PartEntry>& outParts)
+{
     outCenter = gp_Pnt(0.0, 0.0, 27.0);
     outColors.clear();
+    outParts.clear();
     try {
         TopoDS_Shape body = BRepPrimAPI_MakeBox(gp_Pnt(-50.0, -30.0, 0.0), gp_Pnt(50.0, 30.0, 36.0)).Shape();
 
@@ -1696,7 +2029,7 @@ static TopoDS_Shape BuildDefaultDemoShape(gp_Pnt& outCenter, std::vector<ShapeCo
         BRepAlgoAPI_Cut cutter(body, cyl);
         if (cutter.IsDone()) body = cutter.Shape();
 
-        // Separate orange boss block so user can preview "STEP Color" + "Shading" right on startup!
+        // Separate orange boss block so user can preview "STEP Color", "Shading", and "Parts Hide/Isolate" right on startup!
         TopoDS_Shape boss = BRepPrimAPI_MakeBox(gp_Pnt(-38.0, -18.0, 36.0), gp_Pnt(-4.0, 18.0, 54.0)).Shape();
 
         BRep_Builder b;
@@ -1710,10 +2043,15 @@ static TopoDS_Shape BuildDefaultDemoShape(gp_Pnt& outCenter, std::vector<ShapeCo
 
         BRepMesh_IncrementalMesh mesher(comp, 0.08, Standard_False, 0.18, Standard_True);
         mesher.Perform();
+
+        outParts.push_back({L"主體圓角外殼 (Body)", body, true});
+        outParts.push_back({L"頂部橘色凸塊 (Boss)", boss, true});
         return comp;
     } catch (...) {
         outCenter = gp_Pnt(50.0, 30.0, 20.0);
-        return BRepPrimAPI_MakeBox(100.0, 60.0, 40.0).Shape();
+        TopoDS_Shape box = BRepPrimAPI_MakeBox(100.0, 60.0, 40.0).Shape();
+        outParts.push_back({L"範例方塊 (Box)", box, true});
+        return box;
     }
 }
 
@@ -1947,6 +2285,152 @@ static void ExtractStylesFromWorkSession(
     }
 }
 
+static void ExtractPartNamesFromWorkSession(
+    const Handle(XSControl_WorkSession)& ws,
+    std::unordered_map<const TopoDS_TShape*, std::wstring>& outNames)
+{
+    if (ws.IsNull()) return;
+    Handle(Interface_InterfaceModel) model = ws->Model();
+    Handle(XSControl_TransferReader) tr = ws->TransferReader();
+    if (model.IsNull() || tr.IsNull()) return;
+    Handle(Transfer_TransientProcess) tp = tr->TransientProcess();
+    if (tp.IsNull()) return;
+
+    auto cleanName = [](const Handle(TCollection_HAsciiString)& hStr) -> std::wstring {
+        if (hStr.IsNull() || hStr->IsEmpty()) return {};
+        std::string s = hStr->ToCString();
+        while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n')) s.pop_back();
+        size_t first = 0;
+        while (first < s.size() && (s[first] == ' ' || s[first] == '\t')) ++first;
+        s = s.substr(first);
+        if (s.empty() || s == "NONE" || s == "none" || s == "Open CASCADE STEP translator") return {};
+        return Utf8ToWide(s);
+    };
+
+    const int nb = model->NbEntities();
+    for (int i = 1; i <= nb; ++i) {
+        Handle(Standard_Transient) ent = model->Value(i);
+        if (ent.IsNull()) continue;
+
+        if (ent->IsKind(STANDARD_TYPE(StepBasic_ProductDefinition))) {
+            Handle(StepBasic_ProductDefinition) pd = Handle(StepBasic_ProductDefinition)::DownCast(ent);
+            if (!pd.IsNull() && !pd->Formation().IsNull() && !pd->Formation()->OfProduct().IsNull()) {
+                std::wstring nm = cleanName(pd->Formation()->OfProduct()->Name());
+                if (!nm.empty()) {
+                    TopoDS_Shape s = TransferBRep::ShapeResult(tp, pd);
+                    if (!s.IsNull() && !s.TShape().IsNull()) {
+                        outNames[s.TShape().get()] = nm;
+                    }
+                }
+            }
+        } else if (ent->IsKind(STANDARD_TYPE(StepShape_ShapeRepresentation))) {
+            Handle(StepShape_ShapeRepresentation) sr = Handle(StepShape_ShapeRepresentation)::DownCast(ent);
+            if (!sr.IsNull()) {
+                std::wstring nm = cleanName(sr->Name());
+                if (!nm.empty()) {
+                    TopoDS_Shape s = TransferBRep::ShapeResult(tp, sr);
+                    if (!s.IsNull() && !s.TShape().IsNull() && outNames.find(s.TShape().get()) == outNames.end()) {
+                        outNames[s.TShape().get()] = nm;
+                    }
+                }
+            }
+        } else if (ent->IsKind(STANDARD_TYPE(StepRepr_RepresentationItem))) {
+            Handle(StepRepr_RepresentationItem) ri = Handle(StepRepr_RepresentationItem)::DownCast(ent);
+            if (!ri.IsNull()) {
+                std::wstring nm = cleanName(ri->Name());
+                if (!nm.empty()) {
+                    TopoDS_Shape s = TransferBRep::ShapeResult(tp, ri);
+                    if (!s.IsNull() && !s.TShape().IsNull() && outNames.find(s.TShape().get()) == outNames.end()) {
+                        outNames[s.TShape().get()] = nm;
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void CollectPartsFromShape(
+    const TopoDS_Shape& rootShape,
+    const std::unordered_map<const TopoDS_TShape*, std::wstring>& tshapeNames,
+    std::vector<PartEntry>& outParts)
+{
+    outParts.clear();
+    if (rootShape.IsNull()) return;
+
+    auto lookupName = [&](const TopoDS_Shape& s) -> std::wstring {
+        if (s.IsNull() || s.TShape().IsNull()) return {};
+        auto it = tshapeNames.find(s.TShape().get());
+        return (it != tshapeNames.end()) ? it->second : std::wstring{};
+    };
+
+    struct Frame {
+        TopoDS_Shape shape;
+        std::wstring inheritedName;
+        int depth = 0;
+        bool isRoot = false;
+    };
+
+    std::vector<Frame> stack;
+    stack.reserve(256);
+    stack.push_back({rootShape, L"", 0, true});
+
+    constexpr int kMaxDepth = 24;
+    constexpr size_t kMaxParts = 1500;
+    std::unordered_map<std::wstring, int> nameCounts;
+
+    while (!stack.empty() && outParts.size() < kMaxParts) {
+        Frame cur = stack.back();
+        stack.pop_back();
+        if (cur.shape.IsNull()) continue;
+
+        std::wstring ownName = lookupName(cur.shape);
+        std::wstring bestName = !ownName.empty() ? ownName : cur.inheritedName;
+
+        if (cur.shape.ShapeType() == TopAbs_COMPOUND && cur.depth < kMaxDepth) {
+            std::vector<TopoDS_Shape> children;
+            bool hasCompoundChild = false;
+            bool hasNamedChild = false;
+            for (TopoDS_Iterator it(cur.shape, Standard_True, Standard_True); it.More(); it.Next()) {
+                TopoDS_Shape ch = it.Value();
+                if (ch.IsNull()) continue;
+                if (ch.ShapeType() == TopAbs_COMPOUND) hasCompoundChild = true;
+                if (!lookupName(ch).empty()) hasNamedChild = true;
+                children.push_back(ch);
+            }
+
+            if (children.empty()) continue;
+
+            // Expand if it's an assembly (has sub-compounds), has named sub-parts, or is the root compound
+            bool shouldExpand = cur.isRoot || hasCompoundChild || hasNamedChild ||
+                                (ownName.empty() && children.size() > 1 && children.size() <= 64);
+            if (shouldExpand) {
+                for (int i = static_cast<int>(children.size()) - 1; i >= 0; --i) {
+                    stack.push_back({children[static_cast<size_t>(i)], bestName, cur.depth + 1, false});
+                }
+                continue;
+            }
+        }
+
+        // Leaf part! Give it a clear, unique display name
+        std::wstring label = bestName;
+        if (label.empty()) {
+            std::wostringstream oss;
+            oss << L"Part " << std::setw(3) << std::setfill(L'0') << (outParts.size() + 1);
+            label = oss.str();
+        } else {
+            int cnt = ++nameCounts[label];
+            if (cnt > 1) {
+                label += L" #" + std::to_wstring(cnt);
+            }
+        }
+        outParts.push_back({label, cur.shape, true});
+    }
+
+    if (outParts.empty()) {
+        outParts.push_back({L"Part 001", rootShape, true});
+    }
+}
+
 static void RunStepImportWorker(const std::wstring& wpath) {
     auto t0 = std::chrono::steady_clock::now();
     std::filesystem::path fsPath(wpath);
@@ -1960,9 +2444,10 @@ static void RunStepImportWorker(const std::wstring& wpath) {
 
     TopoDS_Shape shape;
     std::vector<ShapeColorPair> extractedColors;
+    std::vector<PartEntry> extractedParts;
     std::wstring stageErr;
 
-    // Helper: direct proven low-RAM STEPControl_Reader + zero-XCAF style extractor
+    // Helper: direct proven low-RAM STEPControl_Reader + zero-XCAF style & part-name extractor
     auto runDirectStepLoad = [&](double pStart, double pMid, double pEnd) -> bool {
         bool okRead = false;
         bool openErr = false;
@@ -1990,11 +2475,16 @@ static void RunStepImportWorker(const std::wstring& wpath) {
             reader.TransferRoots(piTransfer->Start());
             shape = reader.OneShape();
 
-            // Extract original STEP colors directly from WorkSession (zero XCAF doc overhead!)
+            // Extract original STEP colors + part names directly from WorkSession (zero XCAF doc overhead!)
             if (!shape.IsNull()) {
-                SetLoadingStage(L"擷取模型色彩");
+                SetLoadingStage(L"擷取零件與色彩");
                 SafeInvoke([&]() {
                     ExtractStylesFromWorkSession(reader.WS(), shape, extractedColors);
+                });
+                SafeInvoke([&]() {
+                    std::unordered_map<const TopoDS_TShape*, std::wstring> tshapeNames;
+                    ExtractPartNamesFromWorkSession(reader.WS(), tshapeNames);
+                    CollectPartsFromShape(shape, tshapeNames, extractedParts);
                 });
             }
         }, &localErr);
@@ -2018,10 +2508,6 @@ static void RunStepImportWorker(const std::wstring& wpath) {
     // -------------------------------------------------------------------------
     // Stage 1 + 2 (2% -> 72%) inside tight scope so STEP reader & doc are 100%
     // freed BEFORE BRepMesh_IncrementalMesh starts!
-    //   - Large assemblies (> 60 MB, e.g. 400MB Creo asm): go STRAIGHT to direct
-    //     low-RAM STEPControl_Reader + STEPConstruct_Styles (fast, reliable, half RAM!)
-    //   - Normal parts/assemblies (<= 60 MB): use STEPCAFControl_Reader with
-    //     unconditional fallback to direct STEPControl_Reader if shape is empty!
     // -------------------------------------------------------------------------
     if (fileMB > 60.0) {
         if (!runDirectStepLoad(0.02, 0.40, 0.72) && shape.IsNull()) {
@@ -2074,8 +2560,13 @@ static void RunStepImportWorker(const std::wstring& wpath) {
                     Handle(AppProgressIndicator) piTransfer = new AppProgressIndicator(g_app.loadProgress, 0.40, 0.68);
                     bool okXcaf = cafReader.Transfer(doc, piTransfer->Start());
                     if (okXcaf) {
-                        SetLoadingStage(L"擷取模型色彩");
+                        SetLoadingStage(L"擷取零件與色彩");
                         ExtractXCAFShapesAndColors(doc, shape, extractedColors);
+                        if (!shape.IsNull()) {
+                            std::unordered_map<const TopoDS_TShape*, std::wstring> tshapeNames;
+                            ExtractPartNamesFromWorkSession(cafReader.Reader().WS(), tshapeNames);
+                            CollectPartsFromShape(shape, tshapeNames, extractedParts);
+                        }
                     }
                 }, &xcafErr);
             }, &stageErr);
@@ -2099,6 +2590,7 @@ static void RunStepImportWorker(const std::wstring& wpath) {
         // Unconditional clean fallback if XCAF yielded an empty shape for any reason
         if (shape.IsNull()) {
             extractedColors.clear();
+            extractedParts.clear();
             SetLoadingStage(L"安全模式讀取");
             g_app.loadProgress.store(0.25, std::memory_order_relaxed);
             runDirectStepLoad(0.25, 0.50, 0.72);
@@ -2113,6 +2605,11 @@ static void RunStepImportWorker(const std::wstring& wpath) {
         PostFailMessage(L"此 STEP 檔未包含可顯示的 3D 幾何實體：\n" + fileName +
                         (stageErr.empty() ? L"" : (L"\n詳細資訊：" + stageErr)));
         return;
+    }
+
+    if (extractedParts.empty()) {
+        std::unordered_map<const TopoDS_TShape*, std::wstring> emptyNames;
+        CollectPartsFromShape(shape, emptyNames, extractedParts);
     }
 
     // Compute bounding box and adaptive deflection scaled safely for huge 400MB+ assemblies
@@ -2187,6 +2684,7 @@ static void RunStepImportWorker(const std::wstring& wpath) {
     auto* res = new LoadedStepResult();
     res->shape = shape;
     res->colors = std::move(extractedColors);
+    res->parts = std::move(extractedParts);
     res->fileName = fileName;
     res->elapsedSec = sec;
     res->sizeX = x2 - x1;
@@ -2356,6 +2854,110 @@ static void SaveScreenshotDialog() {
         SetStatusBadge(false, L"寫入 PNG 失敗", true);
         MessageBoxW(g_app.hwndMain, L"寫入 PNG 檔案失敗，請確認目標資料夾有寫入權限。",
                     L"匯出失敗", MB_OK | MB_ICONERROR);
+    }
+}
+
+static void CopyCurrentViewToClipboard() {
+    if (g_app.isLoading.load()) {
+        SetStatusBadge(true, L"模型載入中，請稍候...", true);
+        return;
+    }
+    if (g_app.view.IsNull() || !g_app.hwndViewGL) return;
+
+    RECT rc;
+    GetClientRect(g_app.hwndViewGL, &rc);
+    int baseW = std::max(100, static_cast<int>(rc.right - rc.left));
+    int baseH = std::max(100, static_cast<int>(rc.bottom - rc.top));
+
+    SetStatusBadge(true, L"正在複製高畫質圖片到剪貼簿...", true);
+    HCURSOR prevCur = SetCursor(LoadCursor(nullptr, IDC_WAIT));
+
+    bool okCopy = false;
+    int copyW = baseW;
+    int copyH = baseH;
+    std::wstring err;
+
+    bool safeOk = SafeInvoke([&]() {
+        // Fast path: reuse cached viewport buffers when 1x resolution is selected
+        if (!g_app.highResExport && g_app.hasComposite &&
+            !g_app.cachedBeautyRGB.empty() && !g_app.cachedObjMask.empty() &&
+            g_app.compWidth > 0 && g_app.compHeight > 0)
+        {
+            copyW = g_app.compWidth;
+            copyH = g_app.compHeight;
+            if (!g_app.transparentExport && !g_app.compBGRA.empty()) {
+                okCopy = CopyBGRAtoClipboardForPPT(g_app.hwndMain, copyW, copyH, g_app.compBGRA.data());
+                return;
+            }
+            std::vector<uint8_t> transBGRA;
+            CompositeLineArtBGRA(
+                copyW, copyH,
+                g_app.cachedUsedColorOrShade,
+                g_app.cachedBeautyRGB,
+                g_app.cachedInnerInk, g_app.cachedInnerDist,
+                g_app.cachedObjMask,
+                g_app.cachedOuterDist, g_app.cachedOuterNearest, g_app.cachedOuterWeight,
+                g_app.enableInternalSil, g_app.cachedIntSilDist,
+                g_app.outerWidth, g_app.innerWidth,
+                g_app.transparentExport, transBGRA);
+            okCopy = CopyBGRAtoClipboardForPPT(g_app.hwndMain, copyW, copyH, transBGRA.data());
+            return;
+        }
+
+        // High-res path (up to 2560px for instant crisp PPT slide pasting!)
+        float scale = g_app.highResExport ? 2.0f : 1.0f;
+        if (baseW * scale > 2560.0f) scale = 2560.0f / static_cast<float>(baseW);
+        if (baseH * scale > 2560.0f) scale = std::min(scale, 2560.0f / static_cast<float>(baseH));
+        scale = std::max(1.0f, scale);
+        copyW = static_cast<int>(std::lround(baseW * scale));
+        copyH = static_cast<int>(std::lround(baseH * scale));
+
+        const bool useColorOrShade = (g_app.showStepColors || g_app.enableShading);
+        std::vector<uint8_t> expBeauty, expObjMask, expBGRA;
+        std::vector<float> expInnerInk, expDepth, expNormZ;
+        bool expHasDepth = false;
+
+        if (!CaptureBeautyAndDepthNormal(
+                copyW, copyH, expBeauty, expInnerInk, expObjMask, expDepth, expNormZ, expHasDepth)) {
+            return;
+        }
+
+        std::vector<float> expOuterDist, expOuterWeight, expIntSilDist, expInnerDist;
+        std::vector<int> expOuterNearest, expOuterSeeds, expIntSilNearest;
+
+        ComputeOuterSilhouetteData(copyW, copyH, expObjMask, expOuterDist, expOuterNearest, expOuterSeeds);
+        ComputeOuterStyleWeights(copyW, copyH, expObjMask, expDepth, expHasDepth, expOuterSeeds, g_app.outerStyle, expOuterWeight);
+        if (g_app.enableInternalSil) {
+            ComputeInternalSilhouettesEDT(copyW, copyH, expObjMask, expDepth, expNormZ, expHasDepth, expIntSilDist, expIntSilNearest);
+        }
+        if (!useColorOrShade) {
+            ComputeInnerLinesEDT(copyW, copyH, expInnerInk, expInnerDist);
+        }
+
+        CompositeLineArtBGRA(
+            copyW, copyH,
+            useColorOrShade, expBeauty,
+            expInnerInk, expInnerDist,
+            expObjMask,
+            expOuterDist, expOuterNearest, expOuterWeight,
+            g_app.enableInternalSil, expIntSilDist,
+            g_app.outerWidth * scale, g_app.innerWidth * scale,
+            g_app.transparentExport, expBGRA);
+
+        okCopy = CopyBGRAtoClipboardForPPT(g_app.hwndMain, copyW, copyH, expBGRA.data());
+    }, &err);
+
+    SetCursor(prevCur);
+
+    if (safeOk && okCopy) {
+        g_app.copyFeedbackActive = true;
+        SetTimer(g_app.hwndMain, TIMER_COPY_FEEDBACK, 1800, nullptr);
+        std::wostringstream oss;
+        oss << L"已複製到剪貼簿 (" << copyW << L"×" << copyH << L")｜可直接貼到 PPT";
+        SetStatusBadge(false, oss.str(), true);
+        RepaintTopBarNow();
+    } else {
+        SetStatusBadge(false, L"複製到剪貼簿失敗", true);
     }
 }
 
@@ -2606,12 +3208,12 @@ static void ComputePanelLayout(int w, int h) {
     const float statusH = g_app.isLoading.load() ? Sf(62.0f) : Sf(28.0f);
     const float contentTop = Sf(10.0f);
     const float fixedBlocksH =
-        Sf(30.0f) + statusH + Sf(7.0f) +   // Brand header + status/progress
-        Sf(39.0f) + Sf(32.0f) + Sf(32.0f) + // Open + Fit + 4 Views
-        Sf(156.0f) + Sf(7.0f) +             // Card 01
-        Sf(148.0f) + Sf(7.0f) +             // Card 02
-        Sf(116.0f) + Sf(7.0f) +             // Card 03
-        Sf(66.0f) + Sf(12.0f);              // Min Footer + bottom padding
+        Sf(30.0f) + statusH + Sf(8.0f) +    // Brand header + status/progress
+        Sf(42.0f) +                         // Open STEP button
+        Sf(156.0f) + Sf(8.0f) +             // Card 01
+        Sf(148.0f) + Sf(8.0f) +             // Card 02
+        Sf(116.0f) + Sf(8.0f) +             // Card 03
+        Sf(70.0f) + Sf(12.0f);              // Min Footer + bottom padding
     const float totalNaturalH = contentTop + fixedBlocksH;
     g_app.panelMaxScroll = std::max(0.0f, totalNaturalH - static_cast<float>(h));
     g_app.panelScrollY = std::clamp(g_app.panelScrollY, 0.0f, g_app.panelMaxScroll);
@@ -2621,22 +3223,11 @@ static void ComputePanelLayout(int w, int h) {
     // Brand header + Status/Progress pill (expands cleanly to 62px when loading so cat never touches text!)
     y += Sf(30.0f);
     L.statusPill = {pad, y, cw, statusH};
-    y += statusH + Sf(7.0f);
+    y += statusH + Sf(8.0f);
 
-    // Action Buttons
-    L.btnOpen = {pad, y, cw, Sf(33.0f)};
-    y += Sf(39.0f);
-
-    L.btnFit = {pad, y, cw, Sf(27.0f)};
-    y += Sf(32.0f);
-
-    const float gap = Sf(5.0f);
-    const float vw = (cw - gap * 3.0f) / 4.0f;
-    L.btnIso   = {pad + (vw + gap) * 0.0f, y, vw, Sf(25.0f)};
-    L.btnFront = {pad + (vw + gap) * 1.0f, y, vw, Sf(25.0f)};
-    L.btnRight = {pad + (vw + gap) * 2.0f, y, vw, Sf(25.0f)};
-    L.btnTop   = {pad + (vw + gap) * 3.0f, y, vw, Sf(25.0f)};
-    y += Sf(32.0f);
+    // Primary Open STEP Button (View buttons now live cleanly in the top toolbar!)
+    L.btnOpen = {pad, y, cw, Sf(35.0f)};
+    y += Sf(42.0f);
 
     // Card 01: Line Weights + 4-Mode Perspective Style Selector
     const float cPad = Sf(11.0f);
@@ -2655,7 +3246,7 @@ static void ComputePanelLayout(int w, int h) {
 
     L.sliderInnerHit   = {pad + cPad, y + Sf(124.0f), innerW, Sf(22.0f)};
     L.sliderInnerTrack = {pad + cPad + Sf(7.0f), y + Sf(132.0f), innerW - Sf(14.0f), Sf(6.0f)};
-    y += L.cardWeights.h + Sf(7.0f);
+    y += L.cardWeights.h + Sf(8.0f);
 
     // Card 02: Appearance & Display (STEP Color, Soft Shading, Internal Silhouettes, Tangent, Perspective)
     L.cardDisplay = {pad, y, cw, Sf(148.0f)};
@@ -2664,28 +3255,23 @@ static void ComputePanelLayout(int w, int h) {
     L.toggleInternalSil = {pad + cPad, y + Sf(74.0f), innerW, Sf(22.0f)};
     L.toggleHideTangent = {pad + cPad, y + Sf(98.0f), innerW, Sf(22.0f)};
     L.togglePerspective = {pad + cPad, y + Sf(122.0f), innerW, Sf(22.0f)};
-    y += L.cardDisplay.h + Sf(7.0f);
+    y += L.cardDisplay.h + Sf(8.0f);
 
     // Card 03: Export Options & CTA
     L.cardExport = {pad, y, cw, Sf(116.0f)};
     L.toggleTransparent = {pad + cPad, y + Sf(26.0f), innerW, Sf(22.0f)};
     L.toggleHighRes     = {pad + cPad, y + Sf(50.0f), innerW, Sf(22.0f)};
     L.btnExport         = {pad + cPad, y + Sf(75.0f), innerW, Sf(34.0f)};
-    y += L.cardExport.h + Sf(7.0f);
+    y += L.cardExport.h + Sf(8.0f);
 
     // Footer Info Card
-    float remH = std::max(Sf(66.0f), static_cast<float>(h) - (y + g_app.panelScrollY) - Sf(10.0f));
+    float remH = std::max(Sf(70.0f), static_cast<float>(h) - (y + g_app.panelScrollY) - Sf(10.0f));
     L.cardInfo = {pad, y, cw, remH};
 }
 
 static UiItemId HitTestPanel(float x, float y) {
     const auto& L = g_app.layout;
     if (L.btnOpen.Contains(x, y)) return UiItemId::BtnOpen;
-    if (L.btnFit.Contains(x, y)) return UiItemId::BtnFit;
-    if (L.btnIso.Contains(x, y)) return UiItemId::BtnIso;
-    if (L.btnFront.Contains(x, y)) return UiItemId::BtnFront;
-    if (L.btnRight.Contains(x, y)) return UiItemId::BtnRight;
-    if (L.btnTop.Contains(x, y)) return UiItemId::BtnTop;
     if (L.sliderOuterHit.Contains(x, y)) return UiItemId::SliderOuter;
     if (L.btnStyleHybrid.Contains(x, y)) return UiItemId::StyleHybrid;
     if (L.btnStyleDepth.Contains(x, y)) return UiItemId::StyleDepth;
@@ -2961,29 +3547,12 @@ static void PaintSidebar(HWND hwnd, HDC hdc) {
                          &sfLeft, &whiteBr);
         }
 
-        // 3. Action Buttons
+        // 3. Primary Open STEP Button (View controls live in the top toolbar)
         auto isHov = [](UiItemId id) { return g_app.hoverItem == id || g_app.pressedItem == id; };
 
         DrawPillButton(g, L.btnOpen, L"匯入 STEP / STP 檔案", fBtnPrimary,
                        isHov(UiItemId::BtnOpen) ? kColOrangeHover : kColOrange,
                        kColOrange, kColWhite, false);
-
-        DrawPillButton(g, L.btnFit, L"找回模型 / 置中視角 (F)", fBtn,
-                       isHov(UiItemId::BtnFit) ? kColOrangeSoft : kColCardBg,
-                       isHov(UiItemId::BtnFit) ? kColOrange : kColCardBorder,
-                       isHov(UiItemId::BtnFit) ? kColOrangeText : kColDark, true);
-
-        auto drawViewPill = [&](const UiRect& r, UiItemId id, const std::wstring& txt) {
-            bool hov = isHov(id);
-            DrawPillButton(g, r, txt, fBtn,
-                           hov ? kColOrange : kColCardBg,
-                           hov ? kColOrange : kColCardBorder,
-                           hov ? kColWhite : kColDark, !hov);
-        };
-        drawViewPill(L.btnIso,   UiItemId::BtnIso,   L"等角");
-        drawViewPill(L.btnFront, UiItemId::BtnFront, L"前視");
-        drawViewPill(L.btnRight, UiItemId::BtnRight, L"右視");
-        drawViewPill(L.btnTop,   UiItemId::BtnTop,   L"俯視");
 
         // 4. Card 01: Line Weights + 4-Mode Perspective Outer Style Selector
         FillRoundRect(g, L.cardWeights, Sf(15.0f), kColCardBg);
@@ -3132,21 +3701,6 @@ static void ExecutePanelClick(UiItemId item) {
         switch (item) {
             case UiItemId::BtnOpen:
                 OpenStepDialog();
-                break;
-            case UiItemId::BtnFit:
-                ResetAndFitView();
-                break;
-            case UiItemId::BtnIso:
-                SetStandardView(V3d_XposYnegZpos);
-                break;
-            case UiItemId::BtnFront:
-                SetStandardView(V3d_Yneg);
-                break;
-            case UiItemId::BtnRight:
-                SetStandardView(V3d_Xpos);
-                break;
-            case UiItemId::BtnTop:
-                SetStandardView(V3d_Zpos);
                 break;
             case UiItemId::StyleHybrid:
                 g_app.outerStyle = OuterLineStyle::Hybrid;
@@ -3457,6 +4011,658 @@ static LRESULT CALLBACK ViewGLWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
+// -----------------------------------------------------------------------------
+// Dynamic 4-Pane Window Layout (Sidebar | TopBar + 3D View | Collapsible Parts)
+// -----------------------------------------------------------------------------
+
+static void LayoutMainChildWindows() {
+    if (!g_app.hwndMain) return;
+    RECT rc;
+    GetClientRect(g_app.hwndMain, &rc);
+    const int totalW = std::max(1, static_cast<int>(rc.right));
+    const int totalH = std::max(1, static_cast<int>(rc.bottom));
+
+    const int leftW = g_app.panelWidth;
+    const int topH = g_app.topBarHeight;
+    const int rightAreaW = std::max(1, totalW - leftW);
+    const int partsW = (g_app.showPartsPanel && rightAreaW > Si(380.0f)) ? g_app.partsPanelWidth : 0;
+    const int viewW = std::max(1, rightAreaW - partsW);
+    const int viewH = std::max(1, totalH - topH);
+
+    if (g_app.hwndPanel) {
+        MoveWindow(g_app.hwndPanel, 0, 0, leftW, totalH, TRUE);
+    }
+    if (g_app.hwndTopBar) {
+        MoveWindow(g_app.hwndTopBar, leftW, 0, rightAreaW, topH, TRUE);
+    }
+    if (g_app.hwndViewGL) {
+        MoveWindow(g_app.hwndViewGL, leftW, topH, viewW, viewH, TRUE);
+    }
+    if (g_app.hwndViewComp) {
+        MoveWindow(g_app.hwndViewComp, leftW, topH, viewW, viewH, TRUE);
+    }
+    if (g_app.hwndPartsPanel) {
+        if (partsW > 0) {
+            MoveWindow(g_app.hwndPartsPanel, leftW + viewW, topH, partsW, viewH, TRUE);
+            ShowWindow(g_app.hwndPartsPanel, SW_SHOW);
+        } else {
+            ShowWindow(g_app.hwndPartsPanel, SW_HIDE);
+        }
+    }
+}
+
+static void SchedulePartsVisibilityApply(bool refitCamera) {
+    if (refitCamera) g_app.pendingPartsRefit = true;
+    if (g_app.hwndMain) {
+        SetTimer(g_app.hwndMain, TIMER_PARTS_APPLY, refitCamera ? 20 : 180, nullptr);
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Top Viewport Toolbar: View Angles (Left) + Parts Drawer & Copy for PPT (Right)
+// -----------------------------------------------------------------------------
+
+static void ComputeTopBarLayout(int w, int h) {
+    auto& T = g_app.topLayout;
+    const float bh = Sf(28.0f);
+    const float by = (static_cast<float>(h) - bh) * 0.5f;
+    const float gap = Sf(6.0f);
+    float x = Sf(14.0f);
+
+    T.btnFit = {x, by, Sf(86.0f), bh};
+    x += T.btnFit.w + Sf(14.0f);
+
+    const float vw = Sf(46.0f);
+    T.btnIso   = {x, by, vw, bh}; x += vw + gap;
+    T.btnFront = {x, by, vw, bh}; x += vw + gap;
+    T.btnBack  = {x, by, vw, bh}; x += vw + gap;
+    T.btnRight = {x, by, vw, bh}; x += vw + gap;
+    T.btnLeft  = {x, by, vw, bh}; x += vw + gap;
+    T.btnTop   = {x, by, vw, bh};
+
+    // Right-aligned action pills at the top-right corner of the app
+    const float copyW = g_app.copyFeedbackActive ? Sf(134.0f) : Sf(128.0f);
+    const float partsW = Sf(112.0f);
+    const float rx = static_cast<float>(w) - Sf(14.0f);
+
+    T.btnCopyPpt = {rx - copyW, by, copyW, bh};
+    T.btnPartsToggle = {T.btnCopyPpt.x - Sf(8.0f) - partsW, by, partsW, bh};
+}
+
+static TopBarItemId HitTestTopBar(float x, float y) {
+    const auto& T = g_app.topLayout;
+    if (T.btnCopyPpt.Contains(x, y)) return TopBarItemId::BtnCopyPpt;
+    if (T.btnPartsToggle.Contains(x, y)) return TopBarItemId::BtnPartsToggle;
+    if (T.btnFit.Contains(x, y)) return TopBarItemId::BtnFit;
+    if (T.btnIso.Contains(x, y)) return TopBarItemId::BtnIso;
+    if (T.btnFront.Contains(x, y)) return TopBarItemId::BtnFront;
+    if (T.btnBack.Contains(x, y)) return TopBarItemId::BtnBack;
+    if (T.btnRight.Contains(x, y)) return TopBarItemId::BtnRight;
+    if (T.btnLeft.Contains(x, y)) return TopBarItemId::BtnLeft;
+    if (T.btnTop.Contains(x, y)) return TopBarItemId::BtnTop;
+    return TopBarItemId::None;
+}
+
+static void DrawCopyIcon(Gdiplus::Graphics& g, float x, float y, float s, const Gdiplus::Color& col) {
+    Gdiplus::Pen p(col, Sf(1.6f));
+    p.SetLineJoin(Gdiplus::LineJoinRound);
+    // Back sheet
+    Gdiplus::GraphicsPath back;
+    AddRoundRect(back, x + s * 0.28f, y, s * 0.66f, s * 0.72f, Sf(2.0f));
+    g.DrawPath(&p, &back);
+    // Front sheet
+    Gdiplus::GraphicsPath front;
+    AddRoundRect(front, x, y + s * 0.28f, s * 0.66f, s * 0.72f, Sf(2.0f));
+    g.DrawPath(&p, &front);
+}
+
+static void PaintTopBar(HWND hwnd, HDC hdc) {
+    RECT rc;
+    GetClientRect(hwnd, &rc);
+    int w = std::max(1, static_cast<int>(rc.right - rc.left));
+    int h = std::max(1, static_cast<int>(rc.bottom - rc.top));
+    ComputeTopBarLayout(w, h);
+
+    HDC memDC = CreateCompatibleDC(hdc);
+    HBITMAP memBmp = CreateCompatibleBitmap(hdc, w, h);
+    HBITMAP oldBmp = static_cast<HBITMAP>(SelectObject(memDC, memBmp));
+
+    {
+        Gdiplus::Graphics g(memDC);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+
+        Gdiplus::SolidBrush bgBr(kColSidebarBg);
+        g.FillRectangle(&bgBr, 0, 0, w, h);
+        Gdiplus::Pen divPen(kColDivider, 1.0f);
+        g.DrawLine(&divPen, 0.0f, static_cast<float>(h - 1), static_cast<float>(w), static_cast<float>(h - 1));
+
+        Gdiplus::FontFamily ff(L"Microsoft JhengHei");
+        Gdiplus::Font fBtn(&ff, Sf(12.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font fBtnSm(&ff, Sf(11.8f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+
+        const auto& T = g_app.topLayout;
+        auto isHov = [](TopBarItemId id) { return g_app.topHover == id || g_app.topPressed == id; };
+
+        // Fit / Center button
+        DrawPillButton(g, T.btnFit, L"置中 (F)", fBtn,
+                       isHov(TopBarItemId::BtnFit) ? kColOrangeSoft : kColCardBg,
+                       isHov(TopBarItemId::BtnFit) ? kColOrange : kColCardBorder,
+                       isHov(TopBarItemId::BtnFit) ? kColOrangeText : kColDark, true);
+
+        // Subtle vertical separator
+        float sepX = T.btnFit.x + T.btnFit.w + Sf(7.0f);
+        g.DrawLine(&divPen, sepX, Sf(11.0f), sepX, static_cast<float>(h) - Sf(11.0f));
+
+        // 6 Standard orthographic/isometric view pills
+        auto drawView = [&](const UiRect& r, TopBarItemId id, const std::wstring& txt) {
+            if (r.x + r.w > T.btnPartsToggle.x - Sf(8.0f)) return; // avoid overlap on narrow windows
+            bool hov = isHov(id);
+            DrawPillButton(g, r, txt, fBtnSm,
+                           hov ? kColOrange : kColCardBg,
+                           hov ? kColOrange : kColCardBorder,
+                           hov ? kColWhite : kColDark, !hov);
+        };
+        drawView(T.btnIso,   TopBarItemId::BtnIso,   L"等角");
+        drawView(T.btnFront, TopBarItemId::BtnFront, L"前視");
+        drawView(T.btnBack,  TopBarItemId::BtnBack,  L"後視");
+        drawView(T.btnRight, TopBarItemId::BtnRight, L"右視");
+        drawView(T.btnLeft,  TopBarItemId::BtnLeft,  L"左視");
+        drawView(T.btnTop,   TopBarItemId::BtnTop,   L"俯視");
+
+        // Parts Drawer toggle pill
+        const int totalP = static_cast<int>(g_app.parts.size());
+        const int visP = CountVisibleParts();
+        std::wostringstream pLbl;
+        pLbl << L"零件 (";
+        if (visP < totalP) pLbl << visP << L"/" << totalP;
+        else pLbl << totalP;
+        pLbl << L")";
+
+        bool pOpen = g_app.showPartsPanel;
+        bool pHov = isHov(TopBarItemId::BtnPartsToggle);
+        Gdiplus::Color pBg = pOpen ? kColOrange : (pHov ? kColOrangeSoft : kColCardBg);
+        Gdiplus::Color pBd = (pOpen || pHov) ? kColOrange : kColCardBorder;
+        Gdiplus::Color pTc = pOpen ? kColWhite : (pHov ? kColOrangeText : kColDark);
+        DrawPillButton(g, T.btnPartsToggle, pLbl.str(), fBtnSm, pBg, pBd, pTc, !pOpen);
+
+        // Top-right prominent Copy Image for PPT button (with vector copy icon)
+        bool cHov = isHov(TopBarItemId::BtnCopyPpt);
+        Gdiplus::Color cBg = g_app.copyFeedbackActive ? kColSuccess : (cHov ? kColOrange : kColDark);
+        FillRoundRect(g, T.btnCopyPpt, T.btnCopyPpt.h * 0.5f, cBg);
+
+        const float iconSz = Sf(12.5f);
+        const float iconX = T.btnCopyPpt.x + Sf(12.0f);
+        const float iconY = T.btnCopyPpt.y + (T.btnCopyPpt.h - iconSz) * 0.5f;
+        if (g_app.copyFeedbackActive) {
+            Gdiplus::Pen chkPen(kColWhite, Sf(2.0f));
+            chkPen.SetStartCap(Gdiplus::LineCapRound);
+            chkPen.SetEndCap(Gdiplus::LineCapRound);
+            chkPen.SetLineJoin(Gdiplus::LineJoinRound);
+            Gdiplus::PointF pts[3] = {
+                {iconX + Sf(1.0f), iconY + iconSz * 0.55f},
+                {iconX + iconSz * 0.42f, iconY + iconSz * 0.85f},
+                {iconX + iconSz, iconY + iconSz * 0.18f}
+            };
+            g.DrawLines(&chkPen, pts, 3);
+        } else {
+            DrawCopyIcon(g, iconX, iconY, iconSz, kColWhite);
+        }
+
+        Gdiplus::StringFormat sf;
+        sf.SetAlignment(Gdiplus::StringAlignmentCenter);
+        sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        Gdiplus::SolidBrush whiteBr(kColWhite);
+        const wchar_t* copyTxt = g_app.copyFeedbackActive ? L"已複製到 PPT!" : L"複製圖片 (PPT)";
+        g.DrawString(copyTxt, -1, &fBtnSm,
+                     Gdiplus::RectF(T.btnCopyPpt.x + Sf(24.0f), T.btnCopyPpt.y, T.btnCopyPpt.w - Sf(30.0f), T.btnCopyPpt.h),
+                     &sf, &whiteBr);
+    }
+
+    BitBlt(hdc, 0, 0, w, h, memDC, 0, 0, SRCCOPY);
+    SelectObject(memDC, oldBmp);
+    DeleteObject(memBmp);
+    DeleteDC(memDC);
+}
+
+static void ExecuteTopBarClick(TopBarItemId id) {
+    if (g_app.isLoading.load()) {
+        SetStatusBadge(true, L"模型載入中，請稍候...", true);
+        return;
+    }
+    SafeInvoke([&]() {
+        switch (id) {
+            case TopBarItemId::BtnFit:
+                ResetAndFitView();
+                break;
+            case TopBarItemId::BtnIso:
+                SetStandardView(V3d_XposYnegZpos);
+                break;
+            case TopBarItemId::BtnFront:
+                SetStandardView(V3d_Yneg);
+                break;
+            case TopBarItemId::BtnBack:
+                SetStandardView(V3d_Ypos);
+                break;
+            case TopBarItemId::BtnRight:
+                SetStandardView(V3d_Xpos);
+                break;
+            case TopBarItemId::BtnLeft:
+                SetStandardView(V3d_Xneg);
+                break;
+            case TopBarItemId::BtnTop:
+                SetStandardView(V3d_Zpos);
+                break;
+            case TopBarItemId::BtnPartsToggle:
+                g_app.showPartsPanel = !g_app.showPartsPanel;
+                LayoutMainChildWindows();
+                RepaintTopBarNow();
+                RepaintPartsPanelNow();
+                break;
+            case TopBarItemId::BtnCopyPpt:
+                CopyCurrentViewToClipboard();
+                break;
+            default:
+                break;
+        }
+    });
+}
+
+static LRESULT CALLBACK TopBarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hwnd, &ps);
+            PaintTopBar(hwnd, hdc);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_SETCURSOR: {
+            if (LOWORD(lParam) == HTCLIENT) {
+                SetCursor(LoadCursor(nullptr, g_app.topHover != TopBarItemId::None ? IDC_HAND : IDC_ARROW));
+                return TRUE;
+            }
+            break;
+        }
+        case WM_MOUSEMOVE: {
+            if (!g_app.trackingTopBar) {
+                TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hwnd, 0};
+                TrackMouseEvent(&tme);
+                g_app.trackingTopBar = true;
+            }
+            TopBarItemId hit = HitTestTopBar(static_cast<float>(GET_X_LPARAM(lParam)),
+                                             static_cast<float>(GET_Y_LPARAM(lParam)));
+            if (hit != g_app.topHover) {
+                g_app.topHover = hit;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        case WM_MOUSELEAVE: {
+            g_app.trackingTopBar = false;
+            if (g_app.topHover != TopBarItemId::None) {
+                g_app.topHover = TopBarItemId::None;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        case WM_LBUTTONDOWN: {
+            TopBarItemId hit = HitTestTopBar(static_cast<float>(GET_X_LPARAM(lParam)),
+                                             static_cast<float>(GET_Y_LPARAM(lParam)));
+            if (hit != TopBarItemId::None) {
+                g_app.topPressed = hit;
+                SetCapture(hwnd);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        case WM_LBUTTONUP: {
+            if (g_app.topPressed != TopBarItemId::None) {
+                float mx = static_cast<float>(GET_X_LPARAM(lParam));
+                float my = static_cast<float>(GET_Y_LPARAM(lParam));
+                TopBarItemId clicked = g_app.topPressed;
+                g_app.topPressed = TopBarItemId::None;
+                ReleaseCapture();
+                InvalidateRect(hwnd, nullptr, FALSE);
+                if (HitTestTopBar(mx, my) == clicked) {
+                    ExecuteTopBarClick(clicked);
+                }
+            }
+            return 0;
+        }
+        case WM_CAPTURECHANGED: {
+            g_app.topPressed = TopBarItemId::None;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+// -----------------------------------------------------------------------------
+// Collapsible Right-Side Parts Visibility & Isolate Drawer (hwndPartsPanel)
+// -----------------------------------------------------------------------------
+
+static void ComputePartsPanelLayout(int w, int h) {
+    auto& P = g_app.partsLayout;
+    const float pad = Sf(12.0f);
+    const float cw = static_cast<float>(w) - pad * 2.0f;
+
+    P.btnClose = {static_cast<float>(w) - pad - Sf(24.0f), Sf(10.0f), Sf(24.0f), Sf(24.0f)};
+
+    const float actY = Sf(40.0f);
+    const float actGap = Sf(6.0f);
+    const float actW = (cw - actGap) * 0.5f;
+    P.btnShowAll = {pad, actY, actW, Sf(26.0f)};
+    P.btnHideAll = {pad + actW + actGap, actY, actW, Sf(26.0f)};
+
+    const float listTop = actY + Sf(34.0f);
+    const float listH = std::max(Sf(60.0f), static_cast<float>(h) - listTop - Sf(12.0f));
+    P.listRect = {pad, listTop, cw, listH};
+    P.rowHeight = Sf(30.0f);
+
+    const float contentH = static_cast<float>(g_app.parts.size()) * P.rowHeight + Sf(8.0f);
+    g_app.partsMaxScroll = std::max(0.0f, contentH - listH);
+    g_app.partsScrollY = std::clamp(g_app.partsScrollY, 0.0f, g_app.partsMaxScroll);
+}
+
+static void HandlePartsMouseWheel(WPARAM wParam) {
+    if (g_app.partsMaxScroll <= 0.5f || !g_app.hwndPartsPanel) return;
+    int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+    float step = -static_cast<float>(delta) * Sf(0.45f);
+    float next = std::clamp(g_app.partsScrollY + step, 0.0f, g_app.partsMaxScroll);
+    if (std::fabs(next - g_app.partsScrollY) > 0.5f) {
+        g_app.partsScrollY = next;
+        InvalidateRect(g_app.hwndPartsPanel, nullptr, FALSE);
+    }
+}
+
+static UiRect GetPartIsolateRect(int rowIdx) {
+    const auto& P = g_app.partsLayout;
+    const float ry = P.listRect.y + Sf(4.0f) + static_cast<float>(rowIdx) * P.rowHeight - g_app.partsScrollY;
+    const float btnW = Sf(40.0f);
+    const float btnH = Sf(20.0f);
+    return {P.listRect.x + P.listRect.w - btnW - Sf(10.0f), ry + (P.rowHeight - btnH) * 0.5f, btnW, btnH};
+}
+
+static void HitTestPartsPanel(float x, float y, PartsActionId& outAct, int& outRow, bool& outIsolate) {
+    outAct = PartsActionId::None;
+    outRow = -1;
+    outIsolate = false;
+
+    const auto& P = g_app.partsLayout;
+    if (P.btnClose.Contains(x, y))   { outAct = PartsActionId::CloseDrawer; return; }
+    if (P.btnShowAll.Contains(x, y)) { outAct = PartsActionId::ShowAll; return; }
+    if (P.btnHideAll.Contains(x, y)) { outAct = PartsActionId::HideAll; return; }
+
+    if (P.listRect.Contains(x, y) && !g_app.parts.empty()) {
+        float relY = y - (P.listRect.y + Sf(4.0f)) + g_app.partsScrollY;
+        int idx = static_cast<int>(std::floor(relY / P.rowHeight));
+        if (idx >= 0 && idx < static_cast<int>(g_app.parts.size())) {
+            outRow = idx;
+            UiRect isoRc = GetPartIsolateRect(idx);
+            outIsolate = isoRc.Contains(x, y);
+        }
+    }
+}
+
+static void PaintPartsPanel(HWND hwnd, HDC hdc) {
+    RECT rc;
+    GetClientRect(hwnd, &rc);
+    int w = std::max(1, static_cast<int>(rc.right - rc.left));
+    int h = std::max(1, static_cast<int>(rc.bottom - rc.top));
+    ComputePartsPanelLayout(w, h);
+
+    HDC memDC = CreateCompatibleDC(hdc);
+    HBITMAP memBmp = CreateCompatibleBitmap(hdc, w, h);
+    HBITMAP oldBmp = static_cast<HBITMAP>(SelectObject(memDC, memBmp));
+
+    {
+        Gdiplus::Graphics g(memDC);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+
+        Gdiplus::SolidBrush bgBr(kColSidebarBg);
+        g.FillRectangle(&bgBr, 0, 0, w, h);
+        Gdiplus::Pen divPen(kColDivider, 1.0f);
+        g.DrawLine(&divPen, 0.0f, 0.0f, 0.0f, static_cast<float>(h));
+
+        Gdiplus::FontFamily ff(L"Microsoft JhengHei");
+        Gdiplus::Font fTitle(&ff, Sf(13.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font fBtn(&ff, Sf(11.5f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font fRow(&ff, Sf(11.8f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font fMini(&ff, Sf(10.5f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+
+        const auto& P = g_app.partsLayout;
+        const float pad = Sf(12.0f);
+
+        Gdiplus::StringFormat sfLeft;
+        sfLeft.SetAlignment(Gdiplus::StringAlignmentNear);
+        sfLeft.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        sfLeft.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+        sfLeft.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+
+        Gdiplus::StringFormat sfCenter;
+        sfCenter.SetAlignment(Gdiplus::StringAlignmentCenter);
+        sfCenter.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+
+        Gdiplus::SolidBrush darkBr(kColDark);
+        Gdiplus::SolidBrush mutedBr(Gdiplus::Color(255, 148, 134, 120));
+        Gdiplus::SolidBrush whiteBr(kColWhite);
+
+        // Header title + visible count
+        const int totalP = static_cast<int>(g_app.parts.size());
+        const int visP = CountVisibleParts();
+        std::wostringstream hdr;
+        hdr << L"零件清單  " << visP << L"/" << totalP;
+        g.DrawString(hdr.str().c_str(), -1, &fTitle,
+                     Gdiplus::RectF(pad, Sf(9.0f), static_cast<float>(w) - pad * 2.0f - Sf(28.0f), Sf(26.0f)),
+                     &sfLeft, &darkBr);
+
+        // Close button
+        bool closeHov = (g_app.partsActionHover == PartsActionId::CloseDrawer);
+        DrawPillButton(g, P.btnClose, L"✕", fBtn,
+                       closeHov ? kColOrangeSoft : kColCardBg,
+                       closeHov ? kColOrange : kColCardBorder,
+                       closeHov ? kColOrangeText : kColDark, true);
+
+        // Show All / Hide All action pills
+        bool saHov = (g_app.partsActionHover == PartsActionId::ShowAll);
+        bool haHov = (g_app.partsActionHover == PartsActionId::HideAll);
+        DrawPillButton(g, P.btnShowAll, L"全部顯示", fBtn,
+                       saHov ? kColOrange : kColCardBg,
+                       saHov ? kColOrange : kColCardBorder,
+                       saHov ? kColWhite : kColDark, !saHov);
+        DrawPillButton(g, P.btnHideAll, L"全部隱藏", fBtn,
+                       haHov ? kColDark : kColCardBg,
+                       haHov ? kColDark : kColCardBorder,
+                       haHov ? kColWhite : kColDark, !haHov);
+
+        // Scrollable list container card
+        FillRoundRect(g, P.listRect, Sf(13.0f), kColCardBg);
+        DrawRoundRectBorder(g, P.listRect, Sf(13.0f), kColCardBorder, 1.2f);
+
+        // Clip drawing strictly to the interior of the list card
+        Gdiplus::Region prevClip;
+        g.GetClip(&prevClip);
+        g.SetClip(Gdiplus::RectF(P.listRect.x + 2.0f, P.listRect.y + 2.0f,
+                                 P.listRect.w - 4.0f, P.listRect.h - 4.0f));
+
+        if (g_app.parts.empty()) {
+            g.DrawString(L"尚無零件資料", -1, &fRow,
+                         Gdiplus::RectF(P.listRect.x, P.listRect.y, P.listRect.w, Sf(48.0f)),
+                         &sfCenter, &mutedBr);
+        } else {
+            const int firstRow = std::max(0, static_cast<int>(std::floor(g_app.partsScrollY / P.rowHeight)) - 1);
+            const int visRows = static_cast<int>(std::ceil(P.listRect.h / P.rowHeight)) + 2;
+            const int lastRow = std::min(totalP - 1, firstRow + visRows);
+
+            for (int i = firstRow; i <= lastRow; ++i) {
+                const auto& part = g_app.parts[static_cast<size_t>(i)];
+                const float ry = P.listRect.y + Sf(4.0f) + static_cast<float>(i) * P.rowHeight - g_app.partsScrollY;
+                const bool hov = (i == g_app.partsHoverRow);
+                const bool isIsolated = (visP == 1 && part.visible);
+
+                if (hov) {
+                    UiRect rowBg = {P.listRect.x + Sf(5.0f), ry + Sf(1.0f), P.listRect.w - Sf(12.0f), P.rowHeight - Sf(2.0f)};
+                    FillRoundRect(g, rowBg, Sf(8.0f), kColSidebarBg);
+                }
+
+                // Custom rounded checkbox
+                const float cbSz = Sf(16.0f);
+                UiRect cbRc = {P.listRect.x + Sf(10.0f), ry + (P.rowHeight - cbSz) * 0.5f, cbSz, cbSz};
+                if (part.visible) {
+                    FillRoundRect(g, cbRc, Sf(4.5f), kColOrange);
+                    Gdiplus::Pen chkPen(kColWhite, Sf(2.0f));
+                    chkPen.SetStartCap(Gdiplus::LineCapRound);
+                    chkPen.SetEndCap(Gdiplus::LineCapRound);
+                    chkPen.SetLineJoin(Gdiplus::LineJoinRound);
+                    Gdiplus::PointF pts[3] = {
+                        {cbRc.x + Sf(3.5f), cbRc.y + Sf(8.2f)},
+                        {cbRc.x + Sf(6.8f), cbRc.y + Sf(11.6f)},
+                        {cbRc.x + Sf(12.5f), cbRc.y + Sf(4.6f)}
+                    };
+                    g.DrawLines(&chkPen, pts, 3);
+                } else {
+                    FillRoundRect(g, cbRc, Sf(4.5f), kColWhite);
+                    DrawRoundRectBorder(g, cbRc, Sf(4.5f), kColToggleOff, Sf(1.5f));
+                }
+
+                // Isolate ("獨顯") mini pill on hover or when currently isolated
+                UiRect isoRc = GetPartIsolateRect(i);
+                const bool showIso = hov || isIsolated;
+                const float textRight = showIso ? (isoRc.x - Sf(6.0f)) : (P.listRect.x + P.listRect.w - Sf(12.0f));
+                const float textX = cbRc.x + cbSz + Sf(8.0f);
+
+                g.DrawString(part.name.c_str(), -1, &fRow,
+                             Gdiplus::RectF(textX, ry, std::max(Sf(20.0f), textRight - textX), P.rowHeight),
+                             &sfLeft, part.visible ? &darkBr : &mutedBr);
+
+                if (showIso) {
+                    bool isoHov = (hov && g_app.partsHoverIsolate);
+                    Gdiplus::Color iBg = isIsolated ? kColDark : (isoHov ? kColOrange : kColOrangeSoft);
+                    Gdiplus::Color iTc = (isIsolated || isoHov) ? kColWhite : kColOrangeText;
+                    DrawPillButton(g, isoRc, L"獨顯", fMini, iBg, iBg, iTc, false);
+                }
+            }
+        }
+
+        // Subtle warm scrollbar thumb inside list card
+        if (g_app.partsMaxScroll > 1.0f) {
+            float totalH = P.listRect.h + g_app.partsMaxScroll;
+            float thumbH = std::max(Sf(24.0f), P.listRect.h * (P.listRect.h / totalH));
+            float thumbY = P.listRect.y + Sf(4.0f) +
+                           (g_app.partsScrollY / g_app.partsMaxScroll) * (P.listRect.h - thumbH - Sf(8.0f));
+            UiRect thumbRc = {P.listRect.x + P.listRect.w - Sf(6.5f), thumbY, Sf(4.0f), thumbH};
+            FillRoundRect(g, thumbRc, Sf(2.0f), Gdiplus::Color(165, 200, 172, 145));
+        }
+
+        g.SetClip(&prevClip);
+    }
+
+    BitBlt(hdc, 0, 0, w, h, memDC, 0, 0, SRCCOPY);
+    SelectObject(memDC, oldBmp);
+    DeleteObject(memBmp);
+    DeleteDC(memDC);
+}
+
+static LRESULT CALLBACK PartsPanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hwnd, &ps);
+            PaintPartsPanel(hwnd, hdc);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_MOUSEWHEEL: {
+            HandlePartsMouseWheel(wParam);
+            return 0;
+        }
+        case WM_SETCURSOR: {
+            if (LOWORD(lParam) == HTCLIENT) {
+                bool interactive = (g_app.partsActionHover != PartsActionId::None || g_app.partsHoverRow >= 0);
+                SetCursor(LoadCursor(nullptr, interactive ? IDC_HAND : IDC_ARROW));
+                return TRUE;
+            }
+            break;
+        }
+        case WM_MOUSEMOVE: {
+            if (!g_app.trackingPartsPanel) {
+                TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hwnd, 0};
+                TrackMouseEvent(&tme);
+                g_app.trackingPartsPanel = true;
+            }
+            PartsActionId act;
+            int row;
+            bool iso;
+            HitTestPartsPanel(static_cast<float>(GET_X_LPARAM(lParam)),
+                              static_cast<float>(GET_Y_LPARAM(lParam)),
+                              act, row, iso);
+            if (act != g_app.partsActionHover || row != g_app.partsHoverRow || iso != g_app.partsHoverIsolate) {
+                g_app.partsActionHover = act;
+                g_app.partsHoverRow = row;
+                g_app.partsHoverIsolate = iso;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        case WM_MOUSELEAVE: {
+            g_app.trackingPartsPanel = false;
+            g_app.partsActionHover = PartsActionId::None;
+            g_app.partsHoverRow = -1;
+            g_app.partsHoverIsolate = false;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case WM_LBUTTONDOWN: {
+            if (g_app.isLoading.load()) return 0;
+            PartsActionId act;
+            int row;
+            bool iso;
+            HitTestPartsPanel(static_cast<float>(GET_X_LPARAM(lParam)),
+                              static_cast<float>(GET_Y_LPARAM(lParam)),
+                              act, row, iso);
+            if (act == PartsActionId::CloseDrawer) {
+                g_app.showPartsPanel = false;
+                LayoutMainChildWindows();
+                RepaintTopBarNow();
+            } else if (act == PartsActionId::ShowAll) {
+                for (auto& p : g_app.parts) p.visible = true;
+                InvalidateRect(hwnd, nullptr, FALSE);
+                RepaintTopBarNow();
+                SchedulePartsVisibilityApply(true);
+            } else if (act == PartsActionId::HideAll) {
+                for (auto& p : g_app.parts) p.visible = false;
+                InvalidateRect(hwnd, nullptr, FALSE);
+                RepaintTopBarNow();
+                SchedulePartsVisibilityApply(false);
+            } else if (row >= 0 && row < static_cast<int>(g_app.parts.size())) {
+                if (iso) {
+                    // Isolate this single part and auto-zoom right to it!
+                    for (int i = 0; i < static_cast<int>(g_app.parts.size()); ++i) {
+                        g_app.parts[static_cast<size_t>(i)].visible = (i == row);
+                    }
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    RepaintTopBarNow();
+                    SchedulePartsVisibilityApply(true);
+                } else {
+                    g_app.parts[static_cast<size_t>(row)].visible = !g_app.parts[static_cast<size_t>(row)].visible;
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    RepaintTopBarNow();
+                    SchedulePartsVisibilityApply(false);
+                }
+            }
+            return 0;
+        }
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
 static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_ERASEBKGND:
@@ -3494,6 +4700,19 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 if (g_app.hwndPanel) InvalidateRect(g_app.hwndPanel, nullptr, FALSE);
                 return 0;
             }
+            if (wParam == TIMER_PARTS_APPLY) {
+                KillTimer(hwnd, TIMER_PARTS_APPLY);
+                bool doRefit = g_app.pendingPartsRefit;
+                g_app.pendingPartsRefit = false;
+                RebuildVisiblePartsDisplay(doRefit);
+                return 0;
+            }
+            if (wParam == TIMER_COPY_FEEDBACK) {
+                KillTimer(hwnd, TIMER_COPY_FEEDBACK);
+                g_app.copyFeedbackActive = false;
+                RepaintTopBarNow();
+                return 0;
+            }
             break;
         }
         case WM_STEP_LOADED: {
@@ -3505,11 +4724,14 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                     << std::fixed << std::setprecision(1) << res->elapsedSec << L"s)\n"
                     << L"尺寸：" << std::setprecision(1)
                     << res->sizeX << L" × " << res->sizeY << L" × " << res->sizeZ;
+                if (!res->parts.empty()) {
+                    oss << L"｜" << res->parts.size() << L" 個零件";
+                }
                 if (!res->colors.empty()) {
                     oss << L"｜含 " << res->colors.size() << L" 組上色";
                 }
-                oss << L"\n中鍵定點旋轉｜Shift+中鍵平移｜滾輪縮放";
-                DisplayShape(res->shape, res->colors, res->center, oss.str());
+                oss << L"\n中鍵定點旋轉｜Shift+中鍵平移｜滾輪縮放｜Ctrl+C 複製";
+                DisplayShape(res->shape, res->colors, res->parts, res->center, oss.str());
                 delete res;
             }
             return 0;
@@ -3524,20 +4746,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             return 0;
         }
         case WM_SIZE: {
-            RECT rc;
-            GetClientRect(hwnd, &rc);
-            int totalW = std::max(1, static_cast<int>(rc.right));
-            int totalH = std::max(1, static_cast<int>(rc.bottom));
-            int viewW = std::max(1, totalW - g_app.panelWidth);
-            if (g_app.hwndPanel) {
-                MoveWindow(g_app.hwndPanel, 0, 0, g_app.panelWidth, totalH, TRUE);
-            }
-            if (g_app.hwndViewGL) {
-                MoveWindow(g_app.hwndViewGL, g_app.panelWidth, 0, viewW, totalH, TRUE);
-            }
-            if (g_app.hwndViewComp) {
-                MoveWindow(g_app.hwndViewComp, g_app.panelWidth, 0, viewW, totalH, TRUE);
-            }
+            LayoutMainChildWindows();
             return 0;
         }
         case WM_DESTROY: {
@@ -3560,6 +4769,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
 
     g_app.dpiScale = QuerySystemDpiScale();
     g_app.panelWidth = Si(328.0f);
+    g_app.topBarHeight = Si(46.0f);
+    g_app.partsPanelWidth = Si(272.0f);
 
     HICON hIconBig = static_cast<HICON>(LoadImageW(
         hInstance, MAKEINTRESOURCEW(101), IMAGE_ICON,
@@ -3585,6 +4796,20 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     wcPanel.hCursor = LoadCursor(nullptr, IDC_ARROW);
     RegisterClassW(&wcPanel);
 
+    WNDCLASSW wcTopBar = {};
+    wcTopBar.lpfnWndProc = TopBarWndProc;
+    wcTopBar.hInstance = hInstance;
+    wcTopBar.lpszClassName = L"IDLineViewerTopBar";
+    wcTopBar.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    RegisterClassW(&wcTopBar);
+
+    WNDCLASSW wcParts = {};
+    wcParts.lpfnWndProc = PartsPanelWndProc;
+    wcParts.hInstance = hInstance;
+    wcParts.lpszClassName = L"IDLineViewerPartsPanel";
+    wcParts.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    RegisterClassW(&wcParts);
+
     WNDCLASSW wcViewGL = {};
     wcViewGL.lpfnWndProc = ViewGLWndProc;
     wcViewGL.hInstance = hInstance;
@@ -3601,8 +4826,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
 
     RECT wa = {0, 0, 1440, 900};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
-    int winW = std::min(Si(1380.0f), static_cast<int>(wa.right - wa.left - 32));
-    int winH = std::min(Si(830.0f), static_cast<int>(wa.bottom - wa.top - 32));
+    int winW = std::min(Si(1400.0f), static_cast<int>(wa.right - wa.left - 32));
+    int winH = std::min(Si(840.0f), static_cast<int>(wa.bottom - wa.top - 32));
 
     g_app.hwndMain = CreateWindowExW(
         0, L"IDLineViewerMain", L"ID LineViewer · 3D 線稿檢視器 (OpenCASCADE)",
@@ -3613,29 +4838,38 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     ApplyThemedTitleBar(g_app.hwndMain);
     DragAcceptFiles(g_app.hwndMain, TRUE);
 
-    RECT rc;
-    GetClientRect(g_app.hwndMain, &rc);
-    int viewW = std::max(1, static_cast<int>(rc.right) - g_app.panelWidth);
-    int viewH = std::max(1, static_cast<int>(rc.bottom));
-
     g_app.hwndPanel = CreateWindowExW(
         0, L"IDLineViewerPanel", L"",
         WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
-        0, 0, g_app.panelWidth, viewH,
+        0, 0, g_app.panelWidth, 600,
+        g_app.hwndMain, nullptr, hInstance, nullptr);
+
+    g_app.hwndTopBar = CreateWindowExW(
+        0, L"IDLineViewerTopBar", L"",
+        WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
+        g_app.panelWidth, 0, 600, g_app.topBarHeight,
+        g_app.hwndMain, nullptr, hInstance, nullptr);
+
+    g_app.hwndPartsPanel = CreateWindowExW(
+        0, L"IDLineViewerPartsPanel", L"",
+        WS_CHILD | WS_CLIPSIBLINGS,
+        0, 0, g_app.partsPanelWidth, 600,
         g_app.hwndMain, nullptr, hInstance, nullptr);
 
     g_app.hwndViewGL = CreateWindowExW(
         0, L"IDLineViewerOCCTView", L"",
         WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
-        g_app.panelWidth, 0, viewW, viewH,
+        g_app.panelWidth, g_app.topBarHeight, 600, 600,
         g_app.hwndMain, nullptr, hInstance, nullptr);
 
     g_app.hwndViewComp = CreateWindowExW(
         0, L"IDLineViewerCompositeView", L"",
         WS_CHILD | WS_CLIPSIBLINGS,
-        g_app.panelWidth, 0, viewW, viewH,
+        g_app.panelWidth, g_app.topBarHeight, 600, 600,
         g_app.hwndMain, nullptr, hInstance, nullptr);
     SetWindowPos(g_app.hwndViewComp, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+
+    LayoutMainChildWindows();
 
     // Initialize OpenCASCADE OpenGL Engine + Soft Studio Lights + Depth/Normal Shader
     std::wstring initErr;
@@ -3672,11 +4906,25 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     } else {
         gp_Pnt demoCenter;
         std::vector<ShapeColorPair> demoColors;
-        TopoDS_Shape demo = BuildDefaultDemoShape(demoCenter, demoColors);
-        DisplayShape(demo, demoColors, demoCenter,
-                     L"模型：範例方塊（支援拖放 STEP 保留原色）\n"
+        std::vector<PartEntry> demoParts;
+        TopoDS_Shape demo = BuildDefaultDemoShape(demoCenter, demoColors, demoParts);
+        DisplayShape(demo, demoColors, demoParts, demoCenter,
+                     L"模型：範例方塊（支援拖放 STEP 與零件管理）\n"
                      L"中鍵定點旋轉｜Shift+中鍵平移｜滾輪縮放\n"
-                     L"按 F：找回模型 / 置中視角");
+                     L"按 F：置中視角｜Ctrl+C：複製圖片貼 PPT");
+
+        // Auto-open STEP file if dropped onto ID_LineViewer.exe or passed via command line
+        int argc = 0;
+        LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+        if (argv) {
+            if (argc >= 2 && argv[1] && argv[1][0] != L'\0') {
+                std::error_code ec;
+                if (std::filesystem::exists(std::filesystem::path(argv[1]), ec)) {
+                    LoadStepAsync(argv[1]);
+                }
+            }
+            LocalFree(argv);
+        }
     }
 
     MSG msg;
@@ -3688,11 +4936,21 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
             }
             continue;
         }
+        if (msg.message == WM_KEYDOWN && msg.wParam == 'C' &&
+            (GetKeyState(VK_CONTROL) < 0) && (GetKeyState(VK_MENU) >= 0)) {
+            CopyCurrentViewToClipboard();
+            continue;
+        }
         if (msg.message == WM_MOUSEWHEEL) {
             POINT pt = {GET_X_LPARAM(msg.lParam), GET_Y_LPARAM(msg.lParam)};
-            RECT panelRc, viewRc;
+            RECT panelRc, partsRc, viewRc;
             if (g_app.hwndPanel && GetWindowRect(g_app.hwndPanel, &panelRc) && PtInRect(&panelRc, pt)) {
                 HandlePanelMouseWheel(msg.wParam);
+                continue;
+            }
+            if (g_app.showPartsPanel && g_app.hwndPartsPanel &&
+                GetWindowRect(g_app.hwndPartsPanel, &partsRc) && PtInRect(&partsRc, pt)) {
+                HandlePartsMouseWheel(msg.wParam);
                 continue;
             }
             if (g_app.hwndViewGL && GetWindowRect(g_app.hwndViewGL, &viewRc) && PtInRect(&viewRc, pt)) {
