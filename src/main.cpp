@@ -1216,28 +1216,6 @@ static void ComputeInternalSilhouettesEDT(
     }
 }
 
-static void ComputeInnerLinesEDT(
-    int w, int h,
-    const std::vector<float>& innerInk,
-    std::vector<float>& outDist)
-{
-    const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
-    constexpr float kInf = 1e9f;
-    outDist.assign(total, kInf);
-    if (innerInk.size() != total) return;
-
-    bool anySeed = false;
-    for (size_t i = 0; i < total; ++i) {
-        if (innerInk[i] > 0.35f) {
-            outDist[i] = 0.0f;
-            anySeed = true;
-        }
-    }
-    if (anySeed) {
-        RunEDT2DWithNearest(w, h, outDist, nullptr);
-    }
-}
-
 static inline float SmoothStep01(float t) {
     t = std::clamp(t, 0.0f, 1.0f);
     return t * t * (3.0f - 2.0f * t);
@@ -1585,8 +1563,8 @@ static bool CopyBGRAtoClipboardForPPT(HWND owner, int width, int height, const u
 
 // -----------------------------------------------------------------------------
 // Zero-Flash Offscreen Capture:
-//   Pass 1: Beauty RGB (4x MSAA, pure white or STEP color + optional studio shading + B-Rep edges)
-//   Pass 2: GLSL 16-bit Depth + View Normal + Exact Object Mask (0x MSAA, SetImmediateUpdate=false!)
+//   Pass 1: Beauty RGB (4x MSAA, pure white or STEP color + optional studio shading + native GPU wide B-Rep edges)
+//   Pass 2: Exact Hardware 32-bit Float Depth Buffer + Object Mask (0x MSAA, SetImmediateUpdate=false!)
 // -----------------------------------------------------------------------------
 
 static bool CaptureBeautyAndDepthNormal(
@@ -1603,7 +1581,6 @@ static bool CaptureBeautyAndDepthNormal(
 
     const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
     Quantity_Color whiteBg(kCanvasR / 255.0, kCanvasG / 255.0, kCanvasB / 255.0, Quantity_TOC_RGB);
-    Quantity_Color blackBg(0.0, 0.0, 0.0, Quantity_TOC_RGB);
 
     // CRITICAL: Disable immediate screen redraws so ZERO intermediate frames ever flash on screen!
     bool prevImm = g_app.view->SetImmediateUpdate(Standard_False);
@@ -1612,20 +1589,15 @@ static bool CaptureBeautyAndDepthNormal(
     float prevFeather = rParams.LineFeather;
     unsigned int prevRes = rParams.Resolution;
 
-    const bool colorOrShade = (g_app.showStepColors || g_app.enableShading);
     const float scaledScale = std::max(1.0f, renderScale);
 
-    // Pass 1: Beauty Pass (4x MSAA)
-    // In Color/Shading mode, scale OCCT Resolution so GPU wide-line shader scales B-Rep edges natively.
-    // In Pure-White mode, keep crisp 1-render-px seeds so 2x2 SSAA smooth EDT controls exact 0..5px width!
+    // Pass 1: Beauty Pass (4x MSAA + OCCT native GPU anti-aliased wide-line shader in ALL modes!)
+    // Scaling Resolution proportionally scales LineWidthScale inside OCCT's wide-line geometry shader,
+    // producing 100% solid, continuous, zero-dashed lines at any innerWidth (0.0..5.0 px)!
     g_app.view->SetBackgroundColor(whiteBg);
     rParams.NbMsaaSamples = 4;
-    if (colorOrShade) {
-        rParams.Resolution = std::max(72u, static_cast<unsigned int>(std::lround(static_cast<float>(prevRes) * scaledScale)));
-        rParams.LineFeather = 1.25f * scaledScale;
-    } else {
-        rParams.LineFeather = 1.25f;
-    }
+    rParams.Resolution = std::max(72u, static_cast<unsigned int>(std::lround(static_cast<float>(prevRes) * scaledScale)));
+    rParams.LineFeather = 1.25f * scaledScale;
 
     Image_PixMap colorImg;
     if (!colorImg.InitZero(Image_Format_RGB, static_cast<size_t>(w), static_cast<size_t>(h))) {
@@ -1654,98 +1626,63 @@ static bool CaptureBeautyAndDepthNormal(
     }
 
     outBeautyRGB.resize(total * 3);
-    outInnerInk.resize(total);
+    outInnerInk.clear();
     for (int y = 0; y < h; ++y) {
         const uint8_t* row = colorImg.Row(static_cast<size_t>(y));
-        const size_t base = static_cast<size_t>(y) * w;
+        const size_t base = static_cast<size_t>(y) * static_cast<size_t>(w);
         std::copy(row, row + static_cast<size_t>(w) * 3, outBeautyRGB.data() + base * 3);
-        for (int x = 0; x < w; ++x) {
-            uint8_t r = row[x * 3 + 0];
-            uint8_t g = row[x * 3 + 1];
-            uint8_t b = row[x * 3 + 2];
-            float lum = (0.299f * r + 0.587f * g + 0.114f * b) / 255.0f;
-            outInnerInk[base + x] = std::clamp(1.0f - lum, 0.0f, 1.0f);
-        }
     }
 
-    // Pass 2: 16-bit Depth + View Normal + Object Mask Pass using custom GLSL shader on depthShape
+    // Pass 2: Exact Hardware 32-bit IEEE Float Depth Buffer (Graphic3d_BT_Depth + Image_Format_GrayF)
+    // ZERO sRGB gamma distortion, ZERO 1/255 bit-carry diagonal contour artifacts, ZERO shape swapping!
+    // Temporarily shrink Resolution to 10 so wide B-Rep lines clamp to hairline 1px and never inflate the silhouette mask.
     outObjMask.assign(total, 0);
     outDepth01.assign(total, 1.0f);
     outNormalZ.assign(total, 1.0f);
     outHasValidDepth = false;
 
-    if (!g_app.depthShape.IsNull() && !g_app.coloredShape.IsNull()) {
-        bool okDN = false;
-        Image_PixMap dnImg;
-        bool safeOk = SafeInvoke([&]() {
-            g_app.context->Erase(g_app.coloredShape, Standard_False);
-            g_app.context->Display(g_app.depthShape, AIS_Shaded, -1, Standard_False);
-            g_app.view->SetBackgroundColor(blackBg);
-            rParams.NbMsaaSamples = 0;
-
-            okDN = dnImg.InitZero(Image_Format_RGB, static_cast<size_t>(w), static_cast<size_t>(h));
-            if (okDN) {
-                dnImg.SetTopDown(true);
-                V3d_ImageDumpOptions optsDN;
-                optsDN.Width = w;
-                optsDN.Height = h;
-                optsDN.BufferType = Graphic3d_BT_RGB;
-                optsDN.ToAdjustAspect = true;
-                okDN = g_app.view->ToPixMap(dnImg, optsDN);
-            }
-        });
-
-        // Always restore coloredShape immediately
-        SafeInvoke([&]() {
-            if (!g_app.depthShape.IsNull()) {
-                g_app.context->Erase(g_app.depthShape, Standard_False);
-            }
-            if (!g_app.coloredShape.IsNull()) {
-                g_app.context->Display(g_app.coloredShape, AIS_Shaded, 0, Standard_False);
-            }
-        });
-
-        if (!safeOk) {
-            // GPU VRAM or shader issue on huge assembly: disable depthShape and fall back cleanly
-            SafeInvoke([&]() {
-                if (!g_app.depthShape.IsNull()) {
-                    g_app.context->Remove(g_app.depthShape, Standard_False);
-                    g_app.depthShape.Nullify();
-                }
-            });
-            okDN = false;
+    bool okDepth = false;
+    Image_PixMap depthImg;
+    SafeInvoke([&]() {
+        rParams.NbMsaaSamples = 0;
+        rParams.Resolution = 10u;
+        if (depthImg.InitZero(Image_Format_GrayF, static_cast<size_t>(w), static_cast<size_t>(h))) {
+            depthImg.SetTopDown(true);
+            V3d_ImageDumpOptions optsD;
+            optsD.Width = w;
+            optsD.Height = h;
+            optsD.BufferType = Graphic3d_BT_Depth;
+            optsD.ToAdjustAspect = true;
+            okDepth = g_app.view->ToPixMap(depthImg, optsD);
         }
+    });
 
-        if (okDN) {
-            size_t nonBlack = 0;
-            for (int y = 0; y < h; ++y) {
-                const uint8_t* row = dnImg.Row(static_cast<size_t>(y));
-                const size_t base = static_cast<size_t>(y) * w;
-                for (int x = 0; x < w; ++x) {
-                    uint8_t r = row[x * 3 + 0];
-                    uint8_t g = row[x * 3 + 1];
-                    uint8_t b = row[x * 3 + 2];
-                    if (r != 0 || g != 0 || b != 0) {
-                        outObjMask[base + x] = 1;
-                        float zEnc = (static_cast<float>(r) / 255.0f) + (static_cast<float>(g) / 65025.0f);
-                        outDepth01[base + x] = std::clamp((zEnc - 0.01f) / 0.98f, 0.0f, 1.0f);
-                        outNormalZ[base + x] = std::clamp((static_cast<float>(b) / 255.0f - 0.05f) / 0.95f, 0.0f, 1.0f);
-                        ++nonBlack;
-                    }
+    if (okDepth) {
+        size_t nonBg = 0;
+        for (int y = 0; y < h; ++y) {
+            const float* row = reinterpret_cast<const float*>(depthImg.Row(static_cast<size_t>(y)));
+            const size_t base = static_cast<size_t>(y) * static_cast<size_t>(w);
+            for (int x = 0; x < w; ++x) {
+                float z = row[x];
+                if (z >= 0.0f && z < 0.99999f) {
+                    outObjMask[base + static_cast<size_t>(x)] = 1;
+                    outDepth01[base + static_cast<size_t>(x)] = z;
+                    ++nonBg;
                 }
             }
-            if (nonBlack > 16) {
-                outHasValidDepth = true;
-            }
+        }
+        if (nonBg > 16) {
+            outHasValidDepth = true;
         }
     }
 
-    // Fallback mask if shader wasn't supported or disabled on huge model
+    // Fallback object mask if an exotic GPU driver ever declines GL_DEPTH_COMPONENT readback
     if (!outHasValidDepth) {
         SafeInvoke([&]() {
             Quantity_Color subtleBg(244.0 / 255.0, 249.0 / 255.0, 255.0 / 255.0, Quantity_TOC_RGB);
             g_app.view->SetBackgroundColor(subtleBg);
             rParams.NbMsaaSamples = 0;
+            rParams.Resolution = 10u;
             Image_PixMap maskImg;
             if (maskImg.InitZero(Image_Format_RGB, static_cast<size_t>(w), static_cast<size_t>(h))) {
                 maskImg.SetTopDown(true);
@@ -1757,11 +1694,11 @@ static bool CaptureBeautyAndDepthNormal(
                 if (g_app.view->ToPixMap(maskImg, optsM)) {
                     for (int y = 0; y < h; ++y) {
                         const uint8_t* row = maskImg.Row(static_cast<size_t>(y));
-                        const size_t base = static_cast<size_t>(y) * w;
+                        const size_t base = static_cast<size_t>(y) * static_cast<size_t>(w);
                         for (int x = 0; x < w; ++x) {
                             int r = row[x * 3 + 0];
                             int b = row[x * 3 + 2];
-                            outObjMask[base + x] = ((b - r) >= 5) ? 0 : 1;
+                            outObjMask[base + static_cast<size_t>(x)] = ((b - r) >= 5) ? 0 : 1;
                         }
                     }
                 }
@@ -1769,8 +1706,10 @@ static bool CaptureBeautyAndDepthNormal(
         });
     }
 
-    // Restore clean white background, MSAA, and immediate-update state
+    // Restore clean white background, resolution, MSAA, and immediate-update state
     g_app.view->SetBackgroundColor(whiteBg);
+    rParams.Resolution = prevRes;
+    rParams.LineFeather = prevFeather;
     rParams.NbMsaaSamples = prevMsaa;
     g_app.view->SetImmediateUpdate(prevImm);
     return true;
@@ -2051,33 +1990,25 @@ static void RecompositeFromCache(const std::wstring& doneLabel = L"") {
         g_app.cachedIntSilComputed = true;
     }
 
-    // In pure-white mode, GPU captures crisp 1-render-px B-Rep edge seeds; smooth 2x SSAA EDT
-    // renders exact 0.0..5.0 px strokes cleanly without ever snapping back!
-    const float targetInnerPx = g_app.innerWidth * ssF;
-    if (!g_app.cachedUsedColorOrShade &&
-        targetInnerPx > 1.05f &&
-        g_app.cachedInnerDist.empty()) {
-        ComputeInnerLinesEDT(rw, rh, g_app.cachedInnerInk, g_app.cachedInnerDist);
-    }
-
+    // Always composite directly from OCCT's native GPU 4x MSAA wide-line beauty pass (ZERO CPU EDT dashing!)
     if (g_app.cachedSS == 2 && rw == g_app.compWidth * 2 && rh == g_app.compHeight * 2) {
         std::vector<uint8_t> hiBGRA;
         CompositeLineArtBGRA(
             rw, rh,
-            g_app.cachedUsedColorOrShade,
+            true,
             g_app.cachedBeautyRGB,
             g_app.cachedInnerInk, g_app.cachedInnerDist,
             g_app.cachedObjMask,
             g_app.cachedOuterDist, g_app.cachedOuterNearest, g_app.cachedOuterWeight,
             g_app.enableInternalSil, g_app.cachedIntSilDist,
-            g_app.outerWidth * ssF, targetInnerPx,
+            g_app.outerWidth * ssF, g_app.innerWidth * ssF,
             1.0f,
             false, hiBGRA);
         DownsampleBGRA2x(g_app.compWidth, g_app.compHeight, hiBGRA, g_app.compBGRA);
     } else {
         CompositeLineArtBGRA(
             rw, rh,
-            g_app.cachedUsedColorOrShade,
+            true,
             g_app.cachedBeautyRGB,
             g_app.cachedInnerInk, g_app.cachedInnerDist,
             g_app.cachedObjMask,
@@ -2166,8 +2097,8 @@ static void UpdateCompositeView() {
     g_app.cachedRenderW = rw;
     g_app.cachedRenderH = rh;
     g_app.cachedSS = ss;
-    g_app.cachedCapturedInnerW = 1.0f;
-    g_app.cachedUsedColorOrShade = (g_app.showStepColors || g_app.enableShading);
+    g_app.cachedCapturedInnerW = g_app.innerWidth;
+    g_app.cachedUsedColorOrShade = true;
     g_app.cachedOuterDist.clear();
     g_app.cachedOuterWeightValid = false;
     g_app.cachedIntSilComputed = false;
@@ -2241,9 +2172,10 @@ static void ApplyShapeAppearance(bool recomputeGeometry, bool updateComposite) {
         Quantity_Color clayWhite(0.95, 0.94, 0.92, Quantity_TOC_RGB);
         const Quantity_Color& baseSurfCol = g_app.enableShading ? clayWhite : whiteCol;
 
-        const bool colorOrShade = (g_app.showStepColors || g_app.enableShading);
-        const float glLineW = colorOrShade ? std::max(0.5f, g_app.innerWidth) : 1.0f;
-        const bool drawBRepEdges = (!colorOrShade) || (g_app.innerWidth > 0.05f);
+        // Always use OCCT's native GPU wide-line shader in ALL modes (Pure-White, Color, & Shading)
+        // so inner feature lines are 100% solid, continuous, and zero-dashed at any thickness!
+        const float glLineW = std::max(0.5f, g_app.innerWidth);
+        const bool drawBRepEdges = (g_app.innerWidth > 0.05f);
 
         Handle(Prs3d_Drawer) drawer = g_app.coloredShape->Attributes();
         drawer->SetAutoTriangulation(Standard_False);
@@ -2370,24 +2302,10 @@ static void SetDisplayedShapeGeometry(const TopoDS_Shape& shape, bool resetCamer
         return;
     }
 
-    // 1. Main beauty display shape (supports STEP original colors + soft shading + B-Rep edges)
+    // Main beauty display shape (supports STEP original colors + soft shading + native GPU wide B-Rep edges)
+    // Hardware 32-bit float depth is read directly via Graphic3d_BT_Depth with zero duplicate geometry!
     g_app.coloredShape = new AIS_ColoredShape(shape);
     g_app.coloredShape->Attributes()->SetAutoTriangulation(Standard_False);
-
-    // 2. Hidden sibling depth+normal shader shape (shares pre-meshed TopoDS_Shape, no re-triangulation!)
-    if (!g_app.depthNormalShader.IsNull()) {
-        g_app.depthShape = new AIS_Shape(shape);
-        Handle(Prs3d_Drawer) dDrawer = g_app.depthShape->Attributes();
-        dDrawer->SetAutoTriangulation(Standard_False);
-        dDrawer->SetupOwnShadingAspect();
-        dDrawer->SetFaceBoundaryDraw(Standard_False);
-        if (!dDrawer->ShadingAspect().IsNull() && !dDrawer->ShadingAspect()->Aspect().IsNull()) {
-            auto asp = dDrawer->ShadingAspect()->Aspect();
-            asp->SetShadingModel(Graphic3d_TypeOfShadingModel_Unlit);
-            asp->SetFaceCulling(Graphic3d_TypeOfBackfacingModel_Auto);
-            asp->SetShaderProgram(g_app.depthNormalShader);
-        }
-    }
 
     ApplyShapeAppearance(false, false);
     g_app.context->Display(g_app.coloredShape, AIS_Shaded, 0, Standard_False);
@@ -3289,7 +3207,6 @@ static void SaveScreenshotDialog() {
     SetStatusBadge(true, L"正在算圖並匯出高畫質 PNG...", true);
     HCURSOR prevCur = SetCursor(LoadCursor(nullptr, IDC_WAIT));
 
-    const bool useColorOrShade = (g_app.showStepColors || g_app.enableShading);
     std::vector<uint8_t> expBeauty;
     std::vector<float> expInnerInk;
     std::vector<uint8_t> expObjMask;
@@ -3313,14 +3230,11 @@ static void SaveScreenshotDialog() {
         if (g_app.enableInternalSil) {
             ComputeInternalSilhouettesEDT(expW, expH, expObjMask, expDepth, expNormZ, expHasDepth, expIntSilDist, expIntSilNearest);
         }
-        if (!useColorOrShade && g_app.innerWidth * scale > 1.05f) {
-            ComputeInnerLinesEDT(expW, expH, expInnerInk, expInnerDist);
-        }
 
         std::vector<uint8_t> expBGRA;
         CompositeLineArtBGRA(
             expW, expH,
-            useColorOrShade, expBeauty,
+            true, expBeauty,
             expInnerInk, expInnerDist,
             expObjMask,
             expOuterDist, expOuterNearest, expOuterWeight,
@@ -3392,13 +3306,10 @@ static void CopyCurrentViewToClipboard() {
                 return;
             }
             const float ssF = static_cast<float>(std::max(1, g_app.cachedSS));
-            if (!g_app.cachedUsedColorOrShade && g_app.innerWidth * ssF > 1.05f && g_app.cachedInnerDist.empty()) {
-                ComputeInnerLinesEDT(g_app.cachedRenderW, g_app.cachedRenderH, g_app.cachedInnerInk, g_app.cachedInnerDist);
-            }
             std::vector<uint8_t> hiBGRA, cleanBGRA;
             CompositeLineArtBGRA(
                 g_app.cachedRenderW, g_app.cachedRenderH,
-                g_app.cachedUsedColorOrShade,
+                true,
                 g_app.cachedBeautyRGB,
                 g_app.cachedInnerInk, g_app.cachedInnerDist,
                 g_app.cachedObjMask,
@@ -3423,13 +3334,10 @@ static void CopyCurrentViewToClipboard() {
         {
             copyW = g_app.cachedRenderW;
             copyH = g_app.cachedRenderH;
-            if (!g_app.cachedUsedColorOrShade && g_app.innerWidth * 2.0f > 1.05f && g_app.cachedInnerDist.empty()) {
-                ComputeInnerLinesEDT(copyW, copyH, g_app.cachedInnerInk, g_app.cachedInnerDist);
-            }
             std::vector<uint8_t> hiBGRA;
             CompositeLineArtBGRA(
                 copyW, copyH,
-                g_app.cachedUsedColorOrShade,
+                true,
                 g_app.cachedBeautyRGB,
                 g_app.cachedInnerInk, g_app.cachedInnerDist,
                 g_app.cachedObjMask,
@@ -3450,7 +3358,6 @@ static void CopyCurrentViewToClipboard() {
         copyW = static_cast<int>(std::lround(baseW * scale));
         copyH = static_cast<int>(std::lround(baseH * scale));
 
-        const bool useColorOrShade = (g_app.showStepColors || g_app.enableShading);
         std::vector<uint8_t> expBeauty, expObjMask, expBGRA;
         std::vector<float> expInnerInk, expDepth, expNormZ;
         bool expHasDepth = false;
@@ -3468,13 +3375,10 @@ static void CopyCurrentViewToClipboard() {
         if (g_app.enableInternalSil) {
             ComputeInternalSilhouettesEDT(copyW, copyH, expObjMask, expDepth, expNormZ, expHasDepth, expIntSilDist, expIntSilNearest);
         }
-        if (!useColorOrShade && g_app.innerWidth * scale > 1.05f) {
-            ComputeInnerLinesEDT(copyW, copyH, expInnerInk, expInnerDist);
-        }
 
         CompositeLineArtBGRA(
             copyW, copyH,
-            useColorOrShade, expBeauty,
+            true, expBeauty,
             expInnerInk, expInnerDist,
             expObjMask,
             expOuterDist, expOuterNearest, expOuterWeight,
@@ -4201,19 +4105,12 @@ static void UpdateSliderFromMouseX(UiItemId sliderId, float mx, bool isRelease =
             bool changed = std::fabs(newVal - g_app.innerWidth) > 0.01f;
             if (changed) {
                 g_app.innerWidth = newVal;
+                SetStatusBadge(false, L"內線 " + FormatFloat1(g_app.innerWidth) + L" px（放開更新）", true);
             }
-            if (!g_app.cachedUsedColorOrShade) {
-                if (changed || isRelease) {
-                    RecompositeFromCache(L"已套用｜內線 " + FormatFloat1(g_app.innerWidth) + L" px");
-                    RepaintPanelNow();
-                }
-            } else {
-                if (changed) {
-                    SetStatusBadge(false, L"內線 " + FormatFloat1(g_app.innerWidth) + L" px（放開更新）", true);
-                }
-                if (isRelease) {
-                    ApplyShapeAppearance(true, true);
-                }
+            if (isRelease) {
+                ApplyShapeAppearance(true, true);
+                SetStatusBadge(false, L"已套用｜內線 " + FormatFloat1(g_app.innerWidth) + L" px", true);
+                RepaintPanelNow();
             }
         }
     });
@@ -4330,6 +4227,9 @@ static LRESULT CALLBACK PanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
     switch (msg) {
         case WM_ERASEBKGND:
             return 1;
+        case WM_SIZE:
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
         case WM_PAINT: {
             PAINTSTRUCT ps;
             HDC hdc = BeginPaint(hwnd, &ps);
@@ -4898,6 +4798,9 @@ static LRESULT CALLBACK TopBarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     switch (msg) {
         case WM_ERASEBKGND:
             return 1;
+        case WM_SIZE:
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
         case WM_PAINT: {
             PAINTSTRUCT ps;
             HDC hdc = BeginPaint(hwnd, &ps);
@@ -5454,6 +5357,9 @@ static LRESULT CALLBACK PartsPanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
     switch (msg) {
         case WM_ERASEBKGND:
             return 1;
+        case WM_SIZE:
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
         case WM_PAINT: {
             PAINTSTRUCT ps;
             HDC hdc = BeginPaint(hwnd, &ps);
