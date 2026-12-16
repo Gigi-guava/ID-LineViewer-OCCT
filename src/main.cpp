@@ -2330,115 +2330,86 @@ static void DrawRoundRectBorder(Gdiplus::Graphics& g, const UiRect& rc, float r,
     g.DrawPath(&pen, &path);
 }
 
-// Cute flat 2D side-view walking cat (white + thick dark outline + orange ear/collar accent)
+// Option 4: Ultra-minimalist flat 2D 8-bit Mochi Loaf walking cat (pure white + crisp charcoal outline, zero shading/mouth)
 static void DrawFlatWalkingCat(Gdiplus::Graphics& g, float cx, float footY, uint32_t tick) {
-    const double phase = static_cast<double>(tick) * 0.72;
-    const float s1 = static_cast<float>(std::sin(phase));
-    const float s2 = static_cast<float>(std::sin(phase + 3.14159));
-    const float bounce = -std::fabs(s1) * Sf(1.6f);
+    static constexpr int kW = 17;
+    static constexpr int kH = 12;
+    static const char* const kFrames[3][kH] = {
+        { // Frame 0: stride open, gentle bounce up
+            "..........#...#..",
+            ".##......#W###W#.",
+            "#W#.....#WWWWWWW#",
+            "#W#.####WWWW#W#W#",
+            ".#W#WWWWWWWWWWWW#",
+            "..#WWWWWWWWWWWWW#",
+            "..#WWWWWWWWWWWW#.",
+            "..#WWWWWWWWWWW#..",
+            "..#W##WWWW##W#...",
+            ".#W#..#W#..#W#...",
+            ".##...##....##...",
+            ".................",
+        },
+        { // Frame 1: mid-trot, legs tucked, 1px bounce down
+            ".................",
+            "..##......#...#..",
+            ".#W#.....#W###W#.",
+            ".#W#.####WWWWWWW#",
+            "..#W#WWWWWWW#W#W#",
+            "..#WWWWWWWWWWWWW#",
+            "..#WWWWWWWWWWWW#.",
+            "..#WWWWWWWWWWW#..",
+            "...#W######W#....",
+            "...#W#....#W#....",
+            "...##......##....",
+            ".................",
+        },
+        { // Frame 2: forward push-off stride, tail upbeat
+            "..........#...#..",
+            "..##.....#W###W#.",
+            ".#W#....#WWWWWWW#",
+            ".#W#####WWWW#W#W#",
+            "..#WWWWWWWWWWWWW#",
+            "..#WWWWWWWWWWWWW#",
+            "..#WWWWWWWWWWWW#.",
+            "..#WWWWWWWWWWW#..",
+            "..#W##WWWWW##W#..",
+            "..#W#.#W#....#W#.",
+            "..##..##......##.",
+            ".................",
+        }
+    };
+
+    // Smooth 4-step trot cycle: 0 -> 1 -> 2 -> 1 (advances every ~170ms)
+    static constexpr int kCycle[4] = {0, 1, 2, 1};
+    const int frameIdx = kCycle[(tick / 2) % 4];
+    const char* const* grid = kFrames[frameIdx];
+
+    // Integer-snapped pixel scale for razor-sharp retro pixel art at any DPI (2px at 100%, 3px at 150%)
+    const float px = std::max(2.0f, std::round(Sf(2.0f)));
+    const float originX = std::floor(cx - (static_cast<float>(kW) * px) * 0.5f);
+    const float originY = std::floor(footY - (static_cast<float>(kH - 1) * px));
+
+    const Gdiplus::SmoothingMode prevSmooth = g.GetSmoothingMode();
+    const Gdiplus::PixelOffsetMode prevOffset = g.GetPixelOffsetMode();
+    g.SetSmoothingMode(Gdiplus::SmoothingModeNone);
+    g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
 
     Gdiplus::SolidBrush whiteBr(kColWhite);
     Gdiplus::SolidBrush darkBr(kColDark);
-    Gdiplus::SolidBrush orangeBr(kColOrange);
-    Gdiplus::Pen outlinePen(kColDark, Sf(1.7f));
-    outlinePen.SetLineJoin(Gdiplus::LineJoinRound);
-    outlinePen.SetStartCap(Gdiplus::LineCapRound);
-    outlinePen.SetEndCap(Gdiplus::LineCapRound);
 
-    // 1. Curving wagging tail on left
-    {
-        Gdiplus::GraphicsPath tail;
-        float tx0 = cx - Sf(9.5f);
-        float ty0 = footY - Sf(8.5f) + bounce;
-        float wag = s1 * Sf(2.2f);
-        tail.AddBezier(
-            tx0, ty0,
-            tx0 - Sf(5.0f), ty0 - Sf(1.0f),
-            tx0 - Sf(6.5f), ty0 - Sf(8.0f) + wag,
-            tx0 - Sf(3.0f), ty0 - Sf(9.5f) + wag);
-        Gdiplus::Pen tailOuter(kColDark, Sf(3.6f));
-        tailOuter.SetStartCap(Gdiplus::LineCapRound);
-        tailOuter.SetEndCap(Gdiplus::LineCapRound);
-        Gdiplus::Pen tailInner(kColWhite, Sf(1.6f));
-        tailInner.SetStartCap(Gdiplus::LineCapRound);
-        tailInner.SetEndCap(Gdiplus::LineCapRound);
-        g.DrawPath(&tailOuter, &tail);
-        g.DrawPath(&tailInner, &tail);
+    for (int row = 0; row < kH; ++row) {
+        const char* line = grid[row];
+        const float py = originY + static_cast<float>(row) * px;
+        for (int col = 0; col < kW; ++col) {
+            const char c = line[col];
+            if (c == '.') continue;
+            const float rx = originX + static_cast<float>(col) * px;
+            g.FillRectangle(c == '#' ? &darkBr : &whiteBr, rx, py, px, px);
+        }
     }
 
-    // 2. Back legs (slightly darker silhouette depth)
-    auto drawLeg = [&](float lx, float stride, float lift, bool front) {
-        float xTop = lx;
-        float yTop = footY - Sf(6.5f) + bounce;
-        float xBot = lx + stride;
-        float yBot = footY - lift;
-        Gdiplus::Pen legOut(kColDark, Sf(3.8f));
-        legOut.SetStartCap(Gdiplus::LineCapRound);
-        legOut.SetEndCap(Gdiplus::LineCapRound);
-        Gdiplus::Pen legIn(front ? kColWhite : Gdiplus::Color(255, 232, 224, 214), Sf(1.8f));
-        legIn.SetStartCap(Gdiplus::LineCapRound);
-        legIn.SetEndCap(Gdiplus::LineCapRound);
-        g.DrawLine(&legOut, xTop, yTop, xBot, yBot);
-        g.DrawLine(&legIn, xTop, yTop, xBot, yBot);
-    };
-
-    drawLeg(cx - Sf(6.5f), s2 * Sf(2.8f), std::max(0.0f, s2) * Sf(2.0f), false);
-    drawLeg(cx + Sf(3.5f), s1 * Sf(2.8f), std::max(0.0f, s1) * Sf(2.0f), false);
-
-    // 3. Flat rounded side-view cat torso
-    UiRect bodyRc = {cx - Sf(10.0f), footY - Sf(12.5f) + bounce, Sf(16.5f), Sf(8.2f)};
-    FillRoundRect(g, bodyRc, Sf(4.0f), kColWhite);
-    DrawRoundRectBorder(g, bodyRc, Sf(4.0f), kColDark, Sf(1.6f));
-
-    // 4. Front legs
-    drawLeg(cx - Sf(5.0f), s1 * Sf(3.0f), std::max(0.0f, s1) * Sf(2.2f), true);
-    drawLeg(cx + Sf(4.5f), s2 * Sf(3.0f), std::max(0.0f, s2) * Sf(2.2f), true);
-
-    // Cute tiny orange collar band
-    Gdiplus::Pen collarPen(kColOrange, Sf(2.0f));
-    g.DrawLine(&collarPen, cx + Sf(4.0f), footY - Sf(11.8f) + bounce, cx + Sf(6.8f), footY - Sf(8.2f) + bounce);
-
-    // 5. Flat 2D cat head (slightly bobbing forward)
-    const float hx = cx + Sf(2.5f);
-    const float hy = footY - Sf(19.5f) + bounce * 1.15f;
-    const float hw = Sf(11.5f);
-    const float hh = Sf(10.0f);
-
-    // Left & right pointed ears
-    Gdiplus::PointF ear1[3] = {
-        {hx + Sf(1.2f), hy + Sf(2.5f)},
-        {hx + Sf(2.2f), hy - Sf(3.2f)},
-        {hx + Sf(5.8f), hy + Sf(1.0f)}
-    };
-    Gdiplus::PointF ear2[3] = {
-        {hx + Sf(5.5f), hy + Sf(1.5f)},
-        {hx + Sf(8.5f), hy - Sf(3.2f)},
-        {hx + Sf(10.2f), hy + Sf(2.5f)}
-    };
-    g.FillPolygon(&whiteBr, ear1, 3);
-    g.DrawPolygon(&outlinePen, ear1, 3);
-    g.FillPolygon(&whiteBr, ear2, 3);
-    g.DrawPolygon(&outlinePen, ear2, 3);
-
-    // Tiny orange inner ear triangle on front ear
-    Gdiplus::PointF earIn[3] = {
-        {hx + Sf(6.8f), hy + Sf(1.0f)},
-        {hx + Sf(8.3f), hy - Sf(1.5f)},
-        {hx + Sf(9.2f), hy + Sf(1.4f)}
-    };
-    g.FillPolygon(&orangeBr, earIn, 3);
-
-    // Rounded head silhouette
-    UiRect headRc = {hx, hy, hw, hh};
-    FillRoundRect(g, headRc, Sf(4.8f), kColWhite);
-    DrawRoundRectBorder(g, headRc, Sf(4.8f), kColDark, Sf(1.65f));
-
-    // Cute flat eye + tiny orange nose + two delicate whiskers
-    g.FillEllipse(&darkBr, hx + Sf(7.2f), hy + Sf(3.6f), Sf(2.2f), Sf(2.4f));
-    g.FillEllipse(&orangeBr, hx + Sf(10.0f), hy + Sf(5.4f), Sf(2.0f), Sf(1.6f));
-    Gdiplus::Pen whiskPen(kColDark, Sf(1.0f));
-    g.DrawLine(&whiskPen, hx + Sf(10.5f), hy + Sf(6.6f), hx + Sf(13.5f), hy + Sf(5.9f));
-    g.DrawLine(&whiskPen, hx + Sf(10.5f), hy + Sf(7.5f), hx + Sf(13.3f), hy + Sf(7.8f));
+    g.SetPixelOffsetMode(prevOffset);
+    g.SetSmoothingMode(prevSmooth);
 }
 
 static void ComputePanelLayout(int w, int h) {
