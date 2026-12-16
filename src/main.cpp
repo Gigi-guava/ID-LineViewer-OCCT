@@ -22,6 +22,7 @@
 #include <iomanip>
 #include <mutex>
 #include <sstream>
+#include <streambuf>
 #include <string>
 #include <thread>
 #include <vector>
@@ -55,12 +56,15 @@ using std::min;
 #include <Graphic3d_TypeOfShadingModel.hxx>
 #include <Image_Format.hxx>
 #include <Image_PixMap.hxx>
+#include <Message_ProgressIndicator.hxx>
+#include <Message_ProgressRange.hxx>
 #include <OpenGl_GraphicDriver.hxx>
 #include <Prs3d_Drawer.hxx>
 #include <Prs3d_LineAspect.hxx>
 #include <Prs3d_ShadingAspect.hxx>
 #include <Quantity_Color.hxx>
 #include <STEPControl_Reader.hxx>
+#include <SelectMgr_ViewerSelector.hxx>
 #include <TopExp_Explorer.hxx>
 #include <TopoDS.hxx>
 #include <TopoDS_Edge.hxx>
@@ -68,9 +72,12 @@ using std::min;
 #include <V3d_View.hxx>
 #include <V3d_Viewer.hxx>
 #include <WNT_Window.hxx>
+#include <gp_Ax1.hxx>
 #include <gp_Ax2.hxx>
 #include <gp_Dir.hxx>
 #include <gp_Pnt.hxx>
+#include <gp_Trsf.hxx>
+#include <gp_Vec.hxx>
 
 #define WM_STEP_LOADED       (WM_USER + 100)
 #define WM_STEP_FAILED       (WM_USER + 101)
@@ -83,21 +90,22 @@ static constexpr uint8_t kCanvasR = 255;
 static constexpr uint8_t kCanvasG = 255;
 static constexpr uint8_t kCanvasB = 255;
 
-// Warm Orange + Cream Palette (inspired by BeetBuh industrial design aesthetic)
+// Warm Orange + Cream Palette (BeetBuh inspired)
 static const Gdiplus::Color kColSidebarBg(255, 250, 243, 232);   // #FAF3E8 淡黃暖米底
 static const Gdiplus::Color kColCardBg(255, 255, 251, 245);      // #FFFBF5 奶油白卡片
-static const Gdiplus::Color kColCardBorder(255, 235, 220, 203);  // #EBDCCB 溫潤邊框
+static const Gdiplus::Color kColCardBorder(255, 232, 214, 194);  // #E8D6C2 溫潤邊框
 static const Gdiplus::Color kColFooterBg(255, 243, 231, 215);    // #F3E7D7 淺杏資訊底
 static const Gdiplus::Color kColOrange(255, 242, 92, 25);        // #F25C19 活力設計橘
 static const Gdiplus::Color kColOrangeHover(255, 217, 75, 15);   // #D94B0F 深橘懸停
-static const Gdiplus::Color kColOrangeSoft(255, 253, 230, 214);  // #FDE6D6 淡橘徽章底
-static const Gdiplus::Color kColOrangeText(255, 208, 68, 12);    // #D0440C 橘色數值字
-static const Gdiplus::Color kColDark(255, 30, 27, 24);           // #1E1B18 深墨黑主色
+static const Gdiplus::Color kColOrangeSoft(255, 253, 228, 210);  // #FDE4D2 淡橘徽章底
+static const Gdiplus::Color kColOrangeText(255, 198, 60, 8);     // #C63C08 深橘數值字
+static const Gdiplus::Color kColDark(255, 28, 25, 22);           // #1C1916 深墨黑主色
 static const Gdiplus::Color kColDarkHover(255, 52, 47, 42);      // #342F2A 深墨懸停
-static const Gdiplus::Color kColMuted(255, 122, 108, 93);        // #7A6C5D 暖灰副標
-static const Gdiplus::Color kColTrackBg(255, 234, 218, 203);     // #EADACB 滑軌底色
-static const Gdiplus::Color kColToggleOff(255, 222, 205, 187);   // #DECDBB 開關關閉色
-static const Gdiplus::Color kColDivider(255, 232, 216, 198);     // #E8D8C6 分隔線
+static const Gdiplus::Color kColSection(255, 78, 66, 55);        // #4E4237 清晰暖深棕
+static const Gdiplus::Color kColInfoText(255, 68, 57, 48);       // #443930 清晰資訊文字
+static const Gdiplus::Color kColTrackBg(255, 232, 215, 198);     // #E8D7C6 滑軌底色
+static const Gdiplus::Color kColToggleOff(255, 218, 200, 181);   // #DAC8B5 開關關閉色
+static const Gdiplus::Color kColDivider(255, 230, 212, 192);     // #E6D4C0 分隔線
 static const Gdiplus::Color kColWhite(255, 255, 255, 255);
 
 enum class UiItemId {
@@ -116,6 +124,13 @@ enum class UiItemId {
     ToggleTransparent,
     ToggleHighRes,
     BtnExport
+};
+
+enum class NavMode {
+    None = 0,
+    Rotate,
+    Pan,
+    Zoom
 };
 
 struct UiRect {
@@ -160,6 +175,7 @@ struct LoadedStepResult {
     double sizeX = 0.0;
     double sizeY = 0.0;
     double sizeZ = 0.0;
+    gp_Pnt center = gp_Pnt(0, 0, 0);
 };
 
 struct AppState {
@@ -170,7 +186,7 @@ struct AppState {
 
     ULONG_PTR gdiplusToken = 0;
     float dpiScale = 1.0f;
-    int panelWidth = 316;
+    int panelWidth = 324;
 
     // UI interactive state
     PanelLayout layout;
@@ -179,11 +195,12 @@ struct AppState {
     UiItemId draggingSlider = UiItemId::None;
     bool trackingMouse = false;
 
-    // Status feedback badge & info text
+    // Status feedback badge, progress bar & info text
     bool statusBusy = false;
     std::wstring statusBadgeText = L"已就緒";
-    std::wstring modelInfoText = L"範例模型（圓角＋凸台＋穿孔）\n支援直接拖放 STEP / STP 檔案";
+    std::wstring modelInfoText;
     std::chrono::steady_clock::time_point loadStartTime;
+    std::atomic<double> loadProgress{0.0}; // 0.0 .. 1.0
     std::mutex progressMutex;
     std::wstring loadingStageText;
 
@@ -194,26 +211,27 @@ struct AppState {
     Handle(V3d_View) view;
     Handle(AIS_InteractiveContext) context;
     Handle(AIS_Shape) currentShape;
+    gp_Pnt modelCenter = gp_Pnt(0.0, 0.0, 0.0);
 
     // Line-art settings
     float outerWidth = 4.0f;          // 0.0 ~ 12.0 px (2D outermost silhouette)
     float innerWidth = 1.0f;          // 0.0 ~ 5.0 px  (B-Rep inner feature lines)
     bool includeInnerHoles = false;   // false = pure outermost perimeter only
-    bool hideTangentEdges = false;    // false = GeomAbs_CN (show ALL edges, no missing lines!)
+    bool hideTangentEdges = false;    // false = GeomAbs_CN (show ALL edges)
     bool usePerspective = false;
     bool transparentExport = false;
     bool highResExport = true;
 
-    // Camera interaction state
-    bool isRotating = false;
-    bool isPanning = false;
+    // Creo-style camera navigation state
+    NavMode navMode = NavMode::None;
+    gp_Pnt rotPivot = gp_Pnt(0.0, 0.0, 0.0);
     int lastX = 0;
     int lastY = 0;
 
     std::atomic<bool> isLoading{false};
     std::atomic<bool> isClosing{false};
 
-    // Cached 2D screen-space buffers for 0ms instant Outer & Inner slider response
+    // Cached 2D screen-space buffers for 2ms instant Outer & Inner slider response
     int compWidth = 0;
     int compHeight = 0;
     bool hasComposite = false;
@@ -226,6 +244,82 @@ struct AppState {
 };
 
 static AppState g_app;
+
+// -----------------------------------------------------------------------------
+// Real-Time Progress Stream Buffer & OCCT Message_ProgressIndicator
+// -----------------------------------------------------------------------------
+
+class CountingFileBuf : public std::streambuf {
+public:
+    CountingFileBuf(std::ifstream& file, uint64_t totalBytes,
+                    std::atomic<double>& progress, double startP, double endP)
+        : m_file(file),
+          m_total(std::max<uint64_t>(1, totalBytes)),
+          m_progress(progress),
+          m_start(startP),
+          m_span(endP - startP),
+          m_buf(1024 * 1024) {}
+
+protected:
+    int_type underflow() override {
+        if (gptr() < egptr()) {
+            return traits_type::to_int_type(*gptr());
+        }
+        m_file.read(m_buf.data(), static_cast<std::streamsize>(m_buf.size()));
+        std::streamsize n = m_file.gcount();
+        if (n <= 0) {
+            return traits_type::eof();
+        }
+        m_read += static_cast<uint64_t>(n);
+        double frac = std::min(1.0, static_cast<double>(m_read) / static_cast<double>(m_total));
+        m_progress.store(m_start + m_span * frac, std::memory_order_relaxed);
+        setg(m_buf.data(), m_buf.data(), m_buf.data() + n);
+        return traits_type::to_int_type(*gptr());
+    }
+
+    pos_type seekoff(off_type off, std::ios_base::seekdir dir, std::ios_base::openmode) override {
+        m_file.clear();
+        if (dir == std::ios_base::cur) {
+            std::streamoff unread = egptr() - gptr();
+            m_file.seekg(off - unread, std::ios_base::cur);
+        } else {
+            m_file.seekg(off, dir);
+        }
+        setg(nullptr, nullptr, nullptr);
+        pos_type pos = m_file.tellg();
+        if (pos >= 0) m_read = static_cast<uint64_t>(pos);
+        return pos;
+    }
+
+    pos_type seekpos(pos_type pos, std::ios_base::openmode mode) override {
+        return seekoff(off_type(pos), std::ios_base::beg, mode);
+    }
+
+private:
+    std::ifstream& m_file;
+    uint64_t m_total = 1;
+    uint64_t m_read = 0;
+    std::atomic<double>& m_progress;
+    double m_start = 0.0;
+    double m_span = 0.4;
+    std::vector<char> m_buf;
+};
+
+class AppProgressIndicator : public Message_ProgressIndicator {
+public:
+    AppProgressIndicator(std::atomic<double>& progress, double startP, double endP)
+        : m_progress(progress), m_start(startP), m_span(endP - startP) {}
+
+    void Show(const Message_ProgressScope&, const bool) override {
+        double p = std::clamp(GetPosition(), 0.0, 1.0);
+        m_progress.store(m_start + m_span * p, std::memory_order_relaxed);
+    }
+
+private:
+    std::atomic<double>& m_progress;
+    double m_start;
+    double m_span;
+};
 
 // -----------------------------------------------------------------------------
 // Helpers: DPI, UTF-8, Formatting, Immediate UI Feedback
@@ -356,7 +450,6 @@ static void RunEDT2D(int w, int h, std::vector<float>& grid) {
     }
 }
 
-// Compute 2D Outermost Silhouette Distance Field from 100%-reliable Chroma-Key Object Mask
 static void ComputeOuterSilhouetteEDT(
     int w, int h,
     const std::vector<uint8_t>& objMask,
@@ -368,7 +461,7 @@ static void ComputeOuterSilhouetteEDT(
     outDist.assign(total, kInf);
     if (objMask.size() != total) return;
 
-    // Step 1: Flood-fill background from all 4 image borders to find TRUE exterior background
+    // Step 1: Flood-fill exterior background from all 4 borders
     std::vector<uint8_t> exteriorBg(total, 0);
     std::vector<int> queue;
     queue.reserve(total / 4);
@@ -401,7 +494,6 @@ static void ComputeOuterSilhouetteEDT(
         if (y + 1 < h) pushIfBg(x, y + 1);
     }
 
-    // Optional: include enclosed see-through holes (filtered >= 24 px to ignore tiny CAD seam cracks)
     std::vector<uint8_t> bgBoundaryMask = exteriorBg;
     if (includeInnerHoles) {
         std::vector<uint8_t> visited(total, 0);
@@ -437,7 +529,6 @@ static void ComputeOuterSilhouetteEDT(
         }
     }
 
-    // Step 2: Seed all object pixels touching the exterior silhouette boundary
     bool anySeed = false;
     for (int y = 0; y < h; ++y) {
         const size_t row = static_cast<size_t>(y) * w;
@@ -599,7 +690,7 @@ static bool SaveBGRAtoPNG(const std::wstring& wpath, int width, int height, cons
 }
 
 // -----------------------------------------------------------------------------
-// 100% Driver-Proof Offscreen Capture: Beauty RGB + Chroma-Key Mask RGB
+// Zero-Flash Offscreen Capture: Beauty RGB + Imperceptible White-Tint Mask RGB
 // -----------------------------------------------------------------------------
 
 static bool CaptureColorAndMask(
@@ -611,7 +702,9 @@ static bool CaptureColorAndMask(
 
     const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
     Quantity_Color whiteBg(kCanvasR / 255.0, kCanvasG / 255.0, kCanvasB / 255.0, Quantity_TOC_RGB);
-    Quantity_Color chromaBg(1.0, 0.0, 1.0, Quantity_TOC_RGB); // Pure Magenta #FF00FF
+    // Visually indistinguishable from white (#F4F9FF), yet B-R = 11 while grayscale model has B-R = 0!
+    // Eliminates any pink/magenta flash completely!
+    Quantity_Color subtleMaskBg(244.0 / 255.0, 249.0 / 255.0, 255.0 / 255.0, Quantity_TOC_RGB);
 
     auto& rParams = g_app.view->ChangeRenderingParams();
     int prevMsaa = rParams.NbMsaaSamples;
@@ -651,8 +744,8 @@ static bool CaptureColorAndMask(
         }
     }
 
-    // Pass 2: Chroma-Key Silhouette Mask Pass (MSAA 0, pure Magenta background -> 100% GPU-proof mask!)
-    g_app.view->SetBackgroundColor(chromaBg);
+    // Pass 2: Subtle White-Tint Mask Pass (MSAA 0 -> zero flash, 100% GPU-proof mask!)
+    g_app.view->SetBackgroundColor(subtleMaskBg);
     rParams.NbMsaaSamples = 0;
 
     Image_PixMap maskImg;
@@ -667,7 +760,7 @@ static bool CaptureColorAndMask(
         okMask = g_app.view->ToPixMap(maskImg, optsMask);
     }
 
-    // Always restore view background and MSAA
+    // Restore pure white background and MSAA immediately
     g_app.view->SetBackgroundColor(whiteBg);
     rParams.NbMsaaSamples = prevMsaa;
 
@@ -677,12 +770,11 @@ static bool CaptureColorAndMask(
             const uint8_t* row = maskImg.Row(static_cast<size_t>(y));
             const size_t base = static_cast<size_t>(y) * w;
             for (int x = 0; x < w; ++x) {
-                uint8_t r = row[x * 3 + 0];
-                uint8_t g = row[x * 3 + 1];
-                uint8_t b = row[x * 3 + 2];
-                // Model is strictly grayscale (white faces / black lines), background is Magenta (255,0,255)
-                bool isMagentaBg = (r > 190 && g < 70 && b > 190);
-                outObjMask[base + x] = isMagentaBg ? 0 : 1;
+                int r = row[x * 3 + 0];
+                int b = row[x * 3 + 2];
+                // Model pixels are strictly grayscale (|b - r| <= 1); subtle white bg has b - r == 11
+                bool isBg = (b - r) >= 5;
+                outObjMask[base + x] = isBg ? 0 : 1;
             }
         }
     }
@@ -739,7 +831,7 @@ static void RecompositeFromCache(const std::wstring& doneLabel = L"") {
 
 static void UpdateCompositeView() {
     if (g_app.view.IsNull() || !g_app.hwndViewGL) return;
-    if (g_app.isRotating || g_app.isPanning) return;
+    if (g_app.navMode != NavMode::None) return;
 
     RECT rc;
     GetClientRect(g_app.hwndViewGL, &rc);
@@ -784,7 +876,7 @@ static void ScheduleRecomposite(UINT delayMs = 140) {
 }
 
 // -----------------------------------------------------------------------------
-// OCCT Shape & Style Management (Zero missing lines, DoubleSided Unlit white)
+// OCCT Shape & Style Management
 // -----------------------------------------------------------------------------
 
 static void ApplyShapeLineStyles(bool recomputeGeometry, bool updateComposite) {
@@ -793,8 +885,6 @@ static void ApplyShapeLineStyles(bool recomputeGeometry, bool updateComposite) {
     Quantity_Color whiteCol(kCanvasR / 255.0, kCanvasG / 255.0, kCanvasB / 255.0, Quantity_TOC_RGB);
     Handle(Prs3d_Drawer) drawer = g_app.currentShape->Attributes();
 
-    // 1. Double-sided Unlit pure white occlusion faces with strong polygon offset
-    //    so curved white triangles NEVER clip or eat black B-Rep edges!
     drawer->SetupOwnShadingAspect();
     Handle(Prs3d_ShadingAspect) shAspect = drawer->ShadingAspect();
     if (!shAspect.IsNull() && !shAspect->Aspect().IsNull()) {
@@ -804,13 +894,11 @@ static void ApplyShapeLineStyles(bool recomputeGeometry, bool updateComposite) {
         shAspect->Aspect()->SetPolygonOffsets(Aspect_POM_Fill, 2.0f, 4.0f);
     }
 
-    // 2. Crisp B-Rep inner feature lines (GeomAbs_CN by default -> ZERO disappearing lines!)
     drawer->SetDeviationAngle(0.22);
     drawer->SetDeviationCoefficient(0.0006);
     drawer->SetFaceBoundaryDraw(Standard_True);
     drawer->SetFaceBoundaryUpperContinuity(g_app.hideTangentEdges ? GeomAbs_C0 : GeomAbs_CN);
     drawer->SetupOwnFaceBoundaryAspect();
-    // Base B-Rep render is crisp 1.0px at 4x MSAA; exact inner thickness is applied in 2ms compositor!
     drawer->SetFaceBoundaryAspect(new Prs3d_LineAspect(Quantity_NOC_BLACK, Aspect_TOL_SOLID, 1.0f));
     drawer->SetWireAspect(new Prs3d_LineAspect(Quantity_NOC_BLACK, Aspect_TOL_SOLID, 1.0f));
     drawer->SetFreeBoundaryAspect(new Prs3d_LineAspect(Quantity_NOC_BLACK, Aspect_TOL_SOLID, 1.0f));
@@ -840,12 +928,14 @@ static void ApplyShapeLineStyles(bool recomputeGeometry, bool updateComposite) {
     }
 }
 
-static void DisplayShape(const TopoDS_Shape& shape, const std::wstring& infoText) {
+static void DisplayShape(const TopoDS_Shape& shape, const gp_Pnt& center, const std::wstring& infoText) {
     if (g_app.context.IsNull() || g_app.view.IsNull()) return;
 
     HideCompositeOverlay();
     g_app.context->RemoveAll(Standard_False);
     g_app.currentShape = new AIS_Shape(shape);
+    g_app.modelCenter = center;
+    g_app.rotPivot = center;
 
     ApplyShapeLineStyles(false, false);
     g_app.context->Display(g_app.currentShape, AIS_Shaded, 0, Standard_False);
@@ -859,7 +949,8 @@ static void DisplayShape(const TopoDS_Shape& shape, const std::wstring& infoText
     UpdateCompositeView();
 }
 
-static TopoDS_Shape BuildDefaultDemoShape() {
+static TopoDS_Shape BuildDefaultDemoShape(gp_Pnt& outCenter) {
+    outCenter = gp_Pnt(0.0, 0.0, 27.0);
     try {
         TopoDS_Shape body = BRepPrimAPI_MakeBox(gp_Pnt(-50.0, -30.0, 0.0), gp_Pnt(50.0, 30.0, 36.0)).Shape();
 
@@ -889,12 +980,13 @@ static TopoDS_Shape BuildDefaultDemoShape() {
         mesher.Perform();
         return body;
     } catch (...) {
+        outCenter = gp_Pnt(50.0, 30.0, 20.0);
         return BRepPrimAPI_MakeBox(100.0, 60.0, 40.0).Shape();
     }
 }
 
 // -----------------------------------------------------------------------------
-// Async STEP Loading (UTF-16 stream -> 100% Chinese path safe + live timer)
+// Async STEP Loading with Real 0% -> 100% Progress Bar
 // -----------------------------------------------------------------------------
 
 static std::wstring StatusToString(IFSelect_ReturnStatus st) {
@@ -925,9 +1017,10 @@ static void LoadStepAsync(std::wstring wpath) {
     if (g_app.isLoading.exchange(true)) return;
 
     g_app.loadStartTime = std::chrono::steady_clock::now();
-    SetLoadingStage(L"讀取 STEP 檔案中");
-    SetStatusBadge(true, L"載入中 (0.0s)｜讀取 STEP 檔案...", true);
-    SetTimer(g_app.hwndMain, TIMER_LOAD_TICK, 250, nullptr);
+    g_app.loadProgress.store(0.02, std::memory_order_relaxed);
+    SetLoadingStage(L"讀取 STEP");
+    SetStatusBadge(true, L"載入中 2%｜讀取 STEP (0.0s)", true);
+    SetTimer(g_app.hwndMain, TIMER_LOAD_TICK, 120, nullptr);
 
     std::thread([wpath]() {
         auto t0 = std::chrono::steady_clock::now();
@@ -935,20 +1028,25 @@ static void LoadStepAsync(std::wstring wpath) {
         std::wstring fileName = fsPath.filename().wstring();
 
         try {
-            std::vector<char> ioBuf(4 * 1024 * 1024);
-            std::ifstream file;
-            file.rdbuf()->pubsetbuf(ioBuf.data(), static_cast<std::streamsize>(ioBuf.size()));
-            file.open(fsPath, std::ios::binary);
-            if (!file.is_open()) {
+            std::error_code ec;
+            uint64_t totalBytes = std::filesystem::file_size(fsPath, ec);
+            if (ec || totalBytes == 0) totalBytes = 1;
+
+            std::ifstream rawFile(fsPath, std::ios::binary);
+            if (!rawFile.is_open()) {
                 g_app.isLoading = false;
                 PostFailMessage(L"無法開啟檔案（請確認檔案存在且未被其他程式鎖定）：\n" + wpath);
                 return;
             }
 
+            // Stage 1 (0% -> 40%): Stream read with real byte counter
+            CountingFileBuf countBuf(rawFile, totalBytes, g_app.loadProgress, 0.02, 0.40);
+            std::istream countingStream(&countBuf);
+
             std::string utf8Name = WideToUtf8(fileName);
             STEPControl_Reader reader;
-            IFSelect_ReturnStatus status = reader.ReadStream(utf8Name.c_str(), file);
-            file.close();
+            IFSelect_ReturnStatus status = reader.ReadStream(utf8Name.c_str(), countingStream);
+            rawFile.close();
 
             if (status != IFSelect_RetDone) {
                 g_app.isLoading = false;
@@ -956,8 +1054,12 @@ static void LoadStepAsync(std::wstring wpath) {
                 return;
             }
 
-            SetLoadingStage(L"轉換 B-Rep 拓樸中");
-            reader.TransferRoots();
+            // Stage 2 (40% -> 72%): Transfer B-Rep roots with OCCT progress indicator
+            g_app.loadProgress.store(0.40, std::memory_order_relaxed);
+            SetLoadingStage(L"轉換幾何");
+            Handle(AppProgressIndicator) piTransfer = new AppProgressIndicator(g_app.loadProgress, 0.40, 0.72);
+            reader.TransferRoots(piTransfer->Start());
+
             TopoDS_Shape shape = reader.OneShape();
             if (shape.IsNull()) {
                 g_app.isLoading = false;
@@ -965,13 +1067,14 @@ static void LoadStepAsync(std::wstring wpath) {
                 return;
             }
 
-            // Tighter angular deflection (0.25 rad) prevents curved triangles from clipping B-Rep edges
             Bnd_Box bbox;
             BRepBndLib::Add(shape, bbox);
             double x1 = 0, y1 = 0, z1 = 0, x2 = 0, y2 = 0, z2 = 0;
             double linDefl = 0.25;
+            gp_Pnt center(0.0, 0.0, 0.0);
             if (!bbox.IsVoid()) {
                 bbox.Get(x1, y1, z1, x2, y2, z2);
+                center = gp_Pnt((x1 + x2) * 0.5, (y1 + y2) * 0.5, (z1 + z2) * 0.5);
                 double dx = x2 - x1, dy = y2 - y1, dz = z2 - z1;
                 double diag = std::sqrt(dx * dx + dy * dy + dz * dz);
                 if (diag > 1e-6) {
@@ -979,9 +1082,19 @@ static void LoadStepAsync(std::wstring wpath) {
                 }
             }
 
-            SetLoadingStage(L"多執行緒建立網格中");
-            BRepMesh_IncrementalMesh mesher(shape, linDefl, Standard_False, 0.25, Standard_True);
-            mesher.Perform();
+            // Stage 3 (72% -> 98%): Multi-threaded meshing with OCCT progress indicator
+            g_app.loadProgress.store(0.72, std::memory_order_relaxed);
+            SetLoadingStage(L"建立網格");
+            Handle(AppProgressIndicator) piMesh = new AppProgressIndicator(g_app.loadProgress, 0.72, 0.98);
+            BRepMesh_IncrementalMesh mesher;
+            mesher.SetShape(shape);
+            mesher.ChangeParameters().Deflection = linDefl;
+            mesher.ChangeParameters().Relative = Standard_False;
+            mesher.ChangeParameters().Angle = 0.25;
+            mesher.ChangeParameters().InParallel = Standard_True;
+            mesher.Perform(piMesh->Start());
+
+            g_app.loadProgress.store(1.0, std::memory_order_relaxed);
 
             auto t1 = std::chrono::steady_clock::now();
             double sec = std::chrono::duration<double>(t1 - t0).count();
@@ -993,6 +1106,7 @@ static void LoadStepAsync(std::wstring wpath) {
             res->sizeX = x2 - x1;
             res->sizeY = y2 - y1;
             res->sizeZ = z2 - z1;
+            res->center = center;
 
             g_app.isLoading = false;
             if (g_app.isClosing.load() ||
@@ -1102,8 +1216,60 @@ static void SaveScreenshotDialog() {
 }
 
 // -----------------------------------------------------------------------------
-// View Navigation Helpers
+// Creo-Style 3D Navigation + Exact Click-Point 3D Pivot Rotation
+//   - Middle Button Drag (MMB): Rotate around clicked 3D surface point
+//   - Shift + Middle Drag (or RMB): Pan
+//   - Mouse Wheel / Ctrl + Middle Drag: Zoom at cursor
 // -----------------------------------------------------------------------------
+
+static gp_Pnt PickRotationPivot(int x, int y) {
+    if (!g_app.context.IsNull() && !g_app.view.IsNull()) {
+        try {
+            const Handle(SelectMgr_ViewerSelector)& sel = g_app.context->MainSelector();
+            if (!sel.IsNull()) {
+                sel->Pick(x, y, g_app.view);
+                if (sel->NbPicked() > 0) {
+                    return sel->PickedPoint(1);
+                }
+            }
+        } catch (...) {
+        }
+    }
+    return g_app.modelCenter;
+}
+
+static void OrbitCameraAroundPivot(int dx, int dy) {
+    if (g_app.view.IsNull() || (dx == 0 && dy == 0)) return;
+
+    const Handle(Graphic3d_Camera)& cam = g_app.view->Camera();
+    if (cam.IsNull()) return;
+
+    const double sens = 0.0075;
+    const double yawAngle = -static_cast<double>(dx) * sens;
+    const double pitchAngle = -static_cast<double>(dy) * sens;
+
+    gp_Pnt eye = cam->Eye();
+    gp_Pnt center = cam->Center();
+    gp_Dir up = cam->OrthogonalizedUp();
+    gp_Vec fwdVec(eye, center);
+    if (fwdVec.SquareMagnitude() < 1e-12) return;
+    gp_Dir fwd(fwdVec);
+
+    gp_Vec rightVec = gp_Vec(fwd).Crossed(gp_Vec(up));
+    if (rightVec.SquareMagnitude() < 1e-12) return;
+    gp_Dir right(rightVec);
+
+    gp_Trsf trYaw;
+    trYaw.SetRotation(gp_Ax1(g_app.rotPivot, up), yawAngle);
+    gp_Trsf trPitch;
+    trPitch.SetRotation(gp_Ax1(g_app.rotPivot, right), pitchAngle);
+    gp_Trsf tr = trPitch * trYaw;
+
+    cam->SetEyeAndCenter(eye.Transformed(tr), center.Transformed(tr));
+    cam->SetUp(up.Transformed(tr));
+    cam->OrthogonalizeUp();
+    g_app.view->Redraw();
+}
 
 static void ResetAndFitView() {
     if (g_app.view.IsNull()) return;
@@ -1124,44 +1290,61 @@ static void SetStandardView(V3d_TypeOfOrientation orient) {
     UpdateCompositeView();
 }
 
-static void HandleViewMouseWheel(WPARAM wParam) {
+static void HandleViewMouseWheel(WPARAM wParam, int clientX, int clientY) {
     if (g_app.view.IsNull()) return;
     HideCompositeOverlay();
     int delta = GET_WHEEL_DELTA_WPARAM(wParam);
-    double factor = (delta > 0) ? 1.15 : 0.87;
-    g_app.view->SetZoom(factor, Standard_True);
+    int step = (delta > 0) ? 18 : -18;
+    g_app.view->StartZoomAtPoint(clientX, clientY);
+    g_app.view->ZoomAtPoint(0, 0, 0, step);
     g_app.view->ZFitAll(1.5);
     g_app.view->Redraw();
     ScheduleRecomposite(150);
 }
 
-static void BeginRotate(int x, int y) {
+static void StartNavInteraction(NavMode mode, int x, int y) {
     if (g_app.view.IsNull()) return;
     KillTimer(g_app.hwndViewGL, TIMER_RECOMPOSITE);
     HideCompositeOverlay();
     SetFocus(g_app.hwndViewGL);
     SetCapture(g_app.hwndViewGL);
-    g_app.isRotating = true;
+    g_app.navMode = mode;
     g_app.lastX = x;
     g_app.lastY = y;
-    g_app.view->StartRotation(x, y);
+
+    if (mode == NavMode::Rotate) {
+        // Pick exact 3D surface point under cursor as rotation pivot!
+        g_app.rotPivot = PickRotationPivot(x, y);
+    } else if (mode == NavMode::Zoom) {
+        g_app.view->StartZoomAtPoint(x, y);
+    }
     g_app.view->Redraw();
 }
 
-static void BeginPan(int x, int y) {
-    if (g_app.view.IsNull()) return;
-    KillTimer(g_app.hwndViewGL, TIMER_RECOMPOSITE);
-    HideCompositeOverlay();
-    SetFocus(g_app.hwndViewGL);
-    SetCapture(g_app.hwndViewGL);
-    g_app.isPanning = true;
-    g_app.lastX = x;
-    g_app.lastY = y;
-    g_app.view->Redraw();
+static void HandleMiddleDown(int x, int y) {
+    bool shiftDown = (GetKeyState(VK_SHIFT) < 0);
+    bool ctrlDown = (GetKeyState(VK_CONTROL) < 0);
+    if (shiftDown) {
+        StartNavInteraction(NavMode::Pan, x, y);
+    } else if (ctrlDown) {
+        StartNavInteraction(NavMode::Zoom, x, y);
+    } else {
+        StartNavInteraction(NavMode::Rotate, x, y);
+    }
+}
+
+static void FinishNavInteraction() {
+    if (g_app.navMode == NavMode::None) return;
+    ReleaseCapture();
+    g_app.navMode = NavMode::None;
+    if (!g_app.view.IsNull()) {
+        g_app.view->ZFitAll(1.5);
+    }
+    UpdateCompositeView();
 }
 
 // -----------------------------------------------------------------------------
-// Custom GDI+ Warm Orange + Cream Rounded Sidebar UI
+// Custom GDI+ Warm Orange + Cream Rounded Sidebar UI (Bold Microsoft JhengHei)
 // -----------------------------------------------------------------------------
 
 static void AddRoundRect(Gdiplus::GraphicsPath& path, float x, float y, float w, float h, float r) {
@@ -1197,19 +1380,19 @@ static void ComputePanelLayout(int w, int h) {
     auto& L = g_app.layout;
     const float pad = Sf(16.0f);
     const float cw = static_cast<float>(w) - pad * 2.0f;
-    float y = Sf(14.0f);
+    float y = Sf(12.0f);
 
-    // Brand header space (y .. y+28), Status pill right below
+    // Brand header + Status/Progress pill
     y += Sf(30.0f);
-    L.statusPill = {pad, y, cw, Sf(28.0f)};
-    y += Sf(38.0f);
+    L.statusPill = {pad, y, cw, Sf(30.0f)};
+    y += Sf(39.0f);
 
     // Primary import button + fit button + 4 view pills
     L.btnOpen = {pad, y, cw, Sf(38.0f)};
-    y += Sf(45.0f);
+    y += Sf(44.0f);
 
     L.btnFit = {pad, y, cw, Sf(32.0f)};
-    y += Sf(39.0f);
+    y += Sf(38.0f);
 
     const float gap = Sf(6.0f);
     const float vw = (cw - gap * 3.0f) / 4.0f;
@@ -1217,7 +1400,7 @@ static void ComputePanelLayout(int w, int h) {
     L.btnFront = {pad + (vw + gap) * 1.0f, y, vw, Sf(28.0f)};
     L.btnRight = {pad + (vw + gap) * 2.0f, y, vw, Sf(28.0f)};
     L.btnTop   = {pad + (vw + gap) * 3.0f, y, vw, Sf(28.0f)};
-    y += Sf(38.0f);
+    y += Sf(37.0f);
 
     // Card 01: Line Weights
     const float cPad = Sf(12.0f);
@@ -1226,24 +1409,24 @@ static void ComputePanelLayout(int w, int h) {
     L.sliderOuterTrack = {pad + cPad + Sf(8.0f), y + Sf(59.0f), cw - cPad * 2.0f - Sf(16.0f), Sf(6.0f)};
     L.sliderInnerHit   = {pad + cPad, y + Sf(102.0f), cw - cPad * 2.0f, Sf(24.0f)};
     L.sliderInnerTrack = {pad + cPad + Sf(8.0f), y + Sf(111.0f), cw - cPad * 2.0f - Sf(16.0f), Sf(6.0f)};
-    y += L.cardWeights.h + Sf(10.0f);
+    y += L.cardWeights.h + Sf(9.0f);
 
     // Card 02: Display Options
     L.cardDisplay = {pad, y, cw, Sf(114.0f)};
     L.toggleInnerHoles  = {pad + cPad, y + Sf(30.0f), cw - cPad * 2.0f, Sf(24.0f)};
     L.toggleHideTangent = {pad + cPad, y + Sf(57.0f), cw - cPad * 2.0f, Sf(24.0f)};
     L.togglePerspective = {pad + cPad, y + Sf(84.0f), cw - cPad * 2.0f, Sf(24.0f)};
-    y += L.cardDisplay.h + Sf(10.0f);
+    y += L.cardDisplay.h + Sf(9.0f);
 
     // Card 03: Export Options & Primary Export CTA
-    L.cardExport = {pad, y, cw, Sf(136.0f)};
+    L.cardExport = {pad, y, cw, Sf(134.0f)};
     L.toggleTransparent = {pad + cPad, y + Sf(30.0f), cw - cPad * 2.0f, Sf(24.0f)};
     L.toggleHighRes     = {pad + cPad, y + Sf(57.0f), cw - cPad * 2.0f, Sf(24.0f)};
-    L.btnExport         = {pad + cPad, y + Sf(87.0f), cw - cPad * 2.0f, Sf(38.0f)};
-    y += L.cardExport.h + Sf(10.0f);
+    L.btnExport         = {pad + cPad, y + Sf(86.0f), cw - cPad * 2.0f, Sf(38.0f)};
+    y += L.cardExport.h + Sf(9.0f);
 
-    // Footer Info Card (fills remaining height cleanly)
-    float remH = std::max(Sf(72.0f), static_cast<float>(h) - y - Sf(14.0f));
+    // Footer Info Card
+    float remH = std::max(Sf(86.0f), static_cast<float>(h) - y - Sf(12.0f));
     L.cardInfo = {pad, y, cw, remH};
 }
 
@@ -1280,7 +1463,7 @@ static void DrawPillButton(
     float radius = rc.h * 0.5f;
     FillRoundRect(g, rc, radius, bg);
     if (drawBorder) {
-        DrawRoundRectBorder(g, rc, radius, border, Sf(1.25f));
+        DrawRoundRectBorder(g, rc, radius, border, Sf(1.4f));
     }
 
     Gdiplus::StringFormat sf;
@@ -1315,7 +1498,6 @@ static void DrawToggleRow(
     Gdiplus::RectF tr(rc.x, rc.y, rc.w - Sf(44.0f), rc.h);
     g.DrawString(label.c_str(), -1, &font, tr, &sf, &txtBr);
 
-    // Smooth capsule toggle switch
     float sw = Sf(36.0f);
     float sh = Sf(20.0f);
     UiRect swRc = {rc.x + rc.w - sw, rc.y + (rc.h - sh) * 0.5f, sw, sh};
@@ -1339,27 +1521,23 @@ static void DrawCustomSlider(
     const Gdiplus::Font& labelFont,
     const Gdiplus::Font& badgeFont)
 {
-    // Left title
     Gdiplus::StringFormat sfNear;
     sfNear.SetAlignment(Gdiplus::StringAlignmentNear);
     sfNear.SetLineAlignment(Gdiplus::StringAlignmentCenter);
     Gdiplus::SolidBrush darkBr(kColDark);
-    g.DrawString(title.c_str(), -1, &labelFont, Gdiplus::RectF(labelX, labelY, labelW - Sf(60.0f), Sf(20.0f)), &sfNear, &darkBr);
+    g.DrawString(title.c_str(), -1, &labelFont, Gdiplus::RectF(labelX, labelY, labelW - Sf(62.0f), Sf(20.0f)), &sfNear, &darkBr);
 
-    // Right orange-tinted numeric pill badge
     std::wstring valStr = FormatFloat1(value) + L" px";
-    UiRect badgeRc = {labelX + labelW - Sf(56.0f), labelY + Sf(1.0f), Sf(56.0f), Sf(18.0f)};
-    FillRoundRect(g, badgeRc, Sf(9.0f), active ? kColOrange : kColOrangeSoft);
+    UiRect badgeRc = {labelX + labelW - Sf(58.0f), labelY + Sf(0.5f), Sf(58.0f), Sf(19.0f)};
+    FillRoundRect(g, badgeRc, Sf(9.5f), active ? kColOrange : kColOrangeSoft);
     Gdiplus::StringFormat sfCenter;
     sfCenter.SetAlignment(Gdiplus::StringAlignmentCenter);
     sfCenter.SetLineAlignment(Gdiplus::StringAlignmentCenter);
     Gdiplus::SolidBrush badgeTxtBr(active ? kColWhite : kColOrangeText);
     g.DrawString(valStr.c_str(), -1, &badgeFont, Gdiplus::RectF(badgeRc.x, badgeRc.y, badgeRc.w, badgeRc.h), &sfCenter, &badgeTxtBr);
 
-    // Track background
     FillRoundRect(g, trackRc, trackRc.h * 0.5f, kColTrackBg);
 
-    // Filled orange track
     float t = std::clamp((value - minVal) / (maxVal - minVal), 0.0f, 1.0f);
     float fillW = std::max(trackRc.h, trackRc.w * t);
     if (t > 0.001f) {
@@ -1367,12 +1545,10 @@ static void DrawCustomSlider(
         FillRoundRect(g, fillRc, trackRc.h * 0.5f, kColOrange);
     }
 
-    // Circular thumb with vibrant orange ring
     float cx = trackRc.x + trackRc.w * t;
     float cy = trackRc.y + trackRc.h * 0.5f;
     float r = active ? Sf(9.5f) : Sf(8.0f);
 
-    // Subtle soft glow when hovered/dragging
     if (active) {
         Gdiplus::SolidBrush haloBr(Gdiplus::Color(55, 242, 92, 25));
         g.FillEllipse(&haloBr, cx - r - Sf(3.0f), cy - r - Sf(3.0f), (r + Sf(3.0f)) * 2.0f, (r + Sf(3.0f)) * 2.0f);
@@ -1392,13 +1568,13 @@ static void DrawSectionHeader(
     const Gdiplus::Font& titleFont)
 {
     Gdiplus::SolidBrush orangeBr(kColOrange);
-    Gdiplus::SolidBrush mutedBr(kColMuted);
+    Gdiplus::SolidBrush secBr(kColSection);
     Gdiplus::StringFormat sf;
     sf.SetAlignment(Gdiplus::StringAlignmentNear);
     sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
 
     g.DrawString(num.c_str(), -1, &numFont, Gdiplus::RectF(x, y, Sf(24.0f), Sf(18.0f)), &sf, &orangeBr);
-    g.DrawString(title.c_str(), -1, &titleFont, Gdiplus::RectF(x + Sf(22.0f), y, Sf(180.0f), Sf(18.0f)), &sf, &mutedBr);
+    g.DrawString(title.c_str(), -1, &titleFont, Gdiplus::RectF(x + Sf(23.0f), y, Sf(200.0f), Sf(18.0f)), &sf, &secBr);
 }
 
 static void PaintSidebar(HWND hwnd, HDC hdc) {
@@ -1408,7 +1584,6 @@ static void PaintSidebar(HWND hwnd, HDC hdc) {
     int h = std::max(1, static_cast<int>(rc.bottom - rc.top));
     ComputePanelLayout(w, h);
 
-    // Double-buffered offscreen bitmap for zero flicker
     HDC memDC = CreateCompatibleDC(hdc);
     HBITMAP memBmp = CreateCompatibleBitmap(hdc, w, h);
     HBITMAP oldBmp = static_cast<HBITMAP>(SelectObject(memDC, memBmp));
@@ -1418,23 +1593,22 @@ static void PaintSidebar(HWND hwnd, HDC hdc) {
         g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
         g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
 
-        // Background + right divider
         Gdiplus::SolidBrush bgBr(kColSidebarBg);
         g.FillRectangle(&bgBr, 0, 0, w, h);
         Gdiplus::Pen divPen(kColDivider, 1.0f);
         g.DrawLine(&divPen, static_cast<float>(w - 1), 0.0f, static_cast<float>(w - 1), static_cast<float>(h));
 
-        // Fonts: strictly Microsoft JhengHei (微軟正黑體)
+        // Bold, high-legibility Microsoft JhengHei (微軟正黑體) everywhere
         Gdiplus::FontFamily ff(L"Microsoft JhengHei");
-        Gdiplus::Font fBrand(&ff, Sf(16.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-        Gdiplus::Font fTag(&ff, Sf(10.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-        Gdiplus::Font fBtnBold(&ff, Sf(13.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-        Gdiplus::Font fBtn(&ff, Sf(12.5f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-        Gdiplus::Font fSmall(&ff, Sf(11.5f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-        Gdiplus::Font fSecNum(&ff, Sf(11.5f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-        Gdiplus::Font fSecTitle(&ff, Sf(11.5f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-        Gdiplus::Font fBadge(&ff, Sf(11.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-        Gdiplus::Font fInfo(&ff, Sf(11.0f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+        Gdiplus::Font fBrand(&ff, Sf(18.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font fTag(&ff, Sf(10.5f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font fBtnPrimary(&ff, Sf(14.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font fBtn(&ff, Sf(13.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font fLabel(&ff, Sf(13.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font fSecNum(&ff, Sf(12.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font fSecTitle(&ff, Sf(12.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font fBadge(&ff, Sf(12.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font fInfo(&ff, Sf(11.5f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
 
         const auto& L = g_app.layout;
         const float pad = Sf(16.0f);
@@ -1444,30 +1618,53 @@ static void PaintSidebar(HWND hwnd, HDC hdc) {
         Gdiplus::StringFormat sfLeft;
         sfLeft.SetAlignment(Gdiplus::StringAlignmentNear);
         sfLeft.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-        Gdiplus::SolidBrush darkBr(kColDark);
-        g.DrawString(L"ID LineViewer", -1, &fBrand, Gdiplus::RectF(pad, Sf(12.0f), Sf(150.0f), Sf(26.0f)), &sfLeft, &darkBr);
-
-        UiRect occtBadge = {pad + Sf(132.0f), Sf(16.0f), Sf(46.0f), Sf(18.0f)};
-        FillRoundRect(g, occtBadge, Sf(9.0f), kColOrange);
         Gdiplus::StringFormat sfCenter;
         sfCenter.SetAlignment(Gdiplus::StringAlignmentCenter);
         sfCenter.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+
+        Gdiplus::SolidBrush darkBr(kColDark);
         Gdiplus::SolidBrush whiteBr(kColWhite);
+        g.DrawString(L"ID LineViewer", -1, &fBrand, Gdiplus::RectF(pad, Sf(10.0f), Sf(160.0f), Sf(26.0f)), &sfLeft, &darkBr);
+
+        UiRect occtBadge = {pad + Sf(140.0f), Sf(14.0f), Sf(48.0f), Sf(19.0f)};
+        FillRoundRect(g, occtBadge, Sf(9.5f), kColOrange);
         g.DrawString(L"OCCT", -1, &fTag, Gdiplus::RectF(occtBadge.x, occtBadge.y, occtBadge.w, occtBadge.h), &sfCenter, &whiteBr);
 
-        // 2. Live Status Feedback Pill (Orange when computing/loading, Dark + Orange dot when ready)
-        FillRoundRect(g, L.statusPill, L.statusPill.h * 0.5f, g_app.statusBusy ? kColOrange : kColDark);
-        float dotD = Sf(8.0f);
-        Gdiplus::SolidBrush dotBr(g_app.statusBusy ? kColWhite : kColOrange);
-        g.FillEllipse(&dotBr, L.statusPill.x + Sf(12.0f), L.statusPill.y + (L.statusPill.h - dotD) * 0.5f, dotD, dotD);
-        g.DrawString(g_app.statusBadgeText.c_str(), -1, &fBadge,
-                     Gdiplus::RectF(L.statusPill.x + Sf(26.0f), L.statusPill.y, L.statusPill.w - Sf(34.0f), L.statusPill.h),
-                     &sfLeft, &whiteBr);
+        // 2. Live Status / Real Progress Bar Pill
+        if (g_app.isLoading.load()) {
+            // Smooth capsule progress bar: dark charcoal track + vibrant orange progress fill
+            Gdiplus::GraphicsPath pillPath;
+            AddRoundRect(pillPath, L.statusPill.x, L.statusPill.y, L.statusPill.w, L.statusPill.h, L.statusPill.h * 0.5f);
+            Gdiplus::SolidBrush trackBr(kColDark);
+            g.FillPath(&trackBr, &pillPath);
 
-        // 3. Action Buttons (Rounded Capsules)
+            double prog = std::clamp(g_app.loadProgress.load(std::memory_order_relaxed), 0.0, 1.0);
+            float fillW = static_cast<float>(L.statusPill.w * prog);
+            if (fillW > 1.0f) {
+                Gdiplus::GraphicsState st = g.Save();
+                g.SetClip(&pillPath);
+                Gdiplus::SolidBrush fillBr(kColOrange);
+                g.FillRectangle(&fillBr, L.statusPill.x, L.statusPill.y, fillW, L.statusPill.h);
+                g.Restore(st);
+            }
+
+            g.DrawString(g_app.statusBadgeText.c_str(), -1, &fBadge,
+                         Gdiplus::RectF(L.statusPill.x + Sf(8.0f), L.statusPill.y, L.statusPill.w - Sf(16.0f), L.statusPill.h),
+                         &sfCenter, &whiteBr);
+        } else {
+            FillRoundRect(g, L.statusPill, L.statusPill.h * 0.5f, g_app.statusBusy ? kColOrange : kColDark);
+            float dotD = Sf(8.0f);
+            Gdiplus::SolidBrush dotBr(g_app.statusBusy ? kColWhite : kColOrange);
+            g.FillEllipse(&dotBr, L.statusPill.x + Sf(12.0f), L.statusPill.y + (L.statusPill.h - dotD) * 0.5f, dotD, dotD);
+            g.DrawString(g_app.statusBadgeText.c_str(), -1, &fBadge,
+                         Gdiplus::RectF(L.statusPill.x + Sf(26.0f), L.statusPill.y, L.statusPill.w - Sf(34.0f), L.statusPill.h),
+                         &sfLeft, &whiteBr);
+        }
+
+        // 3. Action Buttons
         auto isHov = [](UiItemId id) { return g_app.hoverItem == id || g_app.pressedItem == id; };
 
-        DrawPillButton(g, L.btnOpen, L"匯入 STEP / STP 檔案", fBtnBold,
+        DrawPillButton(g, L.btnOpen, L"匯入 STEP / STP 檔案", fBtnPrimary,
                        isHov(UiItemId::BtnOpen) ? kColOrangeHover : kColOrange,
                        kColOrange, kColWhite, false);
 
@@ -1477,11 +1674,11 @@ static void PaintSidebar(HWND hwnd, HDC hdc) {
                        isHov(UiItemId::BtnFit) ? kColOrangeText : kColDark, true);
 
         auto drawViewPill = [&](const UiRect& r, UiItemId id, const std::wstring& txt) {
-            bool h = isHov(id);
-            DrawPillButton(g, r, txt, fSmall,
-                           h ? kColOrange : kColCardBg,
-                           h ? kColOrange : kColCardBorder,
-                           h ? kColWhite : kColDark, !h);
+            bool hov = isHov(id);
+            DrawPillButton(g, r, txt, fBtn,
+                           hov ? kColOrange : kColCardBg,
+                           hov ? kColOrange : kColCardBorder,
+                           hov ? kColWhite : kColDark, !hov);
         };
         drawViewPill(L.btnIso,   UiItemId::BtnIso,   L"等角");
         drawViewPill(L.btnFront, UiItemId::BtnFront, L"前視");
@@ -1490,58 +1687,58 @@ static void PaintSidebar(HWND hwnd, HDC hdc) {
 
         // 4. Card 01: Line Weights
         FillRoundRect(g, L.cardWeights, Sf(16.0f), kColCardBg);
-        DrawRoundRectBorder(g, L.cardWeights, Sf(16.0f), kColCardBorder, 1.0f);
-        DrawSectionHeader(g, L.cardWeights.x + cPad, L.cardWeights.y + Sf(9.0f), L"01", L"線稿粗細 (即時預覽)", fSecNum, fSecTitle);
+        DrawRoundRectBorder(g, L.cardWeights, Sf(16.0f), kColCardBorder, 1.2f);
+        DrawSectionHeader(g, L.cardWeights.x + cPad, L.cardWeights.y + Sf(9.0f), L"01", L"線稿粗細（即時預覽）", fSecNum, fSecTitle);
 
         DrawCustomSlider(
             g, L.sliderOuterTrack,
             L.cardWeights.x + cPad, L.cardWeights.y + Sf(31.0f), L.cardWeights.w - cPad * 2.0f,
             L"最外圍輪廓 (Outer)", g_app.outerWidth, 0.0f, 12.0f,
             g_app.hoverItem == UiItemId::SliderOuter || g_app.draggingSlider == UiItemId::SliderOuter,
-            fBtn, fBadge);
+            fLabel, fBadge);
 
         DrawCustomSlider(
             g, L.sliderInnerTrack,
             L.cardWeights.x + cPad, L.cardWeights.y + Sf(83.0f), L.cardWeights.w - cPad * 2.0f,
             L"內部特徵線 (Inner)", g_app.innerWidth, 0.0f, 5.0f,
             g_app.hoverItem == UiItemId::SliderInner || g_app.draggingSlider == UiItemId::SliderInner,
-            fBtn, fBadge);
+            fLabel, fBadge);
 
         // 5. Card 02: Display Options
         FillRoundRect(g, L.cardDisplay, Sf(16.0f), kColCardBg);
-        DrawRoundRectBorder(g, L.cardDisplay, Sf(16.0f), kColCardBorder, 1.0f);
+        DrawRoundRectBorder(g, L.cardDisplay, Sf(16.0f), kColCardBorder, 1.2f);
         DrawSectionHeader(g, L.cardDisplay.x + cPad, L.cardDisplay.y + Sf(9.0f), L"02", L"顯示設定", fSecNum, fSecTitle);
 
         DrawToggleRow(g, L.toggleInnerHoles,  L"包含內部鏤空孔洞外框", g_app.includeInnerHoles,
-                      g_app.hoverItem == UiItemId::ToggleInnerHoles, fBtn);
+                      g_app.hoverItem == UiItemId::ToggleInnerHoles, fLabel);
         DrawToggleRow(g, L.toggleHideTangent, L"隱藏平滑圓角相切邊", g_app.hideTangentEdges,
-                      g_app.hoverItem == UiItemId::ToggleHideTangent, fBtn);
+                      g_app.hoverItem == UiItemId::ToggleHideTangent, fLabel);
         DrawToggleRow(g, L.togglePerspective, L"透視投影 (Perspective)", g_app.usePerspective,
-                      g_app.hoverItem == UiItemId::TogglePerspective, fBtn);
+                      g_app.hoverItem == UiItemId::TogglePerspective, fLabel);
 
-        // 6. Card 03: Export Options + Charcoal Pill CTA with Orange Dot
+        // 6. Card 03: Export Options
         FillRoundRect(g, L.cardExport, Sf(16.0f), kColCardBg);
-        DrawRoundRectBorder(g, L.cardExport, Sf(16.0f), kColCardBorder, 1.0f);
+        DrawRoundRectBorder(g, L.cardExport, Sf(16.0f), kColCardBorder, 1.2f);
         DrawSectionHeader(g, L.cardExport.x + cPad, L.cardExport.y + Sf(9.0f), L"03", L"匯出 PNG", fSecNum, fSecTitle);
 
         DrawToggleRow(g, L.toggleTransparent, L"去背透明底匯出 PNG", g_app.transparentExport,
-                      g_app.hoverItem == UiItemId::ToggleTransparent, fBtn);
+                      g_app.hoverItem == UiItemId::ToggleTransparent, fLabel);
         DrawToggleRow(g, L.toggleHighRes,     L"2x 高解析度匯出 PNG", g_app.highResExport,
-                      g_app.hoverItem == UiItemId::ToggleHighRes, fBtn);
+                      g_app.hoverItem == UiItemId::ToggleHighRes, fLabel);
 
-        DrawPillButton(g, L.btnExport, L"匯出 PNG 線稿圖", fBtnBold,
+        DrawPillButton(g, L.btnExport, L"匯出 PNG 線稿圖", fBtnPrimary,
                        isHov(UiItemId::BtnExport) ? kColDarkHover : kColDark,
                        kColDark, kColWhite, false, true);
 
-        // 7. Footer Model Info Card
+        // 7. Footer Model Info & Creo Controls Hint Card
         FillRoundRect(g, L.cardInfo, Sf(14.0f), kColFooterBg);
-        Gdiplus::SolidBrush infoBr(kColMuted);
+        Gdiplus::SolidBrush infoBr(kColInfoText);
         Gdiplus::StringFormat sfWrap;
         sfWrap.SetAlignment(Gdiplus::StringAlignmentNear);
         sfWrap.SetLineAlignment(Gdiplus::StringAlignmentNear);
         Gdiplus::RectF infoRc(
             L.cardInfo.x + Sf(10.0f), L.cardInfo.y + Sf(8.0f),
-            L.cardInfo.w - Sf(20.0f), L.cardInfo.h - Sf(14.0f));
+            L.cardInfo.w - Sf(20.0f), L.cardInfo.h - Sf(12.0f));
         g.DrawString(g_app.modelInfoText.c_str(), -1, &fInfo, infoRc, &sfWrap, &infoBr);
     }
 
@@ -1555,7 +1752,7 @@ static void UpdateSliderFromMouseX(UiItemId sliderId, float mx) {
     const auto& L = g_app.layout;
     if (sliderId == UiItemId::SliderOuter) {
         float t = std::clamp((mx - L.sliderOuterTrack.x) / std::max(1.0f, L.sliderOuterTrack.w), 0.0f, 1.0f);
-        float newVal = std::round(t * 120.0f) / 10.0f; // 0.0 .. 12.0 step 0.1
+        float newVal = std::round(t * 120.0f) / 10.0f;
         if (std::fabs(newVal - g_app.outerWidth) > 0.01f) {
             g_app.outerWidth = newVal;
             RecompositeFromCache(L"已套用｜外框 " + FormatFloat1(g_app.outerWidth) + L" px");
@@ -1563,7 +1760,7 @@ static void UpdateSliderFromMouseX(UiItemId sliderId, float mx) {
         }
     } else if (sliderId == UiItemId::SliderInner) {
         float t = std::clamp((mx - L.sliderInnerTrack.x) / std::max(1.0f, L.sliderInnerTrack.w), 0.0f, 1.0f);
-        float newVal = std::round(t * 50.0f) / 10.0f; // 0.0 .. 5.0 step 0.1
+        float newVal = std::round(t * 50.0f) / 10.0f;
         if (std::fabs(newVal - g_app.innerWidth) > 0.01f) {
             g_app.innerWidth = newVal;
             RecompositeFromCache(L"已套用｜內線 " + FormatFloat1(g_app.innerWidth) + L" px");
@@ -1749,16 +1946,21 @@ static LRESULT CALLBACK CompositeWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             EndPaint(hwnd, &ps);
             return 0;
         }
+        case WM_MBUTTONDOWN:
+            HandleMiddleDown(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+            return 0;
         case WM_LBUTTONDOWN:
-            BeginRotate(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+            StartNavInteraction(NavMode::Rotate, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
             return 0;
         case WM_RBUTTONDOWN:
-        case WM_MBUTTONDOWN:
-            BeginPan(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+            StartNavInteraction(NavMode::Pan, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
             return 0;
-        case WM_MOUSEWHEEL:
-            HandleViewMouseWheel(wParam);
+        case WM_MOUSEWHEEL: {
+            POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            ScreenToClient(g_app.hwndViewGL, &pt);
+            HandleViewMouseWheel(wParam, pt.x, pt.y);
             return 0;
+        }
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
@@ -1791,35 +1993,23 @@ static LRESULT CALLBACK ViewGLWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             }
             break;
         }
-        case WM_LBUTTONDOWN:
-            BeginRotate(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
-            return 0;
-        case WM_LBUTTONUP: {
-            if (g_app.isRotating) {
-                ReleaseCapture();
-                g_app.isRotating = false;
-                if (!g_app.view.IsNull()) g_app.view->ZFitAll(1.5);
-                UpdateCompositeView();
-            }
-            return 0;
-        }
-        case WM_RBUTTONDOWN:
         case WM_MBUTTONDOWN:
-            BeginPan(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+            HandleMiddleDown(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
             return 0;
+        case WM_LBUTTONDOWN:
+            StartNavInteraction(NavMode::Rotate, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+            return 0;
+        case WM_RBUTTONDOWN:
+            StartNavInteraction(NavMode::Pan, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+            return 0;
+        case WM_MBUTTONUP:
+        case WM_LBUTTONUP:
         case WM_RBUTTONUP:
-        case WM_MBUTTONUP: {
-            if (g_app.isPanning) {
-                ReleaseCapture();
-                g_app.isPanning = false;
-                UpdateCompositeView();
-            }
+            FinishNavInteraction();
             return 0;
-        }
         case WM_CAPTURECHANGED: {
-            if (g_app.isRotating || g_app.isPanning) {
-                g_app.isRotating = false;
-                g_app.isPanning = false;
+            if (g_app.navMode != NavMode::None) {
+                g_app.navMode = NavMode::None;
                 ScheduleRecomposite(80);
             }
             return 0;
@@ -1827,18 +2017,33 @@ static LRESULT CALLBACK ViewGLWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         case WM_MOUSEMOVE: {
             int x = GET_X_LPARAM(lParam);
             int y = GET_Y_LPARAM(lParam);
-            if (g_app.isRotating && !g_app.view.IsNull()) {
-                g_app.view->Rotation(x, y);
-            } else if (g_app.isPanning && !g_app.view.IsNull()) {
-                g_app.view->Pan(x - g_app.lastX, g_app.lastY - y);
+            int dx = x - g_app.lastX;
+            int dy = y - g_app.lastY;
+            if (g_app.navMode == NavMode::Rotate) {
+                OrbitCameraAroundPivot(dx, dy);
                 g_app.lastX = x;
                 g_app.lastY = y;
+            } else if (g_app.navMode == NavMode::Pan && !g_app.view.IsNull()) {
+                g_app.view->Pan(dx, -dy);
+                g_app.lastX = x;
+                g_app.lastY = y;
+            } else if (g_app.navMode == NavMode::Zoom && !g_app.view.IsNull()) {
+                // Creo Ctrl + MMB smooth zoom: push up = zoom in, pull down = zoom out
+                if (dy != 0) {
+                    g_app.view->ZoomAtPoint(0, 0, 0, -dy);
+                    g_app.view->Redraw();
+                    g_app.lastX = x;
+                    g_app.lastY = y;
+                }
             }
             return 0;
         }
-        case WM_MOUSEWHEEL:
-            HandleViewMouseWheel(wParam);
+        case WM_MOUSEWHEEL: {
+            POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            ScreenToClient(hwnd, &pt);
+            HandleViewMouseWheel(wParam, pt.x, pt.y);
             return 0;
+        }
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
@@ -1867,13 +2072,16 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 }
                 double sec = std::chrono::duration<double>(
                     std::chrono::steady_clock::now() - g_app.loadStartTime).count();
+                int pct = static_cast<int>(std::lround(
+                    std::clamp(g_app.loadProgress.load(std::memory_order_relaxed), 0.0, 1.0) * 100.0));
                 std::wstring stage;
                 {
                     std::lock_guard<std::mutex> lock(g_app.progressMutex);
                     stage = g_app.loadingStageText;
                 }
                 std::wostringstream oss;
-                oss << L"載入中 (" << std::fixed << std::setprecision(1) << sec << L"s)｜" << stage;
+                oss << L"載入中 " << pct << L"%｜" << stage << L" ("
+                    << std::fixed << std::setprecision(1) << sec << L"s)";
                 SetStatusBadge(true, oss.str(), false);
                 if (g_app.hwndPanel) InvalidateRect(g_app.hwndPanel, nullptr, FALSE);
                 return 0;
@@ -1885,12 +2093,13 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             auto* res = reinterpret_cast<LoadedStepResult*>(wParam);
             if (res) {
                 std::wostringstream oss;
-                oss << L"模型：" << res->fileName << L"\n"
-                    << L"載入：" << std::fixed << std::setprecision(1) << res->elapsedSec << L" 秒\n"
+                oss << L"模型：" << res->fileName << L" ("
+                    << std::fixed << std::setprecision(1) << res->elapsedSec << L"s)\n"
                     << L"尺寸：" << std::setprecision(1)
                     << res->sizeX << L" × " << res->sizeY << L" × " << res->sizeZ << L"\n"
-                    << L"左鍵旋轉 · 右/中鍵平移 · 滾輪縮放 · F 置中";
-                DisplayShape(res->shape, oss.str());
+                    << L"中鍵：定點旋轉｜Shift+中鍵：平移\n"
+                    << L"滾輪 / Ctrl+中鍵：縮放｜F：置中";
+                DisplayShape(res->shape, res->center, oss.str());
                 delete res;
             }
             return 0;
@@ -1938,7 +2147,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     Gdiplus::GdiplusStartup(&g_app.gdiplusToken, &gdipIn, nullptr);
 
     g_app.dpiScale = QuerySystemDpiScale();
-    g_app.panelWidth = Si(316.0f);
+    g_app.panelWidth = Si(324.0f);
 
     WNDCLASSW wcMain = {};
     wcMain.lpfnWndProc = MainWndProc;
@@ -1968,11 +2177,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     wcViewComp.hCursor = LoadCursor(nullptr, IDC_ARROW);
     RegisterClassW(&wcViewComp);
 
-    // Clamp initial window size to current desktop work area
     RECT wa = {0, 0, 1440, 900};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
-    int winW = std::min(Si(1340.0f), static_cast<int>(wa.right - wa.left - 40));
-    int winH = std::min(Si(800.0f), static_cast<int>(wa.bottom - wa.top - 40));
+    int winW = std::min(Si(1360.0f), static_cast<int>(wa.right - wa.left - 36));
+    int winH = std::min(Si(820.0f), static_cast<int>(wa.bottom - wa.top - 36));
 
     g_app.hwndMain = CreateWindowExW(
         0, L"IDLineViewerMain", L"ID LineViewer · 3D 線稿檢視器 (OpenCASCADE)",
@@ -2029,11 +2237,13 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     ShowWindow(g_app.hwndMain, nCmdShow);
     UpdateWindow(g_app.hwndMain);
 
-    TopoDS_Shape demo = BuildDefaultDemoShape();
-    DisplayShape(demo,
-                 L"模型：範例方塊（圓角＋凸台＋穿孔）\n"
-                 L"可直接拖放 STEP / STP 檔進視窗\n"
-                 L"左鍵旋轉 · 右/中鍵平移 · 滾輪縮放 · F 置中");
+    gp_Pnt demoCenter;
+    TopoDS_Shape demo = BuildDefaultDemoShape(demoCenter);
+    DisplayShape(demo, demoCenter,
+                 L"模型：範例方塊（支援拖放 STEP）\n"
+                 L"中鍵拖曳：以點擊處定點旋轉\n"
+                 L"Shift+中鍵：平移｜滾輪/Ctrl+中鍵：縮放\n"
+                 L"按 F：找回模型 / 置中視角");
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0)) {
@@ -2046,7 +2256,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
             POINT pt = {GET_X_LPARAM(msg.lParam), GET_Y_LPARAM(msg.lParam)};
             RECT viewRc;
             if (g_app.hwndViewGL && GetWindowRect(g_app.hwndViewGL, &viewRc) && PtInRect(&viewRc, pt)) {
-                HandleViewMouseWheel(msg.wParam);
+                ScreenToClient(g_app.hwndViewGL, &pt);
+                HandleViewMouseWheel(msg.wParam, pt.x, pt.y);
                 continue;
             }
         }
