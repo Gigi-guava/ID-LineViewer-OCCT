@@ -1357,7 +1357,7 @@ static void ConfigureAspectSurface(const Handle(Graphic3d_AspectFillArea3d)& asp
     asp->SetFaceCulling(Graphic3d_TypeOfBackfacingModel_DoubleSided);
     asp->SetPolygonOffsets(Aspect_POM_Fill, 4.0f, 10.0f);
     if (shaded) {
-        Graphic3d_MaterialAspect mat(Graphic3d_NameOfMaterial_Plaster);
+        Graphic3d_MaterialAspect mat(Graphic3d_NameOfMaterial_Plastered);
         mat.SetColor(col);
         mat.SetAmbientColor(col);
         mat.SetDiffuseColor(col);
