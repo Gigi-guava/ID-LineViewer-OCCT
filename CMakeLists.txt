@@ -8,6 +8,7 @@ find_package(OpenCASCADE REQUIRED)
 
 add_executable(ID_LineViewer_OCCT WIN32
     src/main.cpp
+    assets/app.rc
 )
 
 target_compile_options(ID_LineViewer_OCCT PRIVATE /utf-8)

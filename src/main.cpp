@@ -33,6 +33,8 @@ using std::min;
 } // namespace Gdiplus
 #include <gdiplus.h>
 
+#include "cat_sprite.h"
+
 // OpenCASCADE Core, Modeling, STEP & Visualization Headers
 #include <AIS_InteractiveContext.hxx>
 #include <AIS_Shape.hxx>
@@ -185,6 +187,8 @@ struct AppState {
     HWND hwndViewComp = nullptr;
 
     ULONG_PTR gdiplusToken = 0;
+    Gdiplus::Bitmap* catSprite = nullptr;
+    IStream* catSpriteStream = nullptr;
     float dpiScale = 1.0f;
     int panelWidth = 324;
 
@@ -201,6 +205,7 @@ struct AppState {
     std::wstring modelInfoText;
     std::chrono::steady_clock::time_point loadStartTime;
     std::atomic<double> loadProgress{0.0}; // 0.0 .. 1.0
+    uint32_t loadAnimTick = 0;
     std::mutex progressMutex;
     std::wstring loadingStageText;
 
@@ -353,6 +358,41 @@ static void ApplyThemedTitleBar(HWND hwnd) {
         fn(hwnd, kDwmwaBorderColor, &borderCol, sizeof(borderCol));
     }
     FreeLibrary(hDwm);
+}
+
+static void LoadEmbeddedCatSprite() {
+    HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, sizeof(kCatSpritePng));
+    if (!hMem) return;
+    void* dst = GlobalLock(hMem);
+    if (!dst) {
+        GlobalFree(hMem);
+        return;
+    }
+    memcpy(dst, kCatSpritePng, sizeof(kCatSpritePng));
+    GlobalUnlock(hMem);
+
+    IStream* stream = nullptr;
+    if (SUCCEEDED(CreateStreamOnHGlobal(hMem, TRUE, &stream)) && stream) {
+        Gdiplus::Bitmap* bmp = Gdiplus::Bitmap::FromStream(stream);
+        if (bmp && bmp->GetLastStatus() == Gdiplus::Ok) {
+            g_app.catSprite = bmp;
+            g_app.catSpriteStream = stream;
+            return;
+        }
+        delete bmp;
+        stream->Release();
+    } else {
+        GlobalFree(hMem);
+    }
+}
+
+static void FreeEmbeddedCatSprite() {
+    delete g_app.catSprite;
+    g_app.catSprite = nullptr;
+    if (g_app.catSpriteStream) {
+        g_app.catSpriteStream->Release();
+        g_app.catSpriteStream = nullptr;
+    }
 }
 
 static float QuerySystemDpiScale() {
@@ -1038,9 +1078,10 @@ static void LoadStepAsync(std::wstring wpath) {
 
     g_app.loadStartTime = std::chrono::steady_clock::now();
     g_app.loadProgress.store(0.02, std::memory_order_relaxed);
+    g_app.loadAnimTick = 0;
     SetLoadingStage(L"讀取 STEP");
-    SetStatusBadge(true, L"載入中 2%｜讀取 STEP (0.0s)", true);
-    SetTimer(g_app.hwndMain, TIMER_LOAD_TICK, 120, nullptr);
+    SetStatusBadge(true, L"載入中 · 讀取 STEP (0.0s)", true);
+    SetTimer(g_app.hwndMain, TIMER_LOAD_TICK, 90, nullptr);
 
     std::thread([wpath]() {
         auto t0 = std::chrono::steady_clock::now();
@@ -1402,10 +1443,11 @@ static void ComputePanelLayout(int w, int h) {
     const float cw = static_cast<float>(w) - pad * 2.0f;
     float y = Sf(10.0f);
 
-    // Brand header + Status/Progress pill
+    // Brand header + Status/Progress pill (expands smoothly for walking cat progress bar)
     y += Sf(28.0f);
-    L.statusPill = {pad, y, cw, Sf(28.0f)};
-    y += Sf(35.0f);
+    const float statusH = g_app.isLoading.load() ? Sf(48.0f) : Sf(28.0f);
+    L.statusPill = {pad, y, cw, statusH};
+    y += statusH + Sf(7.0f);
 
     // Primary import button + fit button + 4 view pills
     L.btnOpen = {pad, y, cw, Sf(36.0f)};
@@ -1634,43 +1676,124 @@ static void PaintSidebar(HWND hwnd, HDC hdc) {
         const float pad = Sf(16.0f);
         const float cPad = Sf(12.0f);
 
-        // 1. Brand header
+        // 1. Brand header with mini pixel cat badge
         Gdiplus::StringFormat sfLeft;
         sfLeft.SetAlignment(Gdiplus::StringAlignmentNear);
         sfLeft.SetLineAlignment(Gdiplus::StringAlignmentCenter);
         Gdiplus::StringFormat sfCenter;
         sfCenter.SetAlignment(Gdiplus::StringAlignmentCenter);
         sfCenter.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        Gdiplus::StringFormat sfRight;
+        sfRight.SetAlignment(Gdiplus::StringAlignmentFar);
+        sfRight.SetLineAlignment(Gdiplus::StringAlignmentCenter);
 
         Gdiplus::SolidBrush darkBr(kColDark);
         Gdiplus::SolidBrush whiteBr(kColWhite);
-        g.DrawString(L"ID LineViewer", -1, &fBrand, Gdiplus::RectF(pad, Sf(10.0f), Sf(160.0f), Sf(26.0f)), &sfLeft, &darkBr);
+        Gdiplus::SolidBrush orangeBr(kColOrange);
 
-        UiRect occtBadge = {pad + Sf(140.0f), Sf(14.0f), Sf(48.0f), Sf(19.0f)};
+        float titleX = pad;
+        if (g_app.catSprite) {
+            UiRect miniBg = {pad, Sf(11.0f), Sf(24.0f), Sf(24.0f)};
+            FillRoundRect(g, miniBg, Sf(7.0f), kColOrange);
+            g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+            g.DrawImage(g_app.catSprite, miniBg.x + Sf(2.0f), miniBg.y + Sf(2.0f), Sf(20.0f), Sf(20.0f));
+            titleX += Sf(30.0f);
+        }
+
+        g.DrawString(L"ID LineViewer", -1, &fBrand, Gdiplus::RectF(titleX, Sf(10.0f), Sf(148.0f), Sf(26.0f)), &sfLeft, &darkBr);
+
+        UiRect occtBadge = {titleX + Sf(134.0f), Sf(14.0f), Sf(46.0f), Sf(19.0f)};
         FillRoundRect(g, occtBadge, Sf(9.5f), kColOrange);
         g.DrawString(L"OCCT", -1, &fTag, Gdiplus::RectF(occtBadge.x, occtBadge.y, occtBadge.w, occtBadge.h), &sfCenter, &whiteBr);
 
-        // 2. Live Status / Real Progress Bar Pill
+        // 2. Live Status / Walking Pixel Cat Progress Bar
         if (g_app.isLoading.load()) {
-            // Smooth capsule progress bar: dark charcoal track + vibrant orange progress fill
-            Gdiplus::GraphicsPath pillPath;
-            AddRoundRect(pillPath, L.statusPill.x, L.statusPill.y, L.statusPill.w, L.statusPill.h, L.statusPill.h * 0.5f);
-            Gdiplus::SolidBrush trackBr(kColDark);
-            g.FillPath(&trackBr, &pillPath);
-
             double prog = std::clamp(g_app.loadProgress.load(std::memory_order_relaxed), 0.0, 1.0);
-            float fillW = static_cast<float>(L.statusPill.w * prog);
-            if (fillW > 1.0f) {
-                Gdiplus::GraphicsState st = g.Save();
-                g.SetClip(&pillPath);
-                Gdiplus::SolidBrush fillBr(kColOrange);
-                g.FillRectangle(&fillBr, L.statusPill.x, L.statusPill.y, fillW, L.statusPill.h);
-                g.Restore(st);
+            int pct = static_cast<int>(std::lround(prog * 100.0));
+
+            // Warm cream card with vibrant orange accent border
+            FillRoundRect(g, L.statusPill, Sf(13.0f), kColCardBg);
+            DrawRoundRectBorder(g, L.statusPill, Sf(13.0f), kColOrange, Sf(1.5f));
+
+            // Top row: stage label on left + bold orange percentage on right
+            g.DrawString(g_app.statusBadgeText.c_str(), -1, &fBadge,
+                         Gdiplus::RectF(L.statusPill.x + Sf(10.0f), L.statusPill.y + Sf(2.0f),
+                                        L.statusPill.w - Sf(58.0f), Sf(18.0f)),
+                         &sfLeft, &darkBr);
+
+            std::wstring pctStr = std::to_wstring(pct) + L"%";
+            g.DrawString(pctStr.c_str(), -1, &fBadge,
+                         Gdiplus::RectF(L.statusPill.x + L.statusPill.w - Sf(50.0f), L.statusPill.y + Sf(2.0f),
+                                        Sf(40.0f), Sf(18.0f)),
+                         &sfRight, &orangeBr);
+
+            // Bottom row: smooth progress track + marching voxel pixel cat!
+            const float trackX = L.statusPill.x + Sf(12.0f);
+            const float trackW = L.statusPill.w - Sf(24.0f);
+            const float trackY = L.statusPill.y + Sf(33.0f);
+            const float trackH = Sf(7.0f);
+            UiRect trackRc = {trackX, trackY, trackW, trackH};
+            FillRoundRect(g, trackRc, trackH * 0.5f, kColTrackBg);
+
+            const float fillW = std::max(trackH, static_cast<float>(trackW * prog));
+            UiRect fillRc = {trackX, trackY, fillW, trackH};
+            FillRoundRect(g, fillRc, trackH * 0.5f, kColOrange);
+
+            // Cute tiny cream paw-step dots trailing behind the walking cat
+            const float catCenterX = trackX + std::clamp(static_cast<float>(trackW * prog), Sf(10.0f), trackW - Sf(10.0f));
+            Gdiplus::SolidBrush pawTrailBr(Gdiplus::Color(210, 255, 251, 245));
+            for (float px = trackX + Sf(6.0f); px < catCenterX - Sf(12.0f); px += Sf(12.0f)) {
+                g.FillEllipse(&pawTrailBr, px - Sf(1.5f), trackY + Sf(2.0f), Sf(3.0f), Sf(3.0f));
             }
 
-            g.DrawString(g_app.statusBadgeText.c_str(), -1, &fBadge,
-                         Gdiplus::RectF(L.statusPill.x + Sf(8.0f), L.statusPill.y, L.statusPill.w - Sf(16.0f), L.statusPill.h),
-                         &sfCenter, &whiteBr);
+            // Animated walking voxel cat right at the leading edge of progress!
+            const double phase = static_cast<double>(g_app.loadAnimTick) * 0.85;
+            const float walkSin = static_cast<float>(std::sin(phase));
+            const float bounceY = -std::fabs(walkSin) * Sf(2.6f);
+            const float tiltDeg = walkSin * 6.5f;
+            const float legSwing = walkSin * Sf(3.2f);
+            const float footBaseY = trackY + Sf(3.0f);
+
+            // Draw two tiny alternating white+charcoal voxel legs underneath the cat
+            Gdiplus::Pen legPen(kColDark, Sf(1.4f));
+            auto drawLeg = [&](float lx, float liftY) {
+                UiRect legRc = {lx - Sf(2.2f), footBaseY - Sf(5.0f) - liftY, Sf(4.4f), Sf(5.5f)};
+                FillRoundRect(g, legRc, Sf(1.5f), kColWhite);
+                DrawRoundRectBorder(g, legRc, Sf(1.5f), kColDark, Sf(1.3f));
+            };
+            float liftA = std::max(0.0f, walkSin) * Sf(2.2f);
+            float liftB = std::max(0.0f, -walkSin) * Sf(2.2f);
+            drawLeg(catCenterX - Sf(4.5f) - legSwing * 0.6f, liftA);
+            drawLeg(catCenterX + Sf(3.5f) + legSwing * 0.6f, liftB);
+
+            // Cute little animated pixel tail behind the cat
+            {
+                float tailWag = walkSin * Sf(2.5f);
+                Gdiplus::Pen tailOutline(kColDark, Sf(3.4f));
+                tailOutline.SetStartCap(Gdiplus::LineCapRound);
+                tailOutline.SetEndCap(Gdiplus::LineCapRound);
+                Gdiplus::Pen tailInner(kColWhite, Sf(1.5f));
+                tailInner.SetStartCap(Gdiplus::LineCapRound);
+                tailInner.SetEndCap(Gdiplus::LineCapRound);
+                float tx1 = catCenterX - Sf(8.0f);
+                float ty1 = footBaseY - Sf(6.0f) + bounceY * 0.5f;
+                float tx2 = tx1 - Sf(5.5f);
+                float ty2 = ty1 - Sf(4.5f) + tailWag;
+                g.DrawLine(&tailOutline, tx1, ty1, tx2, ty2);
+                g.DrawLine(&tailInner, tx1, ty1, tx2, ty2);
+            }
+
+            // Draw the exact chosen pixel cat head bobbing & tilting as it walks!
+            if (g_app.catSprite) {
+                const float catSz = Sf(22.0f);
+                const float headCy = footBaseY - Sf(12.5f) + bounceY;
+                Gdiplus::GraphicsState st = g.Save();
+                g.TranslateTransform(catCenterX, headCy);
+                g.RotateTransform(tiltDeg);
+                g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+                g.DrawImage(g_app.catSprite, -catSz * 0.5f, -catSz * 0.5f, catSz, catSz);
+                g.Restore(st);
+            }
         } else {
             FillRoundRect(g, L.statusPill, L.statusPill.h * 0.5f, g_app.statusBusy ? kColOrange : kColDark);
             float dotD = Sf(8.0f);
@@ -2090,17 +2213,16 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                     KillTimer(hwnd, TIMER_LOAD_TICK);
                     return 0;
                 }
+                ++g_app.loadAnimTick;
                 double sec = std::chrono::duration<double>(
                     std::chrono::steady_clock::now() - g_app.loadStartTime).count();
-                int pct = static_cast<int>(std::lround(
-                    std::clamp(g_app.loadProgress.load(std::memory_order_relaxed), 0.0, 1.0) * 100.0));
                 std::wstring stage;
                 {
                     std::lock_guard<std::mutex> lock(g_app.progressMutex);
                     stage = g_app.loadingStageText;
                 }
                 std::wostringstream oss;
-                oss << L"載入中 " << pct << L"%｜" << stage << L" ("
+                oss << L"載入中 · " << stage << L" ("
                     << std::fixed << std::setprecision(1) << sec << L"s)";
                 SetStatusBadge(true, oss.str(), false);
                 if (g_app.hwndPanel) InvalidateRect(g_app.hwndPanel, nullptr, FALSE);
@@ -2165,16 +2287,27 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
 
     Gdiplus::GdiplusStartupInput gdipIn;
     Gdiplus::GdiplusStartup(&g_app.gdiplusToken, &gdipIn, nullptr);
+    LoadEmbeddedCatSprite();
 
     g_app.dpiScale = QuerySystemDpiScale();
     g_app.panelWidth = Si(324.0f);
 
-    WNDCLASSW wcMain = {};
+    HICON hIconBig = static_cast<HICON>(LoadImageW(
+        hInstance, MAKEINTRESOURCEW(101), IMAGE_ICON,
+        GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR));
+    HICON hIconSmall = static_cast<HICON>(LoadImageW(
+        hInstance, MAKEINTRESOURCEW(101), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
+
+    WNDCLASSEXW wcMain = {};
+    wcMain.cbSize = sizeof(WNDCLASSEXW);
     wcMain.lpfnWndProc = MainWndProc;
     wcMain.hInstance = hInstance;
     wcMain.lpszClassName = L"IDLineViewerMain";
     wcMain.hCursor = LoadCursor(nullptr, IDC_ARROW);
-    RegisterClassW(&wcMain);
+    wcMain.hIcon = hIconBig;
+    wcMain.hIconSm = hIconSmall;
+    RegisterClassExW(&wcMain);
 
     WNDCLASSW wcPanel = {};
     wcPanel.lpfnWndProc = PanelWndProc;
@@ -2286,6 +2419,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         DispatchMessageW(&msg);
     }
 
+    FreeEmbeddedCatSprite();
     if (g_app.gdiplusToken) {
         Gdiplus::GdiplusShutdown(g_app.gdiplusToken);
     }
