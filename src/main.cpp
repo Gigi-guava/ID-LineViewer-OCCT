@@ -335,6 +335,26 @@ static void EnablePerMonitorDpiAwareness() {
     }
 }
 
+static void ApplyThemedTitleBar(HWND hwnd) {
+    HMODULE hDwm = LoadLibraryW(L"dwmapi.dll");
+    if (!hDwm) return;
+    using DwmSetAttrFn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+    auto fn = reinterpret_cast<DwmSetAttrFn>(GetProcAddress(hDwm, "DwmSetWindowAttribute"));
+    if (fn) {
+        // Windows 11 native title bar theming: warm cream #FAF3E8 caption + charcoal #1C1916 text
+        constexpr DWORD kDwmwaBorderColor  = 34;
+        constexpr DWORD kDwmwaCaptionColor = 35;
+        constexpr DWORD kDwmwaTextColor    = 36;
+        COLORREF captionCol = RGB(250, 243, 232);
+        COLORREF textCol    = RGB(28, 25, 22);
+        COLORREF borderCol  = RGB(230, 212, 192);
+        fn(hwnd, kDwmwaCaptionColor, &captionCol, sizeof(captionCol));
+        fn(hwnd, kDwmwaTextColor, &textCol, sizeof(textCol));
+        fn(hwnd, kDwmwaBorderColor, &borderCol, sizeof(borderCol));
+    }
+    FreeLibrary(hDwm);
+}
+
 static float QuerySystemDpiScale() {
     HDC hdc = GetDC(nullptr);
     int dpiX = hdc ? GetDeviceCaps(hdc, LOGPIXELSX) : 96;
@@ -2188,6 +2208,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         CW_USEDEFAULT, CW_USEDEFAULT, winW, winH,
         nullptr, nullptr, hInstance, nullptr);
 
+    ApplyThemedTitleBar(g_app.hwndMain);
     DragAcceptFiles(g_app.hwndMain, TRUE);
 
     RECT rc;
