@@ -1589,17 +1589,6 @@ static bool CopyBGRAtoClipboardForPPT(HWND owner, int width, int height, const u
 //   Pass 2: GLSL 16-bit Depth + View Normal + Exact Object Mask (0x MSAA, SetImmediateUpdate=false!)
 // -----------------------------------------------------------------------------
 
-static void SetColoredShapeLineWidthInstant(float glLineW) {
-    if (g_app.coloredShape.IsNull()) return;
-    Handle(Prs3d_Drawer) d = g_app.coloredShape->Attributes();
-    if (d.IsNull()) return;
-    if (!d->FaceBoundaryAspect().IsNull()) d->FaceBoundaryAspect()->SetWidth(glLineW);
-    if (!d->WireAspect().IsNull()) d->WireAspect()->SetWidth(glLineW);
-    if (!d->FreeBoundaryAspect().IsNull()) d->FreeBoundaryAspect()->SetWidth(glLineW);
-    if (!d->UnFreeBoundaryAspect().IsNull()) d->UnFreeBoundaryAspect()->SetWidth(glLineW);
-    g_app.coloredShape->SynchronizeAspects();
-}
-
 static bool CaptureBeautyAndDepthNormal(
     int w, int h,
     float renderScale,
@@ -1621,19 +1610,26 @@ static bool CaptureBeautyAndDepthNormal(
     auto& rParams = g_app.view->ChangeRenderingParams();
     int prevMsaa = rParams.NbMsaaSamples;
     float prevFeather = rParams.LineFeather;
+    unsigned int prevRes = rParams.Resolution;
 
-    const float baseLineW = std::max(0.85f, g_app.innerWidth);
+    const bool colorOrShade = (g_app.showStepColors || g_app.enableShading);
     const float scaledScale = std::max(1.0f, renderScale);
 
-    // Pass 1: Beauty Pass (4x MSAA + OCCT GPU-feathered wide lines scaled to target resolution)
+    // Pass 1: Beauty Pass (4x MSAA)
+    // In Color/Shading mode, scale OCCT Resolution so GPU wide-line shader scales B-Rep edges natively.
+    // In Pure-White mode, keep crisp 1-render-px seeds so 2x2 SSAA smooth EDT controls exact 0..5px width!
     g_app.view->SetBackgroundColor(whiteBg);
     rParams.NbMsaaSamples = 4;
-    rParams.LineFeather = 1.25f * scaledScale;
-    SetColoredShapeLineWidthInstant(baseLineW * scaledScale);
+    if (colorOrShade) {
+        rParams.Resolution = std::max(72u, static_cast<unsigned int>(std::lround(static_cast<float>(prevRes) * scaledScale)));
+        rParams.LineFeather = 1.25f * scaledScale;
+    } else {
+        rParams.LineFeather = 1.25f;
+    }
 
     Image_PixMap colorImg;
     if (!colorImg.InitZero(Image_Format_RGB, static_cast<size_t>(w), static_cast<size_t>(h))) {
-        SetColoredShapeLineWidthInstant(baseLineW);
+        rParams.Resolution = prevRes;
         rParams.LineFeather = prevFeather;
         rParams.NbMsaaSamples = prevMsaa;
         g_app.view->SetImmediateUpdate(prevImm);
@@ -1648,7 +1644,7 @@ static bool CaptureBeautyAndDepthNormal(
     optsColor.ToAdjustAspect = true;
 
     bool okBeauty = g_app.view->ToPixMap(colorImg, optsColor);
-    SetColoredShapeLineWidthInstant(baseLineW);
+    rParams.Resolution = prevRes;
     rParams.LineFeather = prevFeather;
 
     if (!okBeauty) {
@@ -2055,9 +2051,11 @@ static void RecompositeFromCache(const std::wstring& doneLabel = L"") {
         g_app.cachedIntSilComputed = true;
     }
 
-    // Only compute inner EDT lazily if user drags inner slider wider than the native GPU capture
+    // In pure-white mode, GPU captures crisp 1-render-px B-Rep edge seeds; smooth 2x SSAA EDT
+    // renders exact 0.0..5.0 px strokes cleanly without ever snapping back!
+    const float targetInnerPx = g_app.innerWidth * ssF;
     if (!g_app.cachedUsedColorOrShade &&
-        g_app.innerWidth > g_app.cachedCapturedInnerW + 0.12f &&
+        targetInnerPx > 1.05f &&
         g_app.cachedInnerDist.empty()) {
         ComputeInnerLinesEDT(rw, rh, g_app.cachedInnerInk, g_app.cachedInnerDist);
     }
@@ -2072,8 +2070,8 @@ static void RecompositeFromCache(const std::wstring& doneLabel = L"") {
             g_app.cachedObjMask,
             g_app.cachedOuterDist, g_app.cachedOuterNearest, g_app.cachedOuterWeight,
             g_app.enableInternalSil, g_app.cachedIntSilDist,
-            g_app.outerWidth * ssF, g_app.innerWidth * ssF,
-            g_app.cachedCapturedInnerW * ssF,
+            g_app.outerWidth * ssF, targetInnerPx,
+            1.0f,
             false, hiBGRA);
         DownsampleBGRA2x(g_app.compWidth, g_app.compHeight, hiBGRA, g_app.compBGRA);
     } else {
@@ -2086,7 +2084,7 @@ static void RecompositeFromCache(const std::wstring& doneLabel = L"") {
             g_app.cachedOuterDist, g_app.cachedOuterNearest, g_app.cachedOuterWeight,
             g_app.enableInternalSil, g_app.cachedIntSilDist,
             g_app.outerWidth, g_app.innerWidth,
-            g_app.cachedCapturedInnerW,
+            1.0f,
             false, g_app.compBGRA);
     }
 
@@ -2168,7 +2166,7 @@ static void UpdateCompositeView() {
     g_app.cachedRenderW = rw;
     g_app.cachedRenderH = rh;
     g_app.cachedSS = ss;
-    g_app.cachedCapturedInnerW = std::max(0.85f, g_app.innerWidth);
+    g_app.cachedCapturedInnerW = 1.0f;
     g_app.cachedUsedColorOrShade = (g_app.showStepColors || g_app.enableShading);
     g_app.cachedOuterDist.clear();
     g_app.cachedOuterWeightValid = false;
@@ -2244,7 +2242,7 @@ static void ApplyShapeAppearance(bool recomputeGeometry, bool updateComposite) {
         const Quantity_Color& baseSurfCol = g_app.enableShading ? clayWhite : whiteCol;
 
         const bool colorOrShade = (g_app.showStepColors || g_app.enableShading);
-        const float glLineW = std::max(0.85f, g_app.innerWidth);
+        const float glLineW = colorOrShade ? std::max(0.5f, g_app.innerWidth) : 1.0f;
         const bool drawBRepEdges = (!colorOrShade) || (g_app.innerWidth > 0.05f);
 
         Handle(Prs3d_Drawer) drawer = g_app.coloredShape->Attributes();
@@ -3303,7 +3301,6 @@ static void SaveScreenshotDialog() {
     bool okSave = false;
     std::wstring expErr;
     bool safeOk = SafeInvoke([&]() {
-        const float nativeInnerW = std::max(0.85f, g_app.innerWidth);
         okCap = CaptureBeautyAndDepthNormal(
             expW, expH, scale, expBeauty, expInnerInk, expObjMask, expDepth, expNormZ, expHasDepth);
         if (!okCap) return;
@@ -3316,6 +3313,9 @@ static void SaveScreenshotDialog() {
         if (g_app.enableInternalSil) {
             ComputeInternalSilhouettesEDT(expW, expH, expObjMask, expDepth, expNormZ, expHasDepth, expIntSilDist, expIntSilNearest);
         }
+        if (!useColorOrShade && g_app.innerWidth * scale > 1.05f) {
+            ComputeInnerLinesEDT(expW, expH, expInnerInk, expInnerDist);
+        }
 
         std::vector<uint8_t> expBGRA;
         CompositeLineArtBGRA(
@@ -3326,7 +3326,7 @@ static void SaveScreenshotDialog() {
             expOuterDist, expOuterNearest, expOuterWeight,
             g_app.enableInternalSil, expIntSilDist,
             g_app.outerWidth * scale, g_app.innerWidth * scale,
-            nativeInnerW * scale,
+            1.0f,
             g_app.transparentExport, expBGRA);
 
         okSave = SaveBGRAtoPNG(filename, expW, expH, expBGRA.data());
@@ -3392,6 +3392,9 @@ static void CopyCurrentViewToClipboard() {
                 return;
             }
             const float ssF = static_cast<float>(std::max(1, g_app.cachedSS));
+            if (!g_app.cachedUsedColorOrShade && g_app.innerWidth * ssF > 1.05f && g_app.cachedInnerDist.empty()) {
+                ComputeInnerLinesEDT(g_app.cachedRenderW, g_app.cachedRenderH, g_app.cachedInnerInk, g_app.cachedInnerDist);
+            }
             std::vector<uint8_t> hiBGRA, cleanBGRA;
             CompositeLineArtBGRA(
                 g_app.cachedRenderW, g_app.cachedRenderH,
@@ -3402,7 +3405,7 @@ static void CopyCurrentViewToClipboard() {
                 g_app.cachedOuterDist, g_app.cachedOuterNearest, g_app.cachedOuterWeight,
                 g_app.enableInternalSil, g_app.cachedIntSilDist,
                 g_app.outerWidth * ssF, g_app.innerWidth * ssF,
-                g_app.cachedCapturedInnerW * ssF,
+                1.0f,
                 g_app.transparentExport, hiBGRA);
             if (g_app.cachedSS == 2 && g_app.cachedRenderW == copyW * 2 && g_app.cachedRenderH == copyH * 2) {
                 DownsampleBGRA2x(copyW, copyH, hiBGRA, cleanBGRA);
@@ -3413,14 +3416,16 @@ static void CopyCurrentViewToClipboard() {
             return;
         }
 
-        // Fast path 2: 2x high-res copy can directly reuse the cached 2x buffers if already rendered at 2x!
+        // Fast path 2: 2x high-res copy directly reuses the cached 2x buffers!
         if (g_app.highResExport && g_app.hasComposite && g_app.cachedSS == 2 &&
             !g_app.cachedBeautyRGB.empty() && !g_app.cachedObjMask.empty() &&
-            g_app.cachedRenderW > 0 && g_app.cachedRenderH > 0 &&
-            std::fabs(g_app.innerWidth - g_app.cachedCapturedInnerW) < 0.08f)
+            g_app.cachedRenderW > 0 && g_app.cachedRenderH > 0)
         {
             copyW = g_app.cachedRenderW;
             copyH = g_app.cachedRenderH;
+            if (!g_app.cachedUsedColorOrShade && g_app.innerWidth * 2.0f > 1.05f && g_app.cachedInnerDist.empty()) {
+                ComputeInnerLinesEDT(copyW, copyH, g_app.cachedInnerInk, g_app.cachedInnerDist);
+            }
             std::vector<uint8_t> hiBGRA;
             CompositeLineArtBGRA(
                 copyW, copyH,
@@ -3431,7 +3436,7 @@ static void CopyCurrentViewToClipboard() {
                 g_app.cachedOuterDist, g_app.cachedOuterNearest, g_app.cachedOuterWeight,
                 g_app.enableInternalSil, g_app.cachedIntSilDist,
                 g_app.outerWidth * 2.0f, g_app.innerWidth * 2.0f,
-                g_app.cachedCapturedInnerW * 2.0f,
+                1.0f,
                 g_app.transparentExport, hiBGRA);
             okCopy = CopyBGRAtoClipboardForPPT(g_app.hwndMain, copyW, copyH, hiBGRA.data());
             return;
@@ -3446,7 +3451,6 @@ static void CopyCurrentViewToClipboard() {
         copyH = static_cast<int>(std::lround(baseH * scale));
 
         const bool useColorOrShade = (g_app.showStepColors || g_app.enableShading);
-        const float nativeInnerW = std::max(0.85f, g_app.innerWidth);
         std::vector<uint8_t> expBeauty, expObjMask, expBGRA;
         std::vector<float> expInnerInk, expDepth, expNormZ;
         bool expHasDepth = false;
@@ -3464,6 +3468,9 @@ static void CopyCurrentViewToClipboard() {
         if (g_app.enableInternalSil) {
             ComputeInternalSilhouettesEDT(copyW, copyH, expObjMask, expDepth, expNormZ, expHasDepth, expIntSilDist, expIntSilNearest);
         }
+        if (!useColorOrShade && g_app.innerWidth * scale > 1.05f) {
+            ComputeInnerLinesEDT(copyW, copyH, expInnerInk, expInnerDist);
+        }
 
         CompositeLineArtBGRA(
             copyW, copyH,
@@ -3473,7 +3480,7 @@ static void CopyCurrentViewToClipboard() {
             expOuterDist, expOuterNearest, expOuterWeight,
             g_app.enableInternalSil, expIntSilDist,
             g_app.outerWidth * scale, g_app.innerWidth * scale,
-            nativeInnerW * scale,
+            1.0f,
             g_app.transparentExport, expBGRA);
 
         okCopy = CopyBGRAtoClipboardForPPT(g_app.hwndMain, copyW, copyH, expBGRA.data());
@@ -3994,6 +4001,11 @@ static void PaintSidebar(HWND hwnd, HDC hdc) {
         Gdiplus::StringFormat sfLeft;
         sfLeft.SetAlignment(Gdiplus::StringAlignmentNear);
         sfLeft.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        Gdiplus::StringFormat sfStatus;
+        sfStatus.SetAlignment(Gdiplus::StringAlignmentNear);
+        sfStatus.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        sfStatus.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+        sfStatus.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
         Gdiplus::StringFormat sfCenter;
         sfCenter.SetAlignment(Gdiplus::StringAlignmentCenter);
         sfCenter.SetLineAlignment(Gdiplus::StringAlignmentCenter);
@@ -4034,11 +4046,11 @@ static void PaintSidebar(HWND hwnd, HDC hdc) {
             FillRoundRect(g, L.statusPill, Sf(13.0f), kColCardBg);
             DrawRoundRectBorder(g, L.statusPill, Sf(13.0f), kColOrange, Sf(1.5f));
 
-            // Top row (y+3 .. y+20): clean Chinese stage text + right-aligned bold orange %
+            // Top row (y+3 .. y+20): clean single-line Chinese stage text + right-aligned bold orange %
             g.DrawString(g_app.statusBadgeText.c_str(), -1, &fBadge,
                          Gdiplus::RectF(L.statusPill.x + Sf(10.0f), L.statusPill.y + Sf(3.0f),
                                         L.statusPill.w - Sf(56.0f), Sf(17.0f)),
-                         &sfLeft, &darkBr);
+                         &sfStatus, &darkBr);
 
             std::wstring pctStr = std::to_wstring(pct) + L"%";
             g.DrawString(pctStr.c_str(), -1, &fBadge,
@@ -4073,8 +4085,8 @@ static void PaintSidebar(HWND hwnd, HDC hdc) {
             Gdiplus::SolidBrush dotBr(g_app.statusBusy ? kColWhite : kColOrange);
             g.FillEllipse(&dotBr, L.statusPill.x + Sf(11.0f), L.statusPill.y + (L.statusPill.h - dotD) * 0.5f, dotD, dotD);
             g.DrawString(g_app.statusBadgeText.c_str(), -1, &fBadge,
-                         Gdiplus::RectF(L.statusPill.x + Sf(25.0f), L.statusPill.y, L.statusPill.w - Sf(32.0f), L.statusPill.h),
-                         &sfLeft, &whiteBr);
+                         Gdiplus::RectF(L.statusPill.x + Sf(25.0f), L.statusPill.y, L.statusPill.w - Sf(36.0f), L.statusPill.h),
+                         &sfStatus, &whiteBr);
         }
 
         // 3. Primary Open STEP Button (View controls live in the top toolbar)
@@ -4191,12 +4203,7 @@ static void UpdateSliderFromMouseX(UiItemId sliderId, float mx, bool isRelease =
                 g_app.innerWidth = newVal;
             }
             if (!g_app.cachedUsedColorOrShade) {
-                if (isRelease && g_app.innerWidth > 0.05f &&
-                    std::fabs(std::max(0.85f, g_app.innerWidth) - g_app.cachedCapturedInnerW) > 0.05f) {
-                    UpdateCompositeView();
-                    SetStatusBadge(false, L"已套用｜內線 " + FormatFloat1(g_app.innerWidth) + L" px", true);
-                    RepaintPanelNow();
-                } else if (changed || isRelease) {
+                if (changed || isRelease) {
                     RecompositeFromCache(L"已套用｜內線 " + FormatFloat1(g_app.innerWidth) + L" px");
                     RepaintPanelNow();
                 }
@@ -5051,10 +5058,9 @@ static void HandleViewportPartLeftClick(int x, int y) {
         if (g_app.selectedParts.empty()) {
             oss << L"已取消選取零件";
         } else if (g_app.selectedParts.size() == 1) {
-            oss << L"已定位零件：" << g_app.parts[static_cast<size_t>(g_app.selectedParts[0])].name
-                << L"（按住 Ctrl 可多選）";
+            oss << L"已選取：" << g_app.parts[static_cast<size_t>(g_app.selectedParts[0])].name;
         } else {
-            oss << L"已多選 " << g_app.selectedParts.size() << L" 個零件（可一鍵隱藏或獨顯）";
+            oss << L"已多選 " << g_app.selectedParts.size() << L" 個零件";
         }
         SetStatusBadge(false, oss.str(), true);
 
@@ -5578,8 +5584,7 @@ static LRESULT CALLBACK PartsPanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
                     if (g_app.selectedParts.empty()) {
                         oss << L"已取消選取零件";
                     } else if (g_app.selectedParts.size() == 1) {
-                        oss << L"已選取零件：" << g_app.parts[static_cast<size_t>(g_app.selectedParts[0])].name
-                            << L"（按住 Ctrl 可多選）";
+                        oss << L"已選取：" << g_app.parts[static_cast<size_t>(g_app.selectedParts[0])].name;
                     } else {
                         oss << L"已多選 " << g_app.selectedParts.size() << L" 個零件";
                     }
