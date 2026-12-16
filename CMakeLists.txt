@@ -10,6 +10,8 @@ add_executable(ID_LineViewer_OCCT WIN32
     src/main.cpp
 )
 
+target_compile_options(ID_LineViewer_OCCT PRIVATE /utf-8)
+
 target_include_directories(ID_LineViewer_OCCT PRIVATE
     ${OpenCASCADE_INCLUDE_DIR}
 )
