@@ -73,9 +73,18 @@ using std::min;
 #include <Prs3d_ShadingAspect.hxx>
 #include <Quantity_Color.hxx>
 #include <STEPCAFControl_Reader.hxx>
+#include <STEPConstruct.hxx>
+#include <STEPConstruct_RenderingProperties.hxx>
+#include <STEPConstruct_Styles.hxx>
 #include <STEPControl_Reader.hxx>
 #include <SelectMgr_ViewerSelector.hxx>
 #include <Standard_Failure.hxx>
+#include <StepGeom_GeometricRepresentationItem.hxx>
+#include <StepRepr_RepresentationItem.hxx>
+#include <StepShape_TopologicalRepresentationItem.hxx>
+#include <StepVisual_Colour.hxx>
+#include <StepVisual_StyledItem.hxx>
+#include <StepVisual_StyledItemTarget.hxx>
 #include <NCollection_Sequence.hxx>
 #include <TCollection_AsciiString.hxx>
 #include <TDF_Label.hxx>
@@ -85,6 +94,8 @@ using std::min;
 #include <TopoDS.hxx>
 #include <TopoDS_Compound.hxx>
 #include <TopoDS_Edge.hxx>
+#include <TopoDS_Iterator.hxx>
+#include <Transfer_TransientProcess.hxx>
 #include <V3d_AmbientLight.hxx>
 #include <V3d_DirectionalLight.hxx>
 #include <V3d_ImageDumpOptions.hxx>
@@ -96,6 +107,9 @@ using std::min;
 #include <XCAFDoc_ColorType.hxx>
 #include <XCAFDoc_DocumentTool.hxx>
 #include <XCAFDoc_ShapeTool.hxx>
+#include <XSControl_TransferReader.hxx>
+#include <XSControl_WorkSession.hxx>
+#include <unordered_map>
 #include <gp_Ax1.hxx>
 #include <gp_Ax2.hxx>
 #include <gp_Dir.hxx>
@@ -887,12 +901,12 @@ static void ComputeOuterStyleWeights(
     }
 }
 
-// Compute Internal Part-Overlap & Curved Grazing Silhouettes (fixes disappearing curved edges!)
+// Compute Internal Part-Overlap Silhouettes ONLY (strict 4-axis depth jump + gap bridge + de-speckle -> ZERO dots!)
 static void ComputeInternalSilhouettesEDT(
     int w, int h,
     const std::vector<uint8_t>& objMask,
     const std::vector<float>& depth01,
-    const std::vector<float>& normalZ,
+    const std::vector<float>& /*normalZ*/,
     bool hasValidDepth,
     std::vector<float>& outDist,
     std::vector<int>& outNearest)
@@ -912,56 +926,97 @@ static void ComputeInternalSilhouettesEDT(
         }
     }
     const float zRange = std::max(zMax - zMin, 1e-4f);
-    const float jumpThresh = zRange * 0.016f;
-    const float slopeBias = zRange * 0.0035f;
-    const float grazingDepthDiff = zRange * 0.0055f;
+    const float jumpThresh = zRange * 0.022f;
+    const float slopeBias = zRange * 0.0050f;
 
-    bool anySeed = false;
-    for (int y = 1; y < h - 2; ++y) {
+    std::vector<uint8_t> raw(total, 0);
+    auto testAxis = [&](int x, int y, int dx, int dy) {
+        const size_t i0 = static_cast<size_t>(y - dy) * w + (x - dx);
+        const size_t i1 = static_cast<size_t>(y) * w + x;
+        const size_t i2 = static_cast<size_t>(y + dy) * w + (x + dx);
+        const size_t i3 = static_cast<size_t>(y + 2 * dy) * w + (x + 2 * dx);
+        if (!objMask[i0] || !objMask[i1] || !objMask[i2] || !objMask[i3]) return;
+
+        const float d0 = std::fabs(depth01[i1] - depth01[i0]);
+        const float d1 = depth01[i2] - depth01[i1];
+        const float d2 = std::fabs(depth01[i3] - depth01[i2]);
+        const float jump = std::fabs(d1);
+        const float slope = std::max(d0, d2);
+        if (jump > jumpThresh && jump > slope * 4.5f + slopeBias) {
+            raw[(d1 > 0.0f) ? i1 : i2] = 1;
+        }
+    };
+
+    for (int y = 2; y < h - 2; ++y) {
+        for (int x = 2; x < w - 2; ++x) {
+            if (!objMask[static_cast<size_t>(y) * w + x]) continue;
+            testAxis(x, y, 1, 0);   // horizontal
+            testAxis(x, y, 0, 1);   // vertical
+            testAxis(x, y, 1, 1);   // diagonal SE
+            testAxis(x, y, 1, -1);  // diagonal NE
+        }
+    }
+
+    // Pass 1: Bridge tiny 1px straight/diagonal gaps along genuine overlap contours
+    std::vector<uint8_t> bridged = raw;
+    for (int y = 1; y < h - 1; ++y) {
         const size_t row = static_cast<size_t>(y) * w;
-        for (int x = 1; x < w - 2; ++x) {
+        for (int x = 1; x < w - 1; ++x) {
             const size_t idx = row + x;
-            if (!objMask[idx]) continue;
+            if (raw[idx] || !objMask[idx]) continue;
+            bool lr = raw[idx - 1] && raw[idx + 1];
+            bool ud = raw[idx - w] && raw[idx + w];
+            bool d1 = raw[idx - w - 1] && raw[idx + w + 1];
+            bool d2 = raw[idx - w + 1] && raw[idx + w - 1];
+            if (lr || ud || d1 || d2) {
+                bridged[idx] = 1;
+            }
+        }
+    }
 
-            // 1. Horizontal 2nd-order depth discontinuity (part overlapping part!)
-            if (objMask[idx - 1] && objMask[idx + 1] && objMask[idx + 2]) {
-                float d0 = std::fabs(depth01[idx] - depth01[idx - 1]);
-                float d1 = depth01[idx + 1] - depth01[idx];
-                float d2 = std::fabs(depth01[idx + 2] - depth01[idx + 1]);
-                float jump = std::fabs(d1);
-                float slope = std::max(d0, d2);
-                if (jump > jumpThresh && jump > slope * 3.8f + slopeBias) {
-                    size_t frontIdx = (d1 > 0.0f) ? idx : (idx + 1);
-                    outDist[frontIdx] = 0.0f;
-                    anySeed = true;
+    // Pass 2: Connected-component de-speckle — keep ONLY real continuous contours (>= 8 connected pixels)
+    std::vector<uint8_t> visited(total, 0);
+    std::vector<int> comp;
+    std::vector<int> queue;
+    comp.reserve(256);
+    queue.reserve(256);
+    bool anySeed = false;
+
+    for (int y = 1; y < h - 1; ++y) {
+        for (int x = 1; x < w - 1; ++x) {
+            const int startIdx = y * w + x;
+            if (!bridged[static_cast<size_t>(startIdx)] || visited[static_cast<size_t>(startIdx)]) continue;
+
+            comp.clear();
+            queue.clear();
+            visited[static_cast<size_t>(startIdx)] = 1;
+            queue.push_back(startIdx);
+
+            for (size_t head = 0; head < queue.size(); ++head) {
+                int cur = queue[head];
+                comp.push_back(cur);
+                int cx = cur % w;
+                int cy = cur / w;
+                for (int dy = -1; dy <= 1; ++dy) {
+                    int ny = cy + dy;
+                    if (ny <= 0 || ny >= h - 1) continue;
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        if (dx == 0 && dy == 0) continue;
+                        int nx = cx + dx;
+                        if (nx <= 0 || nx >= w - 1) continue;
+                        int ni = ny * w + nx;
+                        if (bridged[static_cast<size_t>(ni)] && !visited[static_cast<size_t>(ni)]) {
+                            visited[static_cast<size_t>(ni)] = 1;
+                            queue.push_back(ni);
+                        }
+                    }
                 }
             }
 
-            // 2. Vertical 2nd-order depth discontinuity
-            if (objMask[idx - w] && objMask[idx + w] && objMask[idx + 2 * w]) {
-                float d0 = std::fabs(depth01[idx] - depth01[idx - w]);
-                float d1 = depth01[idx + w] - depth01[idx];
-                float d2 = std::fabs(depth01[idx + 2 * w] - depth01[idx + w]);
-                float jump = std::fabs(d1);
-                float slope = std::max(d0, d2);
-                if (jump > jumpThresh && jump > slope * 3.8f + slopeBias) {
-                    size_t frontIdx = (d1 > 0.0f) ? idx : (idx + w);
-                    outDist[frontIdx] = 0.0f;
-                    anySeed = true;
-                }
-            }
-
-            // 3. Smooth curved grazing rim overlapping a recessed surface behind it (e.g. rounded head/speaker rim)
-            if (normalZ.size() == total && normalZ[idx] < 0.16f) {
-                float zCur = depth01[idx];
-                bool nearStep =
-                    (objMask[idx - 1] && (depth01[idx - 1] - zCur) > grazingDepthDiff) ||
-                    (objMask[idx + 1] && (depth01[idx + 1] - zCur) > grazingDepthDiff) ||
-                    (objMask[idx - w] && (depth01[idx - w] - zCur) > grazingDepthDiff) ||
-                    (objMask[idx + w] && (depth01[idx + w] - zCur) > grazingDepthDiff);
-                if (nearStep) {
-                    outDist[idx] = 0.0f;
-                    anySeed = true;
+            if (comp.size() >= 8) {
+                anySeed = true;
+                for (int p : comp) {
+                    outDist[static_cast<size_t>(p)] = 0.0f;
                 }
             }
         }
@@ -1801,6 +1856,97 @@ static void PostFailMessage(const std::wstring& errText) {
     }
 }
 
+// Lightweight zero-XCAF STEP color extractor directly from STEPControl_Reader's WorkSession
+// (works on 400MB+ Creo AP214/AP242 assemblies without building a multi-GB TDocStd_Document!)
+static void ExtractStylesFromWorkSession(
+    const Handle(XSControl_WorkSession)& ws,
+    const TopoDS_Shape& rootShape,
+    std::vector<ShapeColorPair>& outColors)
+{
+    if (ws.IsNull() || rootShape.IsNull()) return;
+    Handle(XSControl_TransferReader) tr = ws->TransferReader();
+    if (tr.IsNull()) return;
+    Handle(Transfer_TransientProcess) tp = tr->TransientProcess();
+    if (tp.IsNull()) return;
+
+    STEPConstruct_Styles styles(ws);
+    if (!styles.LoadStyles()) return;
+
+    std::unordered_map<const TopoDS_TShape*, Quantity_Color> tshapeColors;
+    tshapeColors.reserve(1024);
+
+    auto collectStyle = [&](const Handle(StepVisual_StyledItem)& st) {
+        if (st.IsNull()) return;
+        Handle(StepVisual_Colour) surfCol, boundCol, curvCol;
+        STEPConstruct_RenderingProperties rProps;
+        bool isComp = false;
+        if (!styles.GetColors(st, surfCol, boundCol, curvCol, rProps, isComp)) return;
+
+        Handle(StepVisual_Colour) chosen = !surfCol.IsNull() ? surfCol : (!boundCol.IsNull() ? boundCol : curvCol);
+        if (chosen.IsNull()) return;
+
+        Quantity_Color qCol;
+        if (!STEPConstruct_Styles::DecodeColor(chosen, qCol)) return;
+
+        Handle(StepRepr_RepresentationItem) item = st->Item();
+        if (item.IsNull()) {
+            StepVisual_StyledItemTarget target = st->ItemAP242();
+            Handle(StepGeom_GeometricRepresentationItem) gItem = target.GeometricRepresentationItem();
+            if (!gItem.IsNull()) {
+                item = gItem;
+            } else {
+                Handle(StepShape_TopologicalRepresentationItem) tItem = target.TopologicalRepresentationItem();
+                if (!tItem.IsNull()) item = tItem;
+            }
+        }
+        if (item.IsNull()) return;
+
+        TopoDS_Shape s = STEPConstruct::FindShape(tp, item);
+        if (!s.IsNull() && !s.TShape().IsNull()) {
+            tshapeColors[s.TShape().get()] = qCol;
+        }
+    };
+
+    const int nRoot = styles.NbRootStyles();
+    for (int i = 1; i <= nRoot; ++i) {
+        collectStyle(styles.RootStyle(i));
+    }
+    const int nLeaf = styles.NbStyles();
+    for (int i = 1; i <= nLeaf; ++i) {
+        collectStyle(styles.Style(i));
+    }
+
+    if (tshapeColors.empty()) return;
+
+    // Iterative walk over located sub-shapes so every assembly instance gets its STEP color
+    constexpr size_t kMaxColorEntries = 8000;
+    constexpr size_t kMaxVisited = 400000;
+    std::vector<TopoDS_Shape> stack;
+    stack.reserve(512);
+    stack.push_back(rootShape);
+    size_t visited = 0;
+
+    while (!stack.empty() && visited < kMaxVisited && outColors.size() < kMaxColorEntries) {
+        TopoDS_Shape cur = stack.back();
+        stack.pop_back();
+        ++visited;
+        if (cur.IsNull() || cur.TShape().IsNull()) continue;
+
+        auto it = tshapeColors.find(cur.TShape().get());
+        if (it != tshapeColors.end()) {
+            outColors.emplace_back(cur, it->second);
+        }
+
+        TopAbs_ShapeEnum stype = cur.ShapeType();
+        if (stype == TopAbs_COMPOUND || stype == TopAbs_COMPSOLID ||
+            stype == TopAbs_SOLID || stype == TopAbs_SHELL) {
+            for (TopoDS_Iterator subIt(cur, Standard_True, Standard_True); subIt.More(); subIt.Next()) {
+                stack.push_back(subIt.Value());
+            }
+        }
+    }
+}
+
 static void RunStepImportWorker(const std::wstring& wpath) {
     auto t0 = std::chrono::steady_clock::now();
     std::filesystem::path fsPath(wpath);
@@ -1816,112 +1962,151 @@ static void RunStepImportWorker(const std::wstring& wpath) {
     std::vector<ShapeColorPair> extractedColors;
     std::wstring stageErr;
 
+    // Helper: direct proven low-RAM STEPControl_Reader + zero-XCAF style extractor
+    auto runDirectStepLoad = [&](double pStart, double pMid, double pEnd) -> bool {
+        bool okRead = false;
+        bool openErr = false;
+        IFSelect_ReturnStatus rStat = IFSelect_RetFail;
+        std::wstring localErr;
+
+        bool safeOk = SafeInvoke([&]() {
+            std::ifstream rawFile(fsPath, std::ios::binary);
+            if (!rawFile.is_open()) {
+                openErr = true;
+                return;
+            }
+            CountingFileBuf countBuf(rawFile, totalBytes, g_app.loadProgress, pStart, pMid);
+            std::istream countingStream(&countBuf);
+
+            STEPControl_Reader reader;
+            rStat = reader.ReadStream(utf8Name.c_str(), countingStream);
+            rawFile.close();
+            if (rStat != IFSelect_RetDone) return;
+            okRead = true;
+
+            g_app.loadProgress.store(pMid, std::memory_order_relaxed);
+            SetLoadingStage(L"轉換幾何");
+            Handle(AppProgressIndicator) piTransfer = new AppProgressIndicator(g_app.loadProgress, pMid, pEnd - 0.04);
+            reader.TransferRoots(piTransfer->Start());
+            shape = reader.OneShape();
+
+            // Extract original STEP colors directly from WorkSession (zero XCAF doc overhead!)
+            if (!shape.IsNull()) {
+                SetLoadingStage(L"擷取模型色彩");
+                SafeInvoke([&]() {
+                    ExtractStylesFromWorkSession(reader.WS(), shape, extractedColors);
+                });
+            }
+        }, &localErr);
+
+        if (openErr) {
+            stageErr = L"無法開啟檔案（請確認檔案存在且未被其他程式鎖定）：\n" + wpath;
+            return false;
+        }
+        if (!okRead) {
+            if (!safeOk && !localErr.empty()) {
+                stageErr = L"讀取 STEP 時發生例外（已安全攔截）：\n" + localErr;
+            } else {
+                stageErr = L"STEP 解析失敗 [" + StatusToString(rStat) + L"]：\n" + fileName;
+            }
+            return false;
+        }
+        if (!localErr.empty() && stageErr.empty()) stageErr = localErr;
+        return !shape.IsNull();
+    };
+
     // -------------------------------------------------------------------------
-    // Stage 1 + 2 (2% -> 72%) inside tight scope so STEP reader + XCAF doc
-    // (multiple GBs on huge assemblies) are completely freed BEFORE meshing!
+    // Stage 1 + 2 (2% -> 72%) inside tight scope so STEP reader & doc are 100%
+    // freed BEFORE BRepMesh_IncrementalMesh starts!
+    //   - Large assemblies (> 60 MB, e.g. 400MB Creo asm): go STRAIGHT to direct
+    //     low-RAM STEPControl_Reader + STEPConstruct_Styles (fast, reliable, half RAM!)
+    //   - Normal parts/assemblies (<= 60 MB): use STEPCAFControl_Reader with
+    //     unconditional fallback to direct STEPControl_Reader if shape is empty!
     // -------------------------------------------------------------------------
-    {
+    if (fileMB > 60.0) {
+        if (!runDirectStepLoad(0.02, 0.40, 0.72) && shape.IsNull()) {
+            g_app.isLoading = false;
+            PostFailMessage(stageErr.empty()
+                ? (L"此 STEP 檔未包含可顯示的 3D 幾何實體：\n" + fileName)
+                : stageErr);
+            return;
+        }
+    } else {
         bool parsedOk = false;
         IFSelect_ReturnStatus readStatus = IFSelect_RetFail;
         bool openFailed = false;
+        std::wstring xcafErr;
 
-        bool stepSafe = SafeInvoke([&]() {
-            std::ifstream rawFile(fsPath, std::ios::binary);
-            if (!rawFile.is_open()) {
-                openFailed = true;
-                return;
-            }
-
-            CountingFileBuf countBuf(rawFile, totalBytes, g_app.loadProgress, 0.02, 0.40);
-            std::istream countingStream(&countBuf);
-
-            STEPCAFControl_Reader cafReader;
-            // ONLY enable color mode; disable heavy unused XCAF modes (volume/centroid props,
-            // GD&T, materials, layers, metadata, names) to cut RAM by 60%+ and avoid crashes!
-            cafReader.SetColorMode(true);
-            cafReader.SetNameMode(false);
-            cafReader.SetLayerMode(false);
-            cafReader.SetPropsMode(false);
-            cafReader.SetMetaMode(false);
-            cafReader.SetProductMetaMode(false);
-            cafReader.SetSHUOMode(false);
-            cafReader.SetGDTMode(false);
-            cafReader.SetMatMode(false);
-            cafReader.SetViewMode(false);
-
-            readStatus = cafReader.ReadStream(utf8Name.c_str(), countingStream);
-            rawFile.close();
-            if (readStatus != IFSelect_RetDone) {
-                return;
-            }
-            parsedOk = true;
-
-            // Stage 2 (40% -> 72%): Transfer into a thread-local TDocStd_Document (zero global leaks!)
-            g_app.loadProgress.store(0.40, std::memory_order_relaxed);
-            SetLoadingStage(L"轉換幾何與顏色");
-
-            std::wstring xcafErr;
-            bool xcafSafe = SafeInvoke([&]() {
-                Handle(TDocStd_Document) doc = new TDocStd_Document("MDTV-XCAF");
-                XCAFDoc_DocumentTool::Set(doc->Main());
-                Handle(AppProgressIndicator) piTransfer = new AppProgressIndicator(g_app.loadProgress, 0.40, 0.68);
-                bool okXcaf = cafReader.Transfer(doc, piTransfer->Start());
-                if (okXcaf) {
-                    SetLoadingStage(L"擷取模型色彩");
-                    ExtractXCAFShapesAndColors(doc, shape, extractedColors);
+        {
+            bool stepSafe = SafeInvoke([&]() {
+                std::ifstream rawFile(fsPath, std::ios::binary);
+                if (!rawFile.is_open()) {
+                    openFailed = true;
+                    return;
                 }
-            }, &xcafErr);
 
-            if (!xcafSafe || shape.IsNull()) {
-                // Seamless fallback to plain B-Rep geometry inside the already-loaded reader
-                extractedColors.clear();
-                SetLoadingStage(L"轉換幾何結構");
+                CountingFileBuf countBuf(rawFile, totalBytes, g_app.loadProgress, 0.02, 0.40);
+                std::istream countingStream(&countBuf);
+
+                STEPCAFControl_Reader cafReader;
+                cafReader.SetColorMode(true);
+                cafReader.SetNameMode(false);
+                cafReader.SetLayerMode(false);
+                cafReader.SetPropsMode(false);
+                cafReader.SetMetaMode(false);
+                cafReader.SetProductMetaMode(false);
+                cafReader.SetSHUOMode(false);
+                cafReader.SetGDTMode(false);
+                cafReader.SetMatMode(false);
+                cafReader.SetViewMode(false);
+
+                readStatus = cafReader.ReadStream(utf8Name.c_str(), countingStream);
+                rawFile.close();
+                if (readStatus != IFSelect_RetDone) return;
+                parsedOk = true;
+
+                g_app.loadProgress.store(0.40, std::memory_order_relaxed);
+                SetLoadingStage(L"轉換幾何與顏色");
+
                 SafeInvoke([&]() {
-                    TopoDS_Shape existing = cafReader.Reader().OneShape();
-                    if (!existing.IsNull()) {
-                        shape = existing;
-                    } else {
-                        Handle(AppProgressIndicator) piFb = new AppProgressIndicator(g_app.loadProgress, 0.55, 0.72);
-                        cafReader.ChangeReader().TransferRoots(piFb->Start());
-                        shape = cafReader.Reader().OneShape();
+                    Handle(TDocStd_Document) doc = new TDocStd_Document("MDTV-XCAF");
+                    XCAFDoc_DocumentTool::Set(doc->Main());
+                    Handle(AppProgressIndicator) piTransfer = new AppProgressIndicator(g_app.loadProgress, 0.40, 0.68);
+                    bool okXcaf = cafReader.Transfer(doc, piTransfer->Start());
+                    if (okXcaf) {
+                        SetLoadingStage(L"擷取模型色彩");
+                        ExtractXCAFShapesAndColors(doc, shape, extractedColors);
                     }
-                });
-            }
-        }, &stageErr);
+                }, &xcafErr);
+            }, &stageErr);
 
-        if (openFailed) {
-            g_app.isLoading = false;
-            PostFailMessage(L"無法開啟檔案（請確認檔案存在且未被其他程式鎖定）：\n" + wpath);
-            return;
-        }
-        if (parsedOk && !stepSafe) {
-            // If cafReader threw mid-transfer, attempt clean plain STEPControl_Reader fallback!
+            if (openFailed) {
+                g_app.isLoading = false;
+                PostFailMessage(L"無法開啟檔案（請確認檔案存在且未被其他程式鎖定）：\n" + wpath);
+                return;
+            }
+            if (!parsedOk) {
+                g_app.isLoading = false;
+                if (!stepSafe && !stageErr.empty()) {
+                    PostFailMessage(L"讀取 STEP 時發生例外（已安全攔截）：\n" + stageErr);
+                } else {
+                    PostFailMessage(L"STEP 解析失敗 [" + StatusToString(readStatus) + L"]：\n" + fileName);
+                }
+                return;
+            }
+        } // <-- cafReader freed before any fallback!
+
+        // Unconditional clean fallback if XCAF yielded an empty shape for any reason
+        if (shape.IsNull()) {
             extractedColors.clear();
-            shape.Nullify();
             SetLoadingStage(L"安全模式讀取");
             g_app.loadProgress.store(0.25, std::memory_order_relaxed);
-            SafeInvoke([&]() {
-                std::ifstream fbFile(fsPath, std::ios::binary);
-                if (!fbFile.is_open()) return;
-                CountingFileBuf fbBuf(fbFile, totalBytes, g_app.loadProgress, 0.25, 0.50);
-                std::istream fbStream(&fbBuf);
-                STEPControl_Reader plainReader;
-                if (plainReader.ReadStream(utf8Name.c_str(), fbStream) == IFSelect_RetDone) {
-                    Handle(AppProgressIndicator) piFb = new AppProgressIndicator(g_app.loadProgress, 0.50, 0.72);
-                    plainReader.TransferRoots(piFb->Start());
-                    shape = plainReader.OneShape();
-                }
-            }, &stageErr);
-        } else if (!parsedOk) {
-            g_app.isLoading = false;
-            if (!stepSafe && !stageErr.empty()) {
-                PostFailMessage(L"讀取 STEP 時發生例外（已安全攔截）：\n" + stageErr);
-            } else {
-                PostFailMessage(L"STEP 解析失敗 [" + StatusToString(readStatus) + L"]：\n" + fileName);
+            runDirectStepLoad(0.25, 0.50, 0.72);
+            if (shape.IsNull() && !xcafErr.empty() && stageErr.empty()) {
+                stageErr = xcafErr;
             }
-            return;
         }
-    } // <-- cafReader & TDocStd_Document are 100% freed here BEFORE meshing!
+    }
 
     if (shape.IsNull()) {
         g_app.isLoading = false;
