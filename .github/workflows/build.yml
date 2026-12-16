@@ -7,15 +7,21 @@ on:
 jobs:
   build:
     runs-on: windows-latest
+    env:
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\vcpkg_cache
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
+      - name: Create cache directory
+        shell: pwsh
+        run: New-Item -ItemType Directory -Force -Path "$env:VCPKG_DEFAULT_BINARY_CACHE"
+
       - name: Cache vcpkg binaries
         uses: actions/cache@v4
         with:
-          path: ${{ env.LOCALAPPDATA }}\vcpkg\archives
-          key: vcpkg-occt-${{ hashFiles('vcpkg.json') }}
+          path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
+          key: vcpkg-occt-v2-${{ hashFiles('vcpkg.json') }}
 
       - name: Configure CMake with vcpkg
         shell: pwsh
