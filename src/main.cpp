@@ -1335,8 +1335,8 @@ static void HandleMiddleDown(int x, int y) {
 
 static void FinishNavInteraction() {
     if (g_app.navMode == NavMode::None) return;
-    ReleaseCapture();
     g_app.navMode = NavMode::None;
+    ReleaseCapture();
     if (!g_app.view.IsNull()) {
         g_app.view->ZFitAll(1.5);
     }
@@ -1378,55 +1378,55 @@ static void DrawRoundRectBorder(Gdiplus::Graphics& g, const UiRect& rc, float r,
 
 static void ComputePanelLayout(int w, int h) {
     auto& L = g_app.layout;
-    const float pad = Sf(16.0f);
+    const float pad = Sf(15.0f);
     const float cw = static_cast<float>(w) - pad * 2.0f;
-    float y = Sf(12.0f);
+    float y = Sf(10.0f);
 
     // Brand header + Status/Progress pill
-    y += Sf(30.0f);
-    L.statusPill = {pad, y, cw, Sf(30.0f)};
-    y += Sf(39.0f);
+    y += Sf(28.0f);
+    L.statusPill = {pad, y, cw, Sf(28.0f)};
+    y += Sf(35.0f);
 
     // Primary import button + fit button + 4 view pills
-    L.btnOpen = {pad, y, cw, Sf(38.0f)};
-    y += Sf(44.0f);
+    L.btnOpen = {pad, y, cw, Sf(36.0f)};
+    y += Sf(42.0f);
 
-    L.btnFit = {pad, y, cw, Sf(32.0f)};
-    y += Sf(38.0f);
+    L.btnFit = {pad, y, cw, Sf(30.0f)};
+    y += Sf(36.0f);
 
     const float gap = Sf(6.0f);
     const float vw = (cw - gap * 3.0f) / 4.0f;
-    L.btnIso   = {pad + (vw + gap) * 0.0f, y, vw, Sf(28.0f)};
-    L.btnFront = {pad + (vw + gap) * 1.0f, y, vw, Sf(28.0f)};
-    L.btnRight = {pad + (vw + gap) * 2.0f, y, vw, Sf(28.0f)};
-    L.btnTop   = {pad + (vw + gap) * 3.0f, y, vw, Sf(28.0f)};
-    y += Sf(37.0f);
+    L.btnIso   = {pad + (vw + gap) * 0.0f, y, vw, Sf(27.0f)};
+    L.btnFront = {pad + (vw + gap) * 1.0f, y, vw, Sf(27.0f)};
+    L.btnRight = {pad + (vw + gap) * 2.0f, y, vw, Sf(27.0f)};
+    L.btnTop   = {pad + (vw + gap) * 3.0f, y, vw, Sf(27.0f)};
+    y += Sf(35.0f);
 
     // Card 01: Line Weights
     const float cPad = Sf(12.0f);
-    L.cardWeights = {pad, y, cw, Sf(134.0f)};
-    L.sliderOuterHit   = {pad + cPad, y + Sf(50.0f), cw - cPad * 2.0f, Sf(24.0f)};
-    L.sliderOuterTrack = {pad + cPad + Sf(8.0f), y + Sf(59.0f), cw - cPad * 2.0f - Sf(16.0f), Sf(6.0f)};
-    L.sliderInnerHit   = {pad + cPad, y + Sf(102.0f), cw - cPad * 2.0f, Sf(24.0f)};
-    L.sliderInnerTrack = {pad + cPad + Sf(8.0f), y + Sf(111.0f), cw - cPad * 2.0f - Sf(16.0f), Sf(6.0f)};
-    y += L.cardWeights.h + Sf(9.0f);
+    L.cardWeights = {pad, y, cw, Sf(130.0f)};
+    L.sliderOuterHit   = {pad + cPad, y + Sf(48.0f), cw - cPad * 2.0f, Sf(24.0f)};
+    L.sliderOuterTrack = {pad + cPad + Sf(8.0f), y + Sf(57.0f), cw - cPad * 2.0f - Sf(16.0f), Sf(6.0f)};
+    L.sliderInnerHit   = {pad + cPad, y + Sf(98.0f), cw - cPad * 2.0f, Sf(24.0f)};
+    L.sliderInnerTrack = {pad + cPad + Sf(8.0f), y + Sf(107.0f), cw - cPad * 2.0f - Sf(16.0f), Sf(6.0f)};
+    y += L.cardWeights.h + Sf(8.0f);
 
     // Card 02: Display Options
-    L.cardDisplay = {pad, y, cw, Sf(114.0f)};
-    L.toggleInnerHoles  = {pad + cPad, y + Sf(30.0f), cw - cPad * 2.0f, Sf(24.0f)};
-    L.toggleHideTangent = {pad + cPad, y + Sf(57.0f), cw - cPad * 2.0f, Sf(24.0f)};
-    L.togglePerspective = {pad + cPad, y + Sf(84.0f), cw - cPad * 2.0f, Sf(24.0f)};
-    y += L.cardDisplay.h + Sf(9.0f);
+    L.cardDisplay = {pad, y, cw, Sf(110.0f)};
+    L.toggleInnerHoles  = {pad + cPad, y + Sf(28.0f), cw - cPad * 2.0f, Sf(24.0f)};
+    L.toggleHideTangent = {pad + cPad, y + Sf(54.0f), cw - cPad * 2.0f, Sf(24.0f)};
+    L.togglePerspective = {pad + cPad, y + Sf(80.0f), cw - cPad * 2.0f, Sf(24.0f)};
+    y += L.cardDisplay.h + Sf(8.0f);
 
     // Card 03: Export Options & Primary Export CTA
-    L.cardExport = {pad, y, cw, Sf(134.0f)};
-    L.toggleTransparent = {pad + cPad, y + Sf(30.0f), cw - cPad * 2.0f, Sf(24.0f)};
-    L.toggleHighRes     = {pad + cPad, y + Sf(57.0f), cw - cPad * 2.0f, Sf(24.0f)};
-    L.btnExport         = {pad + cPad, y + Sf(86.0f), cw - cPad * 2.0f, Sf(38.0f)};
-    y += L.cardExport.h + Sf(9.0f);
+    L.cardExport = {pad, y, cw, Sf(128.0f)};
+    L.toggleTransparent = {pad + cPad, y + Sf(28.0f), cw - cPad * 2.0f, Sf(24.0f)};
+    L.toggleHighRes     = {pad + cPad, y + Sf(54.0f), cw - cPad * 2.0f, Sf(24.0f)};
+    L.btnExport         = {pad + cPad, y + Sf(82.0f), cw - cPad * 2.0f, Sf(36.0f)};
+    y += L.cardExport.h + Sf(8.0f);
 
     // Footer Info Card
-    float remH = std::max(Sf(86.0f), static_cast<float>(h) - y - Sf(12.0f));
+    float remH = std::max(Sf(76.0f), static_cast<float>(h) - y - Sf(10.0f));
     L.cardInfo = {pad, y, cw, remH};
 }
 
@@ -1692,14 +1692,14 @@ static void PaintSidebar(HWND hwnd, HDC hdc) {
 
         DrawCustomSlider(
             g, L.sliderOuterTrack,
-            L.cardWeights.x + cPad, L.cardWeights.y + Sf(31.0f), L.cardWeights.w - cPad * 2.0f,
+            L.cardWeights.x + cPad, L.cardWeights.y + Sf(29.0f), L.cardWeights.w - cPad * 2.0f,
             L"最外圍輪廓 (Outer)", g_app.outerWidth, 0.0f, 12.0f,
             g_app.hoverItem == UiItemId::SliderOuter || g_app.draggingSlider == UiItemId::SliderOuter,
             fLabel, fBadge);
 
         DrawCustomSlider(
             g, L.sliderInnerTrack,
-            L.cardWeights.x + cPad, L.cardWeights.y + Sf(83.0f), L.cardWeights.w - cPad * 2.0f,
+            L.cardWeights.x + cPad, L.cardWeights.y + Sf(79.0f), L.cardWeights.w - cPad * 2.0f,
             L"內部特徵線 (Inner)", g_app.innerWidth, 0.0f, 5.0f,
             g_app.hoverItem == UiItemId::SliderInner || g_app.draggingSlider == UiItemId::SliderInner,
             fLabel, fBadge);
@@ -1892,17 +1892,17 @@ static LRESULT CALLBACK PanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         }
         case WM_LBUTTONUP: {
             if (g_app.draggingSlider != UiItemId::None) {
-                ReleaseCapture();
                 g_app.draggingSlider = UiItemId::None;
+                ReleaseCapture();
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
             if (g_app.pressedItem != UiItemId::None) {
-                ReleaseCapture();
                 float mx = static_cast<float>(GET_X_LPARAM(lParam));
                 float my = static_cast<float>(GET_Y_LPARAM(lParam));
                 UiItemId clicked = g_app.pressedItem;
                 g_app.pressedItem = UiItemId::None;
+                ReleaseCapture();
                 InvalidateRect(hwnd, nullptr, FALSE);
                 if (HitTestPanel(mx, my) == clicked) {
                     ExecutePanelClick(clicked);
