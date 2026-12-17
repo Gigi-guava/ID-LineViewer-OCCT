@@ -46,6 +46,7 @@ using std::min;
 #include <AIS_InteractiveContext.hxx>
 #include <AIS_Shape.hxx>
 #include <Aspect_DisplayConnection.hxx>
+#include <Aspect_GradientFillMethod.hxx>
 #include <Aspect_PolygonOffsetMode.hxx>
 #include <BRepAlgoAPI_Cut.hxx>
 #include <BRepAlgoAPI_Fuse.hxx>
@@ -240,6 +241,36 @@ enum class OuterLineStyle {
     Uniform     // Classic uniform engineering outline
 };
 
+enum class ViewportBgPreset : int {
+    White = 0,       // SolidWorks Plain White / 簡報去背與黑白線稿首選
+    StudioLight = 1, // Rhino / KeyShot 棚拍淺灰 — 白色模型最清晰
+    CreoBlue = 2,    // PTC Creo / Fusion 經典工程藍灰漸層
+    WarmPaper = 3,   // 工業設計暖灰畫紙 — 柔和護眼襯托白/銀機身
+    DarkSlate = 4    // Blender / Fusion 深灰工作區 — 高對比低疲勞
+};
+
+static constexpr int kViewportBgCount = 5;
+
+struct ViewportBgSpec {
+    const wchar_t* label;
+    uint8_t topR, topG, topB;
+    uint8_t botR, botG, botB;
+    bool isGradient;
+};
+
+static const ViewportBgSpec kViewportBgSpecs[kViewportBgCount] = {
+    {L"純白",     255, 255, 255, 255, 255, 255, false},
+    {L"淺灰棚拍", 206, 212, 220, 236, 240, 245, true},
+    {L"Creo 藍",  78,  114, 154, 178, 202, 226, true},
+    {L"暖灰紙",   218, 208, 195, 238, 232, 222, true},
+    {L"深灰護眼", 58,  65,  76,  86,  95,  108, true}
+};
+
+static const ViewportBgSpec& GetViewportBgSpec(ViewportBgPreset p) {
+    int idx = std::clamp(static_cast<int>(p), 0, kViewportBgCount - 1);
+    return kViewportBgSpecs[idx];
+}
+
 enum class NavMode {
     None = 0,
     Rotate,
@@ -350,6 +381,7 @@ struct AppSnapshot {
     OuterLineStyle outerStyle = OuterLineStyle::Hybrid;
     bool showStepColors = true;
     bool enableShading = true;
+    ViewportBgPreset bgPreset = ViewportBgPreset::White;
     std::wstring label;
 };
 
@@ -373,6 +405,7 @@ struct AppState {
     HWND hwndPartsPanel = nullptr;
     HWND hwndViewGL = nullptr;
     HWND hwndViewComp = nullptr;
+    HWND hwndBgBar = nullptr;
 
     ULONG_PTR gdiplusToken = 0;
     Gdiplus::Bitmap* catSprite = nullptr;
@@ -382,6 +415,10 @@ struct AppState {
     int panelWidth = 328;
     int topBarHeight = 46;
     int partsPanelWidth = 292;
+
+    // Floating top-left viewport background color switcher state
+    int bgBarHoverIdx = -1;
+    bool bgBarTracking = false;
 
     // Left sidebar UI state + inline numeric px editor
     PanelLayout layout;
@@ -459,6 +496,7 @@ struct AppState {
     OuterLineStyle outerStyle = OuterLineStyle::Hybrid;
     bool showStepColors = true;                     // Preserve original STEP colors by default
     bool enableShading = true;                      // Soft studio shading / clay look by default
+    ViewportBgPreset bgPreset = ViewportBgPreset::White;
     bool usePerspective = false;
     bool transparentExport = false;                 // Transparent canvas background (model body opaque)
     bool pureLineArtExport = false;                 // Pure transparent line-art (no background AND no model fill)
@@ -1289,6 +1327,11 @@ static void CompositeLineArtBGRA(
     const float intSilHalf = std::max(std::max(0.75f, innerWidthPx * 0.60f), outerWidthPx * 0.22f);
     const float aaFeather = 1.35f;
 
+    const ViewportBgSpec& bgSpec = GetViewportBgSpec(g_app.bgPreset);
+    const bool hasCustomBg = (!transparentBg && !pureLineArtTransparent && g_app.bgPreset != ViewportBgPreset::White);
+    const bool hasObjMask = (objMask.size() == total);
+    const float invHm1 = (h > 1) ? (1.0f / static_cast<float>(h - 1)) : 0.0f;
+
     for (size_t i = 0; i < total; ++i) {
         // 1. Variable-thickness perspective outer silhouette ink (smooth cubic anti-aliasing)
         float outInk = 0.0f;
@@ -1321,8 +1364,14 @@ static void CompositeLineArtBGRA(
         // 3. Base surface + native GPU anti-aliased B-Rep inner lines
         float baseR = kCanvasR, baseG = kCanvasG, baseB = kCanvasB;
         float lineInk = std::max(outInk, silInk);
+        const bool isInsideObj = hasObjMask ? (objMask[i] != 0) : true;
 
-        if (useBeautyColorOrShade && beautyRGB.size() == total * 3) {
+        if (hasCustomBg && !isInsideObj) {
+            const float ty = static_cast<float>(i / static_cast<size_t>(w)) * invHm1;
+            baseR = static_cast<float>(bgSpec.topR) + static_cast<float>(bgSpec.botR - bgSpec.topR) * ty;
+            baseG = static_cast<float>(bgSpec.topG) + static_cast<float>(bgSpec.botG - bgSpec.topG) * ty;
+            baseB = static_cast<float>(bgSpec.topB) + static_cast<float>(bgSpec.botB - bgSpec.topB) * ty;
+        } else if (useBeautyColorOrShade && beautyRGB.size() == total * 3) {
             baseR = static_cast<float>(beautyRGB[i * 3 + 0]);
             baseG = static_cast<float>(beautyRGB[i * 3 + 1]);
             baseB = static_cast<float>(beautyRGB[i * 3 + 2]);
@@ -1367,7 +1416,7 @@ static void CompositeLineArtBGRA(
             outBGRA[i * 4 + 2] = finalR;
             outBGRA[i * 4 + 3] = 255;
         } else {
-            bool inside = (objMask.size() == total) ? (objMask[i] != 0) : (lineInk > 0.0f);
+            bool inside = hasObjMask ? (objMask[i] != 0) : (lineInk > 0.0f);
             if (inside) {
                 outBGRA[i * 4 + 0] = finalB;
                 outBGRA[i * 4 + 1] = finalG;
@@ -1630,10 +1679,29 @@ struct ScopedHideHighlight {
     }
     ~ScopedHideHighlight() {
         if (wasShown && !g_app.context.IsNull() && !g_app.highlightShape.IsNull()) {
-            g_app.context->Display(g_app.highlightShape, AIS_Shaded, 0, Standard_False);
+            g_app.context->Display(g_app.highlightShape, AIS_Shaded, -1, Standard_False);
         }
     }
 };
+
+static void ApplyViewportBackground(bool redrawView = false) {
+    if (g_app.view.IsNull()) return;
+    SafeInvoke([&]() {
+        const ViewportBgSpec& sp = GetViewportBgSpec(g_app.bgPreset);
+        if (!sp.isGradient) {
+            Quantity_Color solidCol(sp.topR / 255.0, sp.topG / 255.0, sp.topB / 255.0, Quantity_TOC_sRGB);
+            g_app.view->SetBgGradientStyle(Aspect_GFM_NONE, Standard_False);
+            g_app.view->SetBackgroundColor(solidCol);
+        } else {
+            Quantity_Color topCol(sp.topR / 255.0, sp.topG / 255.0, sp.topB / 255.0, Quantity_TOC_sRGB);
+            Quantity_Color botCol(sp.botR / 255.0, sp.botG / 255.0, sp.botB / 255.0, Quantity_TOC_sRGB);
+            g_app.view->SetBgGradientColors(topCol, botCol, Aspect_GFM_VER, Standard_False);
+        }
+        if (redrawView) {
+            g_app.view->Redraw();
+        }
+    });
+}
 
 static bool CaptureBeautyAndDepthNormal(
     int w, int h,
@@ -1670,6 +1738,7 @@ static bool CaptureBeautyAndDepthNormal(
     // Setting buffersOpaqueAlpha=false clears background to alpha=0 while every rendered model pixel
     // (even pure-white curved faces on pure-white background!) writes alpha=255.
     g_app.graphicDriver->ChangeOptions().buffersOpaqueAlpha = false;
+    g_app.view->SetBgGradientStyle(Aspect_GFM_NONE, Standard_False);
     g_app.view->SetBackgroundColor(whiteBg);
     rParams.NbMsaaSamples = 4;
     rParams.Resolution = std::max(72u, static_cast<unsigned int>(std::lround(static_cast<float>(prevRes) * scaledScale)));
@@ -1677,6 +1746,7 @@ static bool CaptureBeautyAndDepthNormal(
 
     Image_PixMap colorImg;
     if (!colorImg.InitZero(Image_Format_RGBA, static_cast<size_t>(w), static_cast<size_t>(h))) {
+        ApplyViewportBackground(false);
         g_app.graphicDriver->ChangeOptions().buffersOpaqueAlpha = prevOpaqueAlpha;
         rParams.Resolution = prevRes;
         rParams.LineFeather = prevFeather;
@@ -1699,6 +1769,7 @@ static bool CaptureBeautyAndDepthNormal(
     rParams.LineFeather = prevFeather;
 
     if (!okBeauty) {
+        ApplyViewportBackground(false);
         rParams.NbMsaaSamples = prevMsaa;
         g_app.view->SetImmediateUpdate(prevImm);
         return false;
@@ -1849,8 +1920,8 @@ static bool CaptureBeautyAndDepthNormal(
         });
     }
 
-    // Restore clean white background, resolution, MSAA, alpha flag, and immediate-update state
-    g_app.view->SetBackgroundColor(whiteBg);
+    // Restore user-selected viewport background, resolution, MSAA, alpha flag, and immediate-update state
+    ApplyViewportBackground(false);
     g_app.graphicDriver->ChangeOptions().buffersOpaqueAlpha = prevOpaqueAlpha;
     rParams.Resolution = prevRes;
     rParams.LineFeather = prevFeather;
@@ -2325,6 +2396,10 @@ static void RecompositeFromCache(const std::wstring& doneLabel = L"") {
     if (g_app.hwndViewComp) {
         SetWindowPos(g_app.hwndViewComp, HWND_TOP, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+        if (g_app.hwndBgBar && IsWindowVisible(g_app.hwndBgBar)) {
+            SetWindowPos(g_app.hwndBgBar, HWND_TOP, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
         InvalidateRect(g_app.hwndViewComp, nullptr, FALSE);
         UpdateWindow(g_app.hwndViewComp);
     }
@@ -2886,6 +2961,7 @@ static AppSnapshot CaptureCurrentSnapshot(const std::wstring& label) {
     s.outerStyle = g_app.outerStyle;
     s.showStepColors = g_app.showStepColors;
     s.enableShading = g_app.enableShading;
+    s.bgPreset = g_app.bgPreset;
     s.label = label;
     return s;
 }
@@ -2898,6 +2974,7 @@ static bool SnapshotsEqual(const AppSnapshot& a, const AppSnapshot& b) {
     if (a.outerStyle != b.outerStyle) return false;
     if (a.showStepColors != b.showStepColors) return false;
     if (a.enableShading != b.enableShading) return false;
+    if (a.bgPreset != b.bgPreset) return false;
     return true;
 }
 
@@ -2946,6 +3023,7 @@ static void RestoreHistorySnapshot(const AppSnapshot& target, const std::wstring
         }
 
         const bool modeChanged = (g_app.lineArtMode != target.lineArtMode);
+        const bool bgChanged = (g_app.bgPreset != target.bgPreset);
         const bool appChanged =
             (g_app.showStepColors != target.showStepColors) ||
             (g_app.enableShading != target.enableShading) ||
@@ -2958,6 +3036,12 @@ static void RestoreHistorySnapshot(const AppSnapshot& target, const std::wstring
         g_app.outerStyle = target.outerStyle;
         g_app.showStepColors = target.showStepColors;
         g_app.enableShading = target.enableShading;
+        g_app.bgPreset = target.bgPreset;
+
+        if (bgChanged) {
+            ApplyViewportBackground(false);
+            if (g_app.hwndBgBar) InvalidateRect(g_app.hwndBgBar, nullptr, FALSE);
+        }
 
         // Camera angle & selection stay completely untouched on Undo/Redo!
         if (visChanged && appChanged) {
@@ -3017,6 +3101,25 @@ static void SetLineArtMode(bool enableLineArt, bool recordHistory = true) {
                    true);
     if (recordHistory) {
         PushHistorySnapshot(enableLineArt ? L"切換線稿模式" : L"切換純瀏覽模式");
+    }
+}
+
+static void SetViewportBgPreset(ViewportBgPreset preset, bool recordHistory = true) {
+    if (g_app.bgPreset == preset) return;
+    g_app.bgPreset = preset;
+    const ViewportBgSpec& sp = GetViewportBgSpec(preset);
+    ApplyViewportBackground(!g_app.lineArtMode);
+    if (g_app.hwndBgBar) {
+        InvalidateRect(g_app.hwndBgBar, nullptr, FALSE);
+        UpdateWindow(g_app.hwndBgBar);
+    }
+    if (g_app.lineArtMode) {
+        RecompositeFromCache(std::wstring(L"背景｜") + sp.label);
+    } else {
+        SetStatusBadge(false, std::wstring(L"背景｜") + sp.label, true);
+    }
+    if (recordHistory) {
+        PushHistorySnapshot(std::wstring(L"切換背景：") + sp.label);
     }
 }
 
@@ -4410,9 +4513,11 @@ static void SaveScreenshotDialog() {
         oss << L"已匯出 (" << expW << L"×" << expH << L")";
         SetStatusBadge(false, oss.str(), true);
 
-        const wchar_t* modeDesc = doPureLineArt
-                                      ? L"純線稿無底色（僅保留黑線）"
-                                      : (g_app.transparentExport ? L"去背透明底" : L"純白底");
+        std::wstring modeDesc = doPureLineArt
+                                    ? L"純線稿無底色（僅保留黑線）"
+                                    : (g_app.transparentExport
+                                           ? L"去背透明底"
+                                           : (std::wstring(L"背景（") + GetViewportBgSpec(g_app.bgPreset).label + L"）"));
         std::wostringstream msg;
         msg << L"解析度：" << expW << L" × " << expH << L"（高解析）"
             << L"\n格式：" << modeDesc
@@ -6319,6 +6424,169 @@ static LRESULT CALLBACK ViewGLWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
+static UiRect GetBgBarSwatchRect(int idx, int barH) {
+    const float sz = Sf(18.0f);
+    const float gap = Sf(7.0f);
+    const float startX = Sf(44.0f);
+    const float sy = (static_cast<float>(barH) - sz) * 0.5f;
+    return {startX + static_cast<float>(idx) * (sz + gap), sy, sz, sz};
+}
+
+static int HitTestBgBarSwatch(float mx, float my, int barH) {
+    const float pad = Sf(3.0f);
+    for (int i = 0; i < kViewportBgCount; ++i) {
+        UiRect r = GetBgBarSwatchRect(i, barH);
+        if (mx >= r.x - pad && mx <= r.x + r.w + pad &&
+            my >= r.y - pad && my <= r.y + r.h + pad) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void PaintBgBar(HWND hwnd, HDC hdc) {
+    RECT rc;
+    GetClientRect(hwnd, &rc);
+    const int w = std::max(1, static_cast<int>(rc.right - rc.left));
+    const int h = std::max(1, static_cast<int>(rc.bottom - rc.top));
+
+    HDC memDC = CreateCompatibleDC(hdc);
+    HBITMAP memBmp = CreateCompatibleBitmap(hdc, w, h);
+    HBITMAP oldBmp = static_cast<HBITMAP>(SelectObject(memDC, memBmp));
+
+    {
+        Gdiplus::Graphics g(memDC);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+
+        // Rounded warm-cream floating pill matching app theme
+        UiRect fullRc = {0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h)};
+        FillRoundRect(g, fullRc, static_cast<float>(h) * 0.5f, kColCardBg);
+        UiRect borderRc = {0.75f, 0.75f, static_cast<float>(w) - 1.5f, static_cast<float>(h) - 1.5f};
+        DrawRoundRectBorder(g, borderRc, (static_cast<float>(h) - 1.5f) * 0.5f, kColCardBorder, Sf(1.3f));
+
+        Gdiplus::FontFamily ff(L"Microsoft JhengHei");
+        Gdiplus::Font fLbl(&ff, Sf(11.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font fVal(&ff, Sf(11.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+
+        Gdiplus::StringFormat sfL;
+        sfL.SetAlignment(Gdiplus::StringAlignmentNear);
+        sfL.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+
+        Gdiplus::SolidBrush secBr(kColSection);
+        g.DrawString(L"背景", -1, &fLbl,
+                     Gdiplus::RectF(Sf(12.0f), 0.0f, Sf(32.0f), static_cast<float>(h)),
+                     &sfL, &secBr);
+
+        const int activeIdx = static_cast<int>(g_app.bgPreset);
+        for (int i = 0; i < kViewportBgCount; ++i) {
+            const ViewportBgSpec& sp = kViewportBgSpecs[i];
+            const UiRect r = GetBgBarSwatchRect(i, h);
+            const bool isAct = (i == activeIdx);
+            const bool isHov = (i == g_app.bgBarHoverIdx);
+
+            // Outer selection / hover halo ring
+            if (isAct || isHov) {
+                Gdiplus::Pen ringPen(isAct ? kColOrange : Gdiplus::Color(185, 242, 92, 25),
+                                     isAct ? Sf(2.1f) : Sf(1.5f));
+                const float pad = Sf(2.2f);
+                g.DrawEllipse(&ringPen, r.x - pad, r.y - pad, r.w + pad * 2.0f, r.h + pad * 2.0f);
+            }
+
+            // Fill swatch circle with its true top->bottom gradient
+            Gdiplus::LinearGradientBrush swBr(
+                Gdiplus::PointF(r.x, r.y),
+                Gdiplus::PointF(r.x, r.y + r.h),
+                Gdiplus::Color(255, sp.topR, sp.topG, sp.topB),
+                Gdiplus::Color(255, sp.botR, sp.botG, sp.botB));
+            g.FillEllipse(&swBr, r.x, r.y, r.w, r.h);
+
+            // Subtle crisp rim so the pure-white swatch stands out cleanly on the cream pill
+            Gdiplus::Pen rimPen(Gdiplus::Color(165, 148, 130, 114), Sf(1.0f));
+            g.DrawEllipse(&rimPen, r.x, r.y, r.w, r.h);
+        }
+
+        // Subtle vertical divider + hovered/active background preset name
+        const float divX = Sf(44.0f) + static_cast<float>(kViewportBgCount) * Sf(25.0f) + Sf(2.0f);
+        Gdiplus::Pen divPen(kColDivider, Sf(1.0f));
+        g.DrawLine(&divPen, divX, Sf(8.0f), divX, static_cast<float>(h) - Sf(8.0f));
+
+        const int showIdx = (g_app.bgBarHoverIdx >= 0 && g_app.bgBarHoverIdx < kViewportBgCount)
+                                ? g_app.bgBarHoverIdx
+                                : activeIdx;
+        Gdiplus::SolidBrush valBr((g_app.bgBarHoverIdx >= 0) ? kColOrangeText : kColDark);
+        g.DrawString(kViewportBgSpecs[showIdx].label, -1, &fVal,
+                     Gdiplus::RectF(divX + Sf(8.0f), 0.0f,
+                                    static_cast<float>(w) - divX - Sf(16.0f), static_cast<float>(h)),
+                     &sfL, &valBr);
+    }
+
+    BitBlt(hdc, 0, 0, w, h, memDC, 0, 0, SRCCOPY);
+    SelectObject(memDC, oldBmp);
+    DeleteObject(memBmp);
+    DeleteDC(memDC);
+}
+
+static LRESULT CALLBACK BgBarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hwnd, &ps);
+            PaintBgBar(hwnd, hdc);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_SETCURSOR: {
+            if (LOWORD(lParam) == HTCLIENT) {
+                SetCursor(LoadCursor(nullptr, g_app.bgBarHoverIdx >= 0 ? IDC_HAND : IDC_ARROW));
+                return TRUE;
+            }
+            break;
+        }
+        case WM_MOUSEMOVE: {
+            if (!g_app.bgBarTracking) {
+                TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hwnd, 0};
+                TrackMouseEvent(&tme);
+                g_app.bgBarTracking = true;
+            }
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            int h = static_cast<int>(rc.bottom - rc.top);
+            int hit = HitTestBgBarSwatch(static_cast<float>(GET_X_LPARAM(lParam)),
+                                         static_cast<float>(GET_Y_LPARAM(lParam)), h);
+            if (hit != g_app.bgBarHoverIdx) {
+                g_app.bgBarHoverIdx = hit;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        case WM_MOUSELEAVE: {
+            g_app.bgBarTracking = false;
+            if (g_app.bgBarHoverIdx != -1) {
+                g_app.bgBarHoverIdx = -1;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        case WM_LBUTTONDOWN: {
+            if (g_app.isLoading.load()) return 0;
+            if (g_app.hwndInlineEdit) CloseInlinePxEditor(true);
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            int h = static_cast<int>(rc.bottom - rc.top);
+            int hit = HitTestBgBarSwatch(static_cast<float>(GET_X_LPARAM(lParam)),
+                                         static_cast<float>(GET_Y_LPARAM(lParam)), h);
+            if (hit >= 0 && hit < kViewportBgCount) {
+                SetViewportBgPreset(static_cast<ViewportBgPreset>(hit), true);
+            }
+            return 0;
+        }
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
 // -----------------------------------------------------------------------------
 // Dynamic 4-Pane Window Layout (Sidebar | TopBar + 3D View | Collapsible Parts)
 // -----------------------------------------------------------------------------
@@ -6373,6 +6641,20 @@ static void LayoutMainChildWindows() {
     }
     if (g_app.hwndViewComp) {
         MoveWindow(g_app.hwndViewComp, leftW, topH, viewW, viewH, TRUE);
+    }
+    if (g_app.hwndBgBar) {
+        const int bgW = Si(236.0f);
+        const int bgH = Si(34.0f);
+        if (viewW >= bgW + Si(24.0f) && viewH >= bgH + Si(20.0f)) {
+            MoveWindow(g_app.hwndBgBar, leftW + Si(12.0f), topH + Si(10.0f), bgW, bgH, TRUE);
+            HRGN rgn = CreateRoundRectRgn(0, 0, bgW + 1, bgH + 1, bgH, bgH);
+            SetWindowRgn(g_app.hwndBgBar, rgn, TRUE);
+            SetWindowPos(g_app.hwndBgBar, HWND_TOP, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+            InvalidateRect(g_app.hwndBgBar, nullptr, FALSE);
+        } else {
+            ShowWindow(g_app.hwndBgBar, SW_HIDE);
+        }
     }
     if (g_app.hwndPartsPanel) {
         if (partsW > 0) {
@@ -6727,7 +7009,7 @@ static void ExecuteTopBarClick(TopBarItemId id) {
                     CopyCurrentViewToClipboard(CopyMode::Current);
                     break;
                 }
-                AppendMenuW(hMenu, MF_STRING, 1, L"複製圖片（白底）");
+                AppendMenuW(hMenu, MF_STRING, 1, L"複製圖片（含目前背景）");
                 AppendMenuW(hMenu, MF_STRING, 2, L"複製 PNG（去背）");
                 AppendMenuW(hMenu, MF_STRING, 3, L"複製純線稿（無底色僅留黑線）");
 
@@ -7936,6 +8218,13 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     wcViewComp.hCursor = LoadCursor(nullptr, IDC_ARROW);
     RegisterClassW(&wcViewComp);
 
+    WNDCLASSW wcBgBar = {};
+    wcBgBar.lpfnWndProc = BgBarWndProc;
+    wcBgBar.hInstance = hInstance;
+    wcBgBar.lpszClassName = L"IDLineViewerBgBar";
+    wcBgBar.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    RegisterClassW(&wcBgBar);
+
     // Automatically adapt initial window dimensions to each user's monitor work area
     RECT wa = {0, 0, 1440, 900};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
@@ -7986,6 +8275,13 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         g_app.hwndMain, nullptr, hInstance, nullptr);
     SetWindowPos(g_app.hwndViewComp, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
 
+    g_app.hwndBgBar = CreateWindowExW(
+        0, L"IDLineViewerBgBar", L"",
+        WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
+        g_app.panelWidth + Si(12.0f), g_app.topBarHeight + Si(10.0f), Si(236.0f), Si(34.0f),
+        g_app.hwndMain, nullptr, hInstance, nullptr);
+    SetWindowPos(g_app.hwndBgBar, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+
     LayoutMainChildWindows();
 
     // Initialize OpenCASCADE OpenGL Engine + Soft Studio Lights + Depth/Normal Shader
@@ -8008,9 +8304,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         g_app.view->SetWindow(wntWin);
         if (!wntWin->IsMapped()) wntWin->Map();
 
-        Quantity_Color whiteBg(kCanvasR / 255.0, kCanvasG / 255.0, kCanvasB / 255.0, Quantity_TOC_RGB);
-        g_app.view->SetBackgroundColor(whiteBg);
-        g_app.view->SetShadingModel(Graphic3d_TypeOfShadingModel_Unlit);
+        ApplyViewportBackground(false);
+        g_app.view->SetShadingModel(
+            g_app.enableShading ? Graphic3d_TypeOfShadingModel_Phong : Graphic3d_TypeOfShadingModel_Unlit);
 
         auto& rParams = g_app.view->ChangeRenderingParams();
         rParams.NbMsaaSamples = 4;
