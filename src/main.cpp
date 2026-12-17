@@ -18,6 +18,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cwchar>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -94,8 +95,10 @@ using std::min;
 #include <StepVisual_StyledItemTarget.hxx>
 #include <NCollection_Sequence.hxx>
 #include <TCollection_AsciiString.hxx>
+#include <TCollection_ExtendedString.hxx>
 #include <TCollection_HAsciiString.hxx>
 #include <TDF_Label.hxx>
+#include <TDataStd_Name.hxx>
 #include <TDocStd_Document.hxx>
 #include <TopExp_Explorer.hxx>
 #include <TopLoc_Location.hxx>
@@ -162,18 +165,24 @@ enum class UiItemId {
     None = 0,
     BtnOpen,
     SliderOuter,
+    EditOuterPx,
     StyleHybrid,
     StyleDepth,
     StyleLight,
     StyleUniform,
     SliderInner,
+    EditInnerPx,
     ToggleStepColor,
     ToggleShading,
-    ToggleInternalSil,
-    ToggleCreoShaded,
     ToggleTransparent,
     TogglePureLineArt,
     BtnExport
+};
+
+enum class CopyMode {
+    Current = 0,
+    TransparentPng,
+    PureLineArt
 };
 
 enum class TopBarItemId {
@@ -235,20 +244,20 @@ struct PanelLayout {
     UiRect btnOpen;
 
     UiRect cardWeights;
+    UiRect outerValueBadge;
     UiRect sliderOuterHit;
     UiRect sliderOuterTrack;
     UiRect btnStyleHybrid;
     UiRect btnStyleDepth;
     UiRect btnStyleLight;
     UiRect btnStyleUniform;
+    UiRect innerValueBadge;
     UiRect sliderInnerHit;
     UiRect sliderInnerTrack;
 
     UiRect cardDisplay;
     UiRect toggleStepColor;
     UiRect toggleShading;
-    UiRect toggleInternalSil;
-    UiRect toggleCreoShaded;
 
     UiRect cardExport;
     UiRect toggleTransparent;
@@ -287,6 +296,17 @@ struct PartEntry {
     std::wstring name;
     TopoDS_Shape shape;
     bool visible = true;
+    int treeNodeIdx = -1;
+};
+
+struct TreeNode {
+    std::wstring name;
+    bool isAssembly = false;            // true = Creo 組件 (Assembly), false = 零件 (Part)
+    int parentIdx = -1;                 // parent index in treeNodes (-1 = root)
+    int depth = 0;                      // tree indentation level
+    int partIdx = -1;                   // leaf part index in g_app.parts (-1 for assemblies)
+    bool expanded = true;               // expand/collapse state for assemblies
+    std::vector<int> children;          // child indices in treeNodes
 };
 
 using ShapeColorPair = std::pair<TopoDS_Shape, Quantity_Color>;
@@ -295,6 +315,7 @@ struct LoadedStepResult {
     TopoDS_Shape shape;
     std::vector<ShapeColorPair> colors;
     std::vector<PartEntry> parts;
+    std::vector<TreeNode> treeNodes;
     std::wstring fileName;
     double elapsedSec = 0.0;
     double sizeX = 0.0;
@@ -317,9 +338,9 @@ struct AppState {
     float dpiScale = 1.0f;
     int panelWidth = 328;
     int topBarHeight = 46;
-    int partsPanelWidth = 276;
+    int partsPanelWidth = 288;
 
-    // Left sidebar UI state
+    // Left sidebar UI state + inline numeric px editor
     PanelLayout layout;
     UiItemId hoverItem = UiItemId::None;
     UiItemId pressedItem = UiItemId::None;
@@ -327,6 +348,12 @@ struct AppState {
     bool trackingMouse = false;
     float panelScrollY = 0.0f;
     float panelMaxScroll = 0.0f;
+    HWND hwndInlineEdit = nullptr;
+    HFONT hInlineEditFont = nullptr;
+    HBRUSH hInlineEditBg = nullptr;
+    UiItemId editingSlider = UiItemId::None;
+    WNDPROC origInlineEditProc = nullptr;
+    bool committingInlineEdit = false;
 
     // Top view & copy toolbar state
     TopBarLayout topLayout;
@@ -334,18 +361,22 @@ struct AppState {
     TopBarItemId topPressed = TopBarItemId::None;
     bool trackingTopBar = false;
     bool copyFeedbackActive = false;
+    std::wstring copyFeedbackLabel = L"已複製圖片!";
 
-    // Right collapsible Parts List drawer state
+    // Right collapsible Creo Model Tree (Assembly + Part hierarchy) state
     bool showPartsPanel = false;
     PartsPanelLayout partsLayout;
     std::vector<PartEntry> parts;
+    std::vector<TreeNode> treeNodes;
+    std::vector<int> visibleTreeRows;   // ordered treeNode indices currently visible (respecting expanded)
     std::vector<int> selectedParts;
     int primarySelectedPart = -1;
     float partsScrollY = 0.0f;
     float partsMaxScroll = 0.0f;
-    int partsHoverRow = -1;
+    int partsHoverRow = -1;             // index into visibleTreeRows
     bool partsHoverIsolate = false;
     bool partsHoverCheckbox = false;
+    bool partsHoverChevron = false;
     PartsActionId partsActionHover = PartsActionId::None;
     PartsActionId partsActionPressed = PartsActionId::None;
     bool trackingPartsPanel = false;
@@ -387,8 +418,6 @@ struct AppState {
     OuterLineStyle outerStyle = OuterLineStyle::Hybrid;
     bool showStepColors = false;                    // Preserve original STEP colors
     bool enableShading = false;                     // Soft studio shading / clay look
-    bool enableInternalSil = true;                  // Internal overlap silhouettes
-    bool creoShadedMode = false;                    // Creo-style pure shaded mode (no internal/fillet edges)
     bool usePerspective = false;
     bool transparentExport = false;                 // Transparent canvas background (model body opaque)
     bool pureLineArtExport = false;                 // Pure transparent line-art (no background AND no model fill)
@@ -431,9 +460,7 @@ struct AppState {
     OuterLineStyle cachedOuterWeightStyle = OuterLineStyle::Uniform;
     bool cachedOuterWeightValid = false;
 
-    std::vector<float> cachedIntSilDist;   // RW * RH distance to internal overlap silhouettes
-    std::vector<int> cachedIntSilNearest;  // RW * RH nearest internal silhouette seed index
-    bool cachedIntSilComputed = false;
+    std::vector<float> cachedIntSilDist;   // unused empty buffer kept for CompositeLineArtBGRA signature
 
     std::vector<uint8_t> compBGRA;         // W * H * 4 top-down BGRA for instant GDI display
 };
@@ -470,18 +497,6 @@ static void TogglePartSelection(int idx) {
         g_app.selectedParts.push_back(idx);
         g_app.primarySelectedPart = idx;
     }
-}
-
-static void SelectPartsRange(int fromIdx, int toIdx) {
-    if (g_app.parts.empty()) return;
-    int n = static_cast<int>(g_app.parts.size());
-    int lo = std::clamp(std::min(fromIdx, toIdx), 0, n - 1);
-    int hi = std::clamp(std::max(fromIdx, toIdx), 0, n - 1);
-    g_app.selectedParts.clear();
-    for (int i = lo; i <= hi; ++i) {
-        g_app.selectedParts.push_back(i);
-    }
-    g_app.primarySelectedPart = std::clamp(toIdx, 0, n - 1);
 }
 
 static int CountVisibleSelectedParts() {
@@ -1173,132 +1188,6 @@ static void ComputeOuterStyleWeights(
         for (size_t k = 0; k < outerSeeds.size(); ++k) {
             outWeights[static_cast<size_t>(outerSeeds[k])] = tmp[k];
         }
-    }
-}
-
-// Compute Internal Part-Overlap Silhouettes ONLY (strict 4-axis depth jump + gap bridge + de-speckle -> ZERO dots!)
-static void ComputeInternalSilhouettesEDT(
-    int w, int h,
-    const std::vector<uint8_t>& objMask,
-    const std::vector<float>& depth01,
-    const std::vector<float>& /*normalZ*/,
-    bool hasValidDepth,
-    std::vector<float>& outDist,
-    std::vector<int>& outNearest)
-{
-    const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
-    constexpr float kInf = 1e9f;
-    outDist.assign(total, kInf);
-    outNearest.assign(total, -1);
-    if (!hasValidDepth || depth01.size() != total || objMask.size() != total) return;
-
-    float zMin = 1.0f, zMax = 0.0f;
-    for (size_t i = 0; i < total; ++i) {
-        if (objMask[i]) {
-            float z = depth01[i];
-            if (z < zMin) zMin = z;
-            if (z > zMax) zMax = z;
-        }
-    }
-    const float zRange = std::max(zMax - zMin, 1e-4f);
-    const float jumpThresh = zRange * 0.026f;
-    const float slopeBias = zRange * 0.0055f;
-
-    std::vector<uint8_t> raw(total, 0);
-    auto testAxis = [&](int x, int y, int dx, int dy) {
-        const size_t i0 = static_cast<size_t>(y - dy) * w + (x - dx);
-        const size_t i1 = static_cast<size_t>(y) * w + x;
-        const size_t i2 = static_cast<size_t>(y + dy) * w + (x + dx);
-        const size_t i3 = static_cast<size_t>(y + 2 * dy) * w + (x + 2 * dx);
-        if (!objMask[i0] || !objMask[i1] || !objMask[i2] || !objMask[i3]) return;
-
-        const float d0 = std::fabs(depth01[i1] - depth01[i0]);
-        const float d1 = depth01[i2] - depth01[i1];
-        const float d2 = std::fabs(depth01[i3] - depth01[i2]);
-        const float jump = std::fabs(d1);
-        const float slope = std::max(d0, d2);
-        if (jump > jumpThresh && jump > slope * 5.0f + slopeBias) {
-            raw[(d1 > 0.0f) ? i1 : i2] = 1;
-        }
-    };
-
-    for (int y = 2; y < h - 2; ++y) {
-        for (int x = 2; x < w - 2; ++x) {
-            if (!objMask[static_cast<size_t>(y) * w + x]) continue;
-            testAxis(x, y, 1, 0);   // horizontal
-            testAxis(x, y, 0, 1);   // vertical
-            testAxis(x, y, 1, 1);   // diagonal SE
-            testAxis(x, y, 1, -1);  // diagonal NE
-        }
-    }
-
-    // Pass 1: Bridge tiny 1px straight/diagonal gaps along genuine overlap contours
-    std::vector<uint8_t> bridged = raw;
-    for (int y = 1; y < h - 1; ++y) {
-        const size_t row = static_cast<size_t>(y) * w;
-        for (int x = 1; x < w - 1; ++x) {
-            const size_t idx = row + x;
-            if (raw[idx] || !objMask[idx]) continue;
-            bool lr = raw[idx - 1] && raw[idx + 1];
-            bool ud = raw[idx - w] && raw[idx + w];
-            bool d1 = raw[idx - w - 1] && raw[idx + w + 1];
-            bool d2 = raw[idx - w + 1] && raw[idx + w - 1];
-            if (lr || ud || d1 || d2) {
-                bridged[idx] = 1;
-            }
-        }
-    }
-
-    // Pass 2: Connected-component de-speckle — keep ONLY real continuous contours (>= 8 connected pixels)
-    std::vector<uint8_t> visited(total, 0);
-    std::vector<int> comp;
-    std::vector<int> queue;
-    comp.reserve(256);
-    queue.reserve(256);
-    bool anySeed = false;
-
-    for (int y = 1; y < h - 1; ++y) {
-        for (int x = 1; x < w - 1; ++x) {
-            const int startIdx = y * w + x;
-            if (!bridged[static_cast<size_t>(startIdx)] || visited[static_cast<size_t>(startIdx)]) continue;
-
-            comp.clear();
-            queue.clear();
-            visited[static_cast<size_t>(startIdx)] = 1;
-            queue.push_back(startIdx);
-
-            for (size_t head = 0; head < queue.size(); ++head) {
-                int cur = queue[head];
-                comp.push_back(cur);
-                int cx = cur % w;
-                int cy = cur / w;
-                for (int dy = -1; dy <= 1; ++dy) {
-                    int ny = cy + dy;
-                    if (ny <= 0 || ny >= h - 1) continue;
-                    for (int dx = -1; dx <= 1; ++dx) {
-                        if (dx == 0 && dy == 0) continue;
-                        int nx = cx + dx;
-                        if (nx <= 0 || nx >= w - 1) continue;
-                        int ni = ny * w + nx;
-                        if (bridged[static_cast<size_t>(ni)] && !visited[static_cast<size_t>(ni)]) {
-                            visited[static_cast<size_t>(ni)] = 1;
-                            queue.push_back(ni);
-                        }
-                    }
-                }
-            }
-
-            if (comp.size() >= 8) {
-                anySeed = true;
-                for (int p : comp) {
-                    outDist[static_cast<size_t>(p)] = 0.0f;
-                }
-            }
-        }
-    }
-
-    if (anySeed) {
-        RunEDT2DWithNearest(w, h, outDist, &outNearest);
     }
 }
 
@@ -2251,15 +2140,6 @@ static void RecompositeFromCache(const std::wstring& doneLabel = L"") {
         g_app.cachedOuterWeightValid = true;
     }
 
-    const bool effectiveIntSil = g_app.enableInternalSil && !g_app.creoShadedMode;
-    if (effectiveIntSil && !g_app.cachedIntSilComputed) {
-        ComputeInternalSilhouettesEDT(
-            rw, rh,
-            g_app.cachedObjMask, g_app.cachedDepth01, g_app.cachedNormalZ, g_app.cachedHasValidDepth,
-            g_app.cachedIntSilDist, g_app.cachedIntSilNearest);
-        g_app.cachedIntSilComputed = true;
-    }
-
     // Always composite directly from OCCT's native GPU 4x MSAA wide-line beauty pass (ZERO CPU EDT dashing!)
     if (g_app.cachedSS == 2 && rw == g_app.compWidth * 2 && rh == g_app.compHeight * 2) {
         std::vector<uint8_t> hiBGRA;
@@ -2270,7 +2150,7 @@ static void RecompositeFromCache(const std::wstring& doneLabel = L"") {
             g_app.cachedInnerInk, g_app.cachedInnerDist,
             g_app.cachedObjMask,
             g_app.cachedOuterDist, g_app.cachedOuterNearest, g_app.cachedOuterWeight,
-            effectiveIntSil, g_app.cachedIntSilDist,
+            false, g_app.cachedIntSilDist,
             g_app.outerWidth * ssF, g_app.innerWidth * ssF,
             1.0f,
             false, hiBGRA);
@@ -2283,7 +2163,7 @@ static void RecompositeFromCache(const std::wstring& doneLabel = L"") {
             g_app.cachedInnerInk, g_app.cachedInnerDist,
             g_app.cachedObjMask,
             g_app.cachedOuterDist, g_app.cachedOuterNearest, g_app.cachedOuterWeight,
-            effectiveIntSil, g_app.cachedIntSilDist,
+            false, g_app.cachedIntSilDist,
             g_app.outerWidth, g_app.innerWidth,
             1.0f,
             false, g_app.compBGRA);
@@ -2371,7 +2251,6 @@ static void UpdateCompositeView() {
     g_app.cachedUsedColorOrShade = true;
     g_app.cachedOuterDist.clear();
     g_app.cachedOuterWeightValid = false;
-    g_app.cachedIntSilComputed = false;
     g_app.cachedInnerDist.clear();
 
     SafeInvoke([&]() {
@@ -2445,20 +2324,18 @@ static void ApplyShapeAppearance(bool recomputeGeometry, bool updateComposite) {
     SafeInvoke([&]() {
         Quantity_Color whiteCol(kCanvasR / 255.0, kCanvasG / 255.0, kCanvasB / 255.0, Quantity_TOC_RGB);
         Quantity_Color clayWhite(0.95, 0.94, 0.92, Quantity_TOC_RGB);
-        const bool effectiveShading = g_app.enableShading || g_app.creoShadedMode;
-        const Quantity_Color& baseSurfCol = effectiveShading ? clayWhite : whiteCol;
+        const Quantity_Color& baseSurfCol = g_app.enableShading ? clayWhite : whiteCol;
 
         // Always use OCCT's native GPU wide-line shader in ALL modes (Pure-White, Color, & Shading)
         // so inner feature lines are 100% solid, continuous, and zero-dashed at any thickness!
-        // In Creo Pure Shaded mode, all internal B-Rep edges and R-fillet tangent lines are hidden cleanly.
         const float glLineW = std::max(0.5f, g_app.innerWidth);
-        const bool drawBRepEdges = (!g_app.creoShadedMode) && (g_app.innerWidth > 0.05f);
+        const bool drawBRepEdges = (g_app.innerWidth > 0.05f);
 
         Handle(Prs3d_Drawer) drawer = g_app.coloredShape->Attributes();
         drawer->SetAutoTriangulation(Standard_False);
         drawer->SetupOwnShadingAspect();
         if (!drawer->ShadingAspect().IsNull()) {
-            ConfigureAspectSurface(drawer->ShadingAspect()->Aspect(), baseSurfCol, effectiveShading);
+            ConfigureAspectSurface(drawer->ShadingAspect()->Aspect(), baseSurfCol, g_app.enableShading);
         }
 
         drawer->SetFaceBoundaryDraw(drawBRepEdges ? Standard_True : Standard_False);
@@ -2478,7 +2355,7 @@ static void ApplyShapeAppearance(bool recomputeGeometry, bool updateComposite) {
                 if (!subD.IsNull()) {
                     subD->SetupOwnShadingAspect(drawer);
                     if (!subD->ShadingAspect().IsNull()) {
-                        ConfigureAspectSurface(subD->ShadingAspect()->Aspect(), kv.second, effectiveShading);
+                        ConfigureAspectSurface(subD->ShadingAspect()->Aspect(), kv.second, g_app.enableShading);
                     }
                 }
             }
@@ -2486,7 +2363,7 @@ static void ApplyShapeAppearance(bool recomputeGeometry, bool updateComposite) {
 
         if (!g_app.view.IsNull()) {
             g_app.view->SetShadingModel(
-                effectiveShading ? Graphic3d_TypeOfShadingModel_Phong : Graphic3d_TypeOfShadingModel_Unlit);
+                g_app.enableShading ? Graphic3d_TypeOfShadingModel_Phong : Graphic3d_TypeOfShadingModel_Unlit);
             g_app.view->SetComputedMode(Standard_False);
             g_app.view->Camera()->SetProjectionType(
                 g_app.usePerspective
@@ -2658,10 +2535,221 @@ static void RebuildVisiblePartsDisplay(bool refitCamera) {
     }
 }
 
+static void RebuildVisibleTreeRows() {
+    g_app.visibleTreeRows.clear();
+    const int n = static_cast<int>(g_app.treeNodes.size());
+    if (n == 0) return;
+
+    std::vector<int> stack;
+    stack.reserve(static_cast<size_t>(n));
+    for (int i = n - 1; i >= 0; --i) {
+        if (g_app.treeNodes[static_cast<size_t>(i)].parentIdx < 0) {
+            stack.push_back(i);
+        }
+    }
+
+    while (!stack.empty()) {
+        int idx = stack.back();
+        stack.pop_back();
+        if (idx < 0 || idx >= n) continue;
+        g_app.visibleTreeRows.push_back(idx);
+        const TreeNode& nd = g_app.treeNodes[static_cast<size_t>(idx)];
+        if (nd.isAssembly && nd.expanded && !nd.children.empty()) {
+            for (int c = static_cast<int>(nd.children.size()) - 1; c >= 0; --c) {
+                stack.push_back(nd.children[static_cast<size_t>(c)]);
+            }
+        }
+    }
+}
+
+static void CollectDescendantParts(int nodeIdx, std::vector<int>& outPartIds) {
+    outPartIds.clear();
+    const int n = static_cast<int>(g_app.treeNodes.size());
+    if (nodeIdx < 0 || nodeIdx >= n) return;
+
+    std::vector<int> stack;
+    stack.push_back(nodeIdx);
+    while (!stack.empty()) {
+        int cur = stack.back();
+        stack.pop_back();
+        if (cur < 0 || cur >= n) continue;
+        const TreeNode& nd = g_app.treeNodes[static_cast<size_t>(cur)];
+        if (!nd.isAssembly) {
+            if (nd.partIdx >= 0 && nd.partIdx < static_cast<int>(g_app.parts.size())) {
+                outPartIds.push_back(nd.partIdx);
+            }
+        } else {
+            for (int c = static_cast<int>(nd.children.size()) - 1; c >= 0; --c) {
+                stack.push_back(nd.children[static_cast<size_t>(c)]);
+            }
+        }
+    }
+}
+
+static int CountDescendantParts(int nodeIdx) {
+    std::vector<int> ids;
+    CollectDescendantParts(nodeIdx, ids);
+    return static_cast<int>(ids.size());
+}
+
+// Returns 0 = all hidden, 1 = mixed/partial, 2 = all visible
+static int GetTreeNodeVisState(int nodeIdx) {
+    const int n = static_cast<int>(g_app.treeNodes.size());
+    if (nodeIdx < 0 || nodeIdx >= n) return 0;
+    const TreeNode& nd = g_app.treeNodes[static_cast<size_t>(nodeIdx)];
+    if (!nd.isAssembly) {
+        if (nd.partIdx >= 0 && nd.partIdx < static_cast<int>(g_app.parts.size())) {
+            return g_app.parts[static_cast<size_t>(nd.partIdx)].visible ? 2 : 0;
+        }
+        return 0;
+    }
+    std::vector<int> ids;
+    CollectDescendantParts(nodeIdx, ids);
+    if (ids.empty()) return 0;
+    int vis = 0;
+    for (int pid : ids) {
+        if (g_app.parts[static_cast<size_t>(pid)].visible) ++vis;
+    }
+    if (vis == 0) return 0;
+    if (vis == static_cast<int>(ids.size())) return 2;
+    return 1;
+}
+
+static bool IsTreeNodeSelected(int nodeIdx) {
+    const int n = static_cast<int>(g_app.treeNodes.size());
+    if (nodeIdx < 0 || nodeIdx >= n || g_app.selectedParts.empty()) return false;
+    const TreeNode& nd = g_app.treeNodes[static_cast<size_t>(nodeIdx)];
+    if (!nd.isAssembly) {
+        return IsPartSelected(nd.partIdx);
+    }
+    std::vector<int> ids;
+    CollectDescendantParts(nodeIdx, ids);
+    if (ids.empty()) return false;
+    for (int pid : ids) {
+        if (!IsPartSelected(pid)) return false;
+    }
+    return true;
+}
+
+static int ExpandAncestorsOfPart(int partIdx) {
+    if (partIdx < 0 || partIdx >= static_cast<int>(g_app.parts.size())) return -1;
+    int nodeIdx = g_app.parts[static_cast<size_t>(partIdx)].treeNodeIdx;
+    if (nodeIdx < 0 || nodeIdx >= static_cast<int>(g_app.treeNodes.size())) {
+        // Fallback linear search if treeNodeIdx wasn't populated
+        for (int i = 0; i < static_cast<int>(g_app.treeNodes.size()); ++i) {
+            if (!g_app.treeNodes[static_cast<size_t>(i)].isAssembly &&
+                g_app.treeNodes[static_cast<size_t>(i)].partIdx == partIdx) {
+                nodeIdx = i;
+                break;
+            }
+        }
+    }
+    if (nodeIdx < 0 || nodeIdx >= static_cast<int>(g_app.treeNodes.size())) return -1;
+
+    int p = g_app.treeNodes[static_cast<size_t>(nodeIdx)].parentIdx;
+    int guard = 0;
+    while (p >= 0 && p < static_cast<int>(g_app.treeNodes.size()) && guard++ < 64) {
+        g_app.treeNodes[static_cast<size_t>(p)].expanded = true;
+        p = g_app.treeNodes[static_cast<size_t>(p)].parentIdx;
+    }
+    RebuildVisibleTreeRows();
+    for (int r = 0; r < static_cast<int>(g_app.visibleTreeRows.size()); ++r) {
+        if (g_app.visibleTreeRows[static_cast<size_t>(r)] == nodeIdx) return r;
+    }
+    return -1;
+}
+
+static void PruneAndNormalizeModelTree(
+    std::vector<TreeNode>& tree,
+    std::vector<PartEntry>& parts)
+{
+    if (tree.empty()) {
+        // Fallback: build a flat root list matching parts
+        tree.reserve(parts.size());
+        for (int i = 0; i < static_cast<int>(parts.size()); ++i) {
+            TreeNode leaf;
+            leaf.name = parts[static_cast<size_t>(i)].name;
+            leaf.isAssembly = false;
+            leaf.parentIdx = -1;
+            leaf.depth = 0;
+            leaf.partIdx = i;
+            leaf.expanded = false;
+            tree.push_back(std::move(leaf));
+            parts[static_cast<size_t>(i)].treeNodeIdx = i;
+        }
+        return;
+    }
+
+    const int n = static_cast<int>(tree.size());
+    std::vector<uint8_t> hasLeaf(static_cast<size_t>(n), 0);
+    // Parent always has smaller index than child during DFS pre-order construction
+    for (int i = n - 1; i >= 0; --i) {
+        const TreeNode& nd = tree[static_cast<size_t>(i)];
+        if (!nd.isAssembly) {
+            if (nd.partIdx >= 0 && nd.partIdx < static_cast<int>(parts.size())) {
+                hasLeaf[static_cast<size_t>(i)] = 1;
+            }
+        } else {
+            for (int c : nd.children) {
+                if (c >= 0 && c < n && hasLeaf[static_cast<size_t>(c)]) {
+                    hasLeaf[static_cast<size_t>(i)] = 1;
+                    break;
+                }
+            }
+        }
+    }
+
+    std::vector<int> oldToNew(static_cast<size_t>(n), -1);
+    std::vector<TreeNode> clean;
+    clean.reserve(tree.size());
+    for (int i = 0; i < n; ++i) {
+        if (!hasLeaf[static_cast<size_t>(i)]) continue;
+        oldToNew[static_cast<size_t>(i)] = static_cast<int>(clean.size());
+        clean.push_back(tree[static_cast<size_t>(i)]);
+    }
+
+    if (clean.empty()) {
+        tree.clear();
+        PruneAndNormalizeModelTree(tree, parts);
+        return;
+    }
+
+    // Remap parentIdx, children, depths, and PartEntry::treeNodeIdx
+    for (size_t i = 0; i < clean.size(); ++i) {
+        TreeNode& nd = clean[i];
+        nd.parentIdx = (nd.parentIdx >= 0 && nd.parentIdx < n) ? oldToNew[static_cast<size_t>(nd.parentIdx)] : -1;
+        std::vector<int> newCh;
+        newCh.reserve(nd.children.size());
+        for (int c : nd.children) {
+            if (c >= 0 && c < n && oldToNew[static_cast<size_t>(c)] >= 0) {
+                newCh.push_back(oldToNew[static_cast<size_t>(c)]);
+            }
+        }
+        nd.children = std::move(newCh);
+        nd.depth = (nd.parentIdx >= 0) ? (clean[static_cast<size_t>(nd.parentIdx)].depth + 1) : 0;
+        if (!nd.isAssembly && nd.partIdx >= 0 && nd.partIdx < static_cast<int>(parts.size())) {
+            parts[static_cast<size_t>(nd.partIdx)].treeNodeIdx = static_cast<int>(i);
+        }
+    }
+
+    // Creo-friendly initial expansion: expand top 2 levels for small/medium models, top level only for large assemblies
+    const int autoExpandMaxDepth = (clean.size() <= 45) ? 1 : 0;
+    for (auto& nd : clean) {
+        if (nd.isAssembly) {
+            nd.expanded = (nd.depth <= autoExpandMaxDepth);
+        } else {
+            nd.expanded = false;
+        }
+    }
+
+    tree = std::move(clean);
+}
+
 static void DisplayShape(
     const TopoDS_Shape& shape,
     const std::vector<ShapeColorPair>& colors,
     const std::vector<PartEntry>& parts,
+    const std::vector<TreeNode>& treeNodes,
     const gp_Pnt& center,
     const std::wstring& infoText)
 {
@@ -2672,9 +2760,13 @@ static void DisplayShape(
         g_app.fullShape = shape;
         g_app.stepColors = colors;
         g_app.parts = parts;
+        g_app.treeNodes = treeNodes;
+        PruneAndNormalizeModelTree(g_app.treeNodes, g_app.parts);
+        RebuildVisibleTreeRows();
         ClearSelectedParts();
         g_app.partsScrollY = 0.0f;
         g_app.partsHoverRow = -1;
+        g_app.partsHoverChevron = false;
         g_app.modelCenter = center;
         g_app.rotPivot = center;
         g_app.modelInfoText = infoText;
@@ -2694,12 +2786,14 @@ static void DisplayShape(
 static TopoDS_Shape BuildDefaultDemoShape(
     gp_Pnt& outCenter,
     std::vector<ShapeColorPair>& outColors,
-    std::vector<PartEntry>& outParts)
+    std::vector<PartEntry>& outParts,
+    std::vector<TreeNode>& outTree)
 {
     // Oriented in Creo Y-up coordinate system (+Y Up, +Z Front, +X Right)
     outCenter = gp_Pnt(0.0, 27.0, 0.0);
     outColors.clear();
     outParts.clear();
+    outTree.clear();
     try {
         TopoDS_Shape body = BRepPrimAPI_MakeBox(gp_Pnt(-50.0, 0.0, -30.0), gp_Pnt(50.0, 36.0, 30.0)).Shape();
 
@@ -2736,19 +2830,53 @@ static TopoDS_Shape BuildDefaultDemoShape(
         BRepMesh_IncrementalMesh mesher(comp, 0.08, Standard_False, 0.18, Standard_True);
         mesher.Perform();
 
-        outParts.push_back({L"主體圓角外殼 (Body)", body, true});
-        outParts.push_back({L"頂部橘色凸塊 (Boss)", boss, true});
+        outParts.push_back({L"主體圓角外殼 (Body)", body, true, 1});
+        outParts.push_back({L"頂部橘色凸塊 (Boss)", boss, true, 2});
+
+        TreeNode rootAsm;
+        rootAsm.name = L"ID_DEMO_ASM";
+        rootAsm.isAssembly = true;
+        rootAsm.parentIdx = -1;
+        rootAsm.depth = 0;
+        rootAsm.partIdx = -1;
+        rootAsm.expanded = true;
+        rootAsm.children = {1, 2};
+        outTree.push_back(std::move(rootAsm));
+
+        TreeNode nBody;
+        nBody.name = L"主體圓角外殼 (Body)";
+        nBody.isAssembly = false;
+        nBody.parentIdx = 0;
+        nBody.depth = 1;
+        nBody.partIdx = 0;
+        outTree.push_back(std::move(nBody));
+
+        TreeNode nBoss;
+        nBoss.name = L"頂部橘色凸塊 (Boss)";
+        nBoss.isAssembly = false;
+        nBoss.parentIdx = 0;
+        nBoss.depth = 1;
+        nBoss.partIdx = 1;
+        outTree.push_back(std::move(nBoss));
+
         return comp;
     } catch (...) {
         outCenter = gp_Pnt(50.0, 30.0, 20.0);
         TopoDS_Shape box = BRepPrimAPI_MakeBox(100.0, 60.0, 40.0).Shape();
-        outParts.push_back({L"範例方塊 (Box)", box, true});
+        outParts.push_back({L"範例方塊 (Box)", box, true, 0});
+        TreeNode leaf;
+        leaf.name = L"範例方塊 (Box)";
+        leaf.isAssembly = false;
+        leaf.parentIdx = -1;
+        leaf.depth = 0;
+        leaf.partIdx = 0;
+        outTree.push_back(std::move(leaf));
         return box;
     }
 }
 
 // -----------------------------------------------------------------------------
-// Iterative XCAF STEP Color Extractor + Crash-Proof 16MB-Stack Async STEP Loader
+// Iterative XCAF STEP Color + Creo Assembly Tree Extractor + Crash-Proof Loader
 // -----------------------------------------------------------------------------
 
 static bool QueryXCAFLabelColor(const Handle(XCAFDoc_ColorTool)& cTool, const TDF_Label& lbl, Quantity_Color& outCol) {
@@ -2759,11 +2887,39 @@ static bool QueryXCAFLabelColor(const Handle(XCAFDoc_ColorTool)& cTool, const TD
     return false;
 }
 
+static std::wstring ReadXCAFLabelName(const TDF_Label& lbl) {
+    if (lbl.IsNull()) return {};
+    Handle(TDataStd_Name) nameAttr;
+    if (!lbl.FindAttribute(TDataStd_Name::GetID(), nameAttr) || nameAttr.IsNull()) return {};
+    const TCollection_ExtendedString& ext = nameAttr->Get();
+    if (ext.IsEmpty()) return {};
+    std::wstring ws;
+    ws.reserve(static_cast<size_t>(ext.Length()));
+    for (int i = 1; i <= ext.Length(); ++i) {
+        ws.push_back(static_cast<wchar_t>(ext.Value(i)));
+    }
+    while (!ws.empty() && (ws.back() == L' ' || ws.back() == L'\t' || ws.back() == L'\r' || ws.back() == L'\n')) ws.pop_back();
+    size_t first = 0;
+    while (first < ws.size() && (ws[first] == L' ' || ws[first] == L'\t')) ++first;
+    ws = ws.substr(first);
+    if (ws.empty() || ws == L"NONE" || ws == L"none" ||
+        ws == L"Open CASCADE STEP translator" ||
+        (ws.size() >= 3 && ws[0] == L'=' && ws[1] == L'>' && ws[2] == L'[')) {
+        return {};
+    }
+    return ws;
+}
+
 static bool ExtractXCAFShapesAndColors(
     const Handle(TDocStd_Document)& doc,
     TopoDS_Shape& outShape,
-    std::vector<ShapeColorPair>& outColors)
+    std::vector<ShapeColorPair>& outColors,
+    std::vector<PartEntry>& outParts,
+    std::vector<TreeNode>& outTree,
+    const std::wstring& fallbackRootName)
 {
+    outParts.clear();
+    outTree.clear();
     if (doc.IsNull()) return false;
     Handle(XCAFDoc_ShapeTool) sTool = XCAFDoc_DocumentTool::ShapeTool(doc->Main());
     Handle(XCAFDoc_ColorTool) cTool = XCAFDoc_DocumentTool::ColorTool(doc->Main());
@@ -2779,6 +2935,9 @@ static bool ExtractXCAFShapesAndColors(
         bool hasCol = false;
         Quantity_Color col = Quantity_NOC_WHITE;
         int depth = 0;
+        int parentTreeIdx = -1;
+        int treeDepth = 0;
+        std::wstring instName;
     };
 
     BRep_Builder builder;
@@ -2788,14 +2947,16 @@ static bool ExtractXCAFShapesAndColors(
     std::vector<Node> stack;
     stack.reserve(256);
     for (int i = freeShapes.Length(); i >= 1; --i) {
-        stack.push_back({freeShapes.Value(i), TopLoc_Location(), false, Quantity_NOC_WHITE, 0});
+        stack.push_back({freeShapes.Value(i), TopLoc_Location(), false, Quantity_NOC_WHITE, 0, -1, 0, L""});
     }
 
     constexpr int kMaxDepth = 48;
     constexpr size_t kMaxNodes = 250000;
     constexpr size_t kMaxColorEntries = 8000;
+    constexpr size_t kMaxParts = 2000;
     size_t visited = 0;
     size_t addedShapes = 0;
+    std::unordered_map<std::wstring, int> partNameCounts;
 
     while (!stack.empty() && visited < kMaxNodes) {
         Node cur = stack.back();
@@ -2811,11 +2972,14 @@ static bool ExtractXCAFShapesAndColors(
             hasCol = true;
         }
 
+        std::wstring ownName = ReadXCAFLabelName(cur.label);
+
         if (XCAFDoc_ShapeTool::IsReference(cur.label)) {
             TopLoc_Location nextLoc = cur.loc * XCAFDoc_ShapeTool::GetLocation(cur.label);
             TDF_Label refLabel;
             if (XCAFDoc_ShapeTool::GetReferredShape(cur.label, refLabel) && !refLabel.IsNull()) {
-                stack.push_back({refLabel, nextLoc, hasCol, curCol, cur.depth + 1});
+                std::wstring carryName = !ownName.empty() ? ownName : cur.instName;
+                stack.push_back({refLabel, nextLoc, hasCol, curCol, cur.depth + 1, cur.parentTreeIdx, cur.treeDepth, carryName});
             }
             continue;
         }
@@ -2823,8 +2987,30 @@ static bool ExtractXCAFShapesAndColors(
         if (XCAFDoc_ShapeTool::IsAssembly(cur.label)) {
             NCollection_Sequence<TDF_Label> comps;
             XCAFDoc_ShapeTool::GetComponents(cur.label, comps);
+            if (comps.IsEmpty()) continue;
+
+            std::wstring asmLabel = !ownName.empty() ? ownName : cur.instName;
+            if (asmLabel.empty()) {
+                asmLabel = (cur.parentTreeIdx < 0 && !fallbackRootName.empty())
+                               ? fallbackRootName
+                               : (L"組件 " + std::to_wstring(outTree.size() + 1));
+            }
+
+            int thisTreeIdx = static_cast<int>(outTree.size());
+            TreeNode asmNode;
+            asmNode.name = asmLabel;
+            asmNode.isAssembly = true;
+            asmNode.parentIdx = cur.parentTreeIdx;
+            asmNode.depth = cur.treeDepth;
+            asmNode.partIdx = -1;
+            asmNode.expanded = (cur.treeDepth <= 1);
+            outTree.push_back(std::move(asmNode));
+            if (cur.parentTreeIdx >= 0) {
+                outTree[static_cast<size_t>(cur.parentTreeIdx)].children.push_back(thisTreeIdx);
+            }
+
             for (int i = comps.Length(); i >= 1; --i) {
-                stack.push_back({comps.Value(i), cur.loc, hasCol, curCol, cur.depth + 1});
+                stack.push_back({comps.Value(i), cur.loc, hasCol, curCol, cur.depth + 1, thisTreeIdx, cur.treeDepth + 1, L""});
             }
             continue;
         }
@@ -2836,6 +3022,40 @@ static bool ExtractXCAFShapesAndColors(
         TopoDS_Shape located = s.Located(fullLoc);
         builder.Add(rootComp, located);
         ++addedShapes;
+
+        if (outParts.size() < kMaxParts) {
+            std::wstring partLabel = !ownName.empty() ? ownName : cur.instName;
+            if (partLabel.empty()) {
+                if (cur.parentTreeIdx < 0 && freeShapes.Length() == 1 && !fallbackRootName.empty()) {
+                    partLabel = fallbackRootName;
+                } else {
+                    std::wostringstream oss;
+                    oss << L"Part " << std::setw(3) << std::setfill(L'0') << (outParts.size() + 1);
+                    partLabel = oss.str();
+                }
+            } else {
+                int cnt = ++partNameCounts[partLabel];
+                if (cnt > 1) {
+                    partLabel += L" #" + std::to_wstring(cnt);
+                }
+            }
+
+            int partIdx = static_cast<int>(outParts.size());
+            int nodeIdx = static_cast<int>(outTree.size());
+            outParts.push_back({partLabel, located, true, nodeIdx});
+
+            TreeNode leaf;
+            leaf.name = partLabel;
+            leaf.isAssembly = false;
+            leaf.parentIdx = cur.parentTreeIdx;
+            leaf.depth = cur.treeDepth;
+            leaf.partIdx = partIdx;
+            leaf.expanded = false;
+            outTree.push_back(std::move(leaf));
+            if (cur.parentTreeIdx >= 0) {
+                outTree[static_cast<size_t>(cur.parentTreeIdx)].children.push_back(nodeIdx);
+            }
+        }
 
         if (hasCol && outColors.size() < kMaxColorEntries) {
             outColors.emplace_back(located, curCol);
@@ -2858,6 +3078,7 @@ static bool ExtractXCAFShapesAndColors(
     }
 
     if (addedShapes == 0) return false;
+    PruneAndNormalizeModelTree(outTree, outParts);
     outShape = rootComp;
     return true;
 }
@@ -3044,9 +3265,12 @@ static void ExtractPartNamesFromWorkSession(
 static void CollectPartsFromShape(
     const TopoDS_Shape& rootShape,
     const std::unordered_map<const TopoDS_TShape*, std::wstring>& tshapeNames,
-    std::vector<PartEntry>& outParts)
+    std::vector<PartEntry>& outParts,
+    std::vector<TreeNode>& outTree,
+    const std::wstring& fallbackRootName = L"")
 {
     outParts.clear();
+    outTree.clear();
     if (rootShape.IsNull()) return;
 
     auto lookupName = [&](const TopoDS_Shape& s) -> std::wstring {
@@ -3060,14 +3284,16 @@ static void CollectPartsFromShape(
         std::wstring inheritedName;
         int depth = 0;
         bool isRoot = false;
+        int parentTreeIdx = -1;
+        int treeDepth = 0;
     };
 
     std::vector<Frame> stack;
     stack.reserve(256);
-    stack.push_back({rootShape, L"", 0, true});
+    stack.push_back({rootShape, L"", 0, true, -1, 0});
 
     constexpr int kMaxDepth = 24;
-    constexpr size_t kMaxParts = 1500;
+    constexpr size_t kMaxParts = 2000;
     std::unordered_map<std::wstring, int> nameCounts;
 
     while (!stack.empty() && outParts.size() < kMaxParts) {
@@ -3096,8 +3322,42 @@ static void CollectPartsFromShape(
             bool shouldExpand = cur.isRoot || hasCompoundChild || hasNamedChild ||
                                 (ownName.empty() && children.size() > 1 && children.size() <= 64);
             if (shouldExpand) {
+                // Unwrap unnamed single-child root wrapper compound cleanly (avoids redundant dummy root)
+                if (cur.isRoot && ownName.empty() && children.size() == 1 &&
+                    children[0].ShapeType() == TopAbs_COMPOUND) {
+                    stack.push_back({children[0], L"", cur.depth + 1, true, cur.parentTreeIdx, cur.treeDepth});
+                    continue;
+                }
+
+                // Create an Assembly node if this compound represents a real assembly/sub-assembly
+                int nextParent = cur.parentTreeIdx;
+                int nextTreeDepth = cur.treeDepth;
+                bool makeAsmNode = (children.size() > 1) || hasCompoundChild || !ownName.empty();
+                if (makeAsmNode) {
+                    std::wstring asmLabel = ownName;
+                    if (asmLabel.empty()) {
+                        asmLabel = (cur.parentTreeIdx < 0 && !fallbackRootName.empty())
+                                       ? fallbackRootName
+                                       : (L"組件 " + std::to_wstring(outTree.size() + 1));
+                    }
+                    int thisTreeIdx = static_cast<int>(outTree.size());
+                    TreeNode asmNode;
+                    asmNode.name = asmLabel;
+                    asmNode.isAssembly = true;
+                    asmNode.parentIdx = cur.parentTreeIdx;
+                    asmNode.depth = cur.treeDepth;
+                    asmNode.partIdx = -1;
+                    asmNode.expanded = (cur.treeDepth <= 1);
+                    outTree.push_back(std::move(asmNode));
+                    if (cur.parentTreeIdx >= 0) {
+                        outTree[static_cast<size_t>(cur.parentTreeIdx)].children.push_back(thisTreeIdx);
+                    }
+                    nextParent = thisTreeIdx;
+                    nextTreeDepth = cur.treeDepth + 1;
+                }
+
                 for (int i = static_cast<int>(children.size()) - 1; i >= 0; --i) {
-                    stack.push_back({children[static_cast<size_t>(i)], bestName, cur.depth + 1, false});
+                    stack.push_back({children[static_cast<size_t>(i)], bestName, cur.depth + 1, false, nextParent, nextTreeDepth});
                 }
                 continue;
             }
@@ -3106,27 +3366,49 @@ static void CollectPartsFromShape(
         // Leaf part! Give it a clear, unique display name
         std::wstring label = bestName;
         if (label.empty()) {
-            std::wostringstream oss;
-            oss << L"Part " << std::setw(3) << std::setfill(L'0') << (outParts.size() + 1);
-            label = oss.str();
+            if (cur.parentTreeIdx < 0 && !fallbackRootName.empty() && outParts.empty()) {
+                label = fallbackRootName;
+            } else {
+                std::wostringstream oss;
+                oss << L"Part " << std::setw(3) << std::setfill(L'0') << (outParts.size() + 1);
+                label = oss.str();
+            }
         } else {
             int cnt = ++nameCounts[label];
             if (cnt > 1) {
                 label += L" #" + std::to_wstring(cnt);
             }
         }
-        outParts.push_back({label, cur.shape, true});
+        int partIdx = static_cast<int>(outParts.size());
+        int nodeIdx = static_cast<int>(outTree.size());
+        outParts.push_back({label, cur.shape, true, nodeIdx});
+
+        TreeNode leaf;
+        leaf.name = label;
+        leaf.isAssembly = false;
+        leaf.parentIdx = cur.parentTreeIdx;
+        leaf.depth = cur.treeDepth;
+        leaf.partIdx = partIdx;
+        leaf.expanded = false;
+        outTree.push_back(std::move(leaf));
+        if (cur.parentTreeIdx >= 0) {
+            outTree[static_cast<size_t>(cur.parentTreeIdx)].children.push_back(nodeIdx);
+        }
     }
 
     if (outParts.empty()) {
-        outParts.push_back({L"Part 001", rootShape, true});
+        std::wstring singleName = !fallbackRootName.empty() ? fallbackRootName : L"Part 001";
+        outParts.push_back({singleName, rootShape, true, 0});
+        outTree.clear();
     }
+    PruneAndNormalizeModelTree(outTree, outParts);
 }
 
 static void RunStepImportWorker(const std::wstring& wpath) {
     auto t0 = std::chrono::steady_clock::now();
     std::filesystem::path fsPath(wpath);
     std::wstring fileName = fsPath.filename().wstring();
+    std::wstring fileStem = fsPath.stem().wstring();
     std::string utf8Name = WideToUtf8(fileName);
 
     std::error_code ec;
@@ -3137,9 +3419,10 @@ static void RunStepImportWorker(const std::wstring& wpath) {
     TopoDS_Shape shape;
     std::vector<ShapeColorPair> extractedColors;
     std::vector<PartEntry> extractedParts;
+    std::vector<TreeNode> extractedTree;
     std::wstring stageErr;
 
-    // Helper: direct proven low-RAM STEPControl_Reader + zero-XCAF style & part-name extractor
+    // Helper: direct proven low-RAM STEPControl_Reader + zero-XCAF style & model-tree extractor
     auto runDirectStepLoad = [&](double pStart, double pMid, double pEnd) -> bool {
         bool okRead = false;
         bool openErr = false;
@@ -3167,16 +3450,16 @@ static void RunStepImportWorker(const std::wstring& wpath) {
             reader.TransferRoots(piTransfer->Start());
             shape = reader.OneShape();
 
-            // Extract original STEP colors + part names directly from WorkSession (zero XCAF doc overhead!)
+            // Extract original STEP colors + Creo assembly-part tree directly from WorkSession
             if (!shape.IsNull()) {
-                SetLoadingStage(L"擷取零件與色彩");
+                SetLoadingStage(L"擷取模型樹與色彩");
                 SafeInvoke([&]() {
                     ExtractStylesFromWorkSession(reader.WS(), shape, extractedColors);
                 });
                 SafeInvoke([&]() {
                     std::unordered_map<const TopoDS_TShape*, std::wstring> tshapeNames;
                     ExtractPartNamesFromWorkSession(reader.WS(), tshapeNames);
-                    CollectPartsFromShape(shape, tshapeNames, extractedParts);
+                    CollectPartsFromShape(shape, tshapeNames, extractedParts, extractedTree, fileStem);
                 });
             }
         }, &localErr);
@@ -3228,7 +3511,7 @@ static void RunStepImportWorker(const std::wstring& wpath) {
 
                 STEPCAFControl_Reader cafReader;
                 cafReader.SetColorMode(true);
-                cafReader.SetNameMode(false);
+                cafReader.SetNameMode(true);
                 cafReader.SetLayerMode(false);
                 cafReader.SetPropsMode(false);
                 cafReader.SetMetaMode(false);
@@ -3252,12 +3535,12 @@ static void RunStepImportWorker(const std::wstring& wpath) {
                     Handle(AppProgressIndicator) piTransfer = new AppProgressIndicator(g_app.loadProgress, 0.40, 0.68);
                     bool okXcaf = cafReader.Transfer(doc, piTransfer->Start());
                     if (okXcaf) {
-                        SetLoadingStage(L"擷取零件與色彩");
-                        ExtractXCAFShapesAndColors(doc, shape, extractedColors);
-                        if (!shape.IsNull()) {
+                        SetLoadingStage(L"擷取模型樹與色彩");
+                        ExtractXCAFShapesAndColors(doc, shape, extractedColors, extractedParts, extractedTree, fileStem);
+                        if (!shape.IsNull() && extractedParts.empty()) {
                             std::unordered_map<const TopoDS_TShape*, std::wstring> tshapeNames;
                             ExtractPartNamesFromWorkSession(cafReader.Reader().WS(), tshapeNames);
-                            CollectPartsFromShape(shape, tshapeNames, extractedParts);
+                            CollectPartsFromShape(shape, tshapeNames, extractedParts, extractedTree, fileStem);
                         }
                     }
                 }, &xcafErr);
@@ -3283,6 +3566,7 @@ static void RunStepImportWorker(const std::wstring& wpath) {
         if (shape.IsNull()) {
             extractedColors.clear();
             extractedParts.clear();
+            extractedTree.clear();
             SetLoadingStage(L"安全模式讀取");
             g_app.loadProgress.store(0.25, std::memory_order_relaxed);
             runDirectStepLoad(0.25, 0.50, 0.72);
@@ -3301,7 +3585,7 @@ static void RunStepImportWorker(const std::wstring& wpath) {
 
     if (extractedParts.empty()) {
         std::unordered_map<const TopoDS_TShape*, std::wstring> emptyNames;
-        CollectPartsFromShape(shape, emptyNames, extractedParts);
+        CollectPartsFromShape(shape, emptyNames, extractedParts, extractedTree, fileStem);
     }
 
     // Compute bounding box and adaptive deflection: tight enough to prevent thin-wall curved shell
@@ -3384,6 +3668,7 @@ static void RunStepImportWorker(const std::wstring& wpath) {
     res->shape = shape;
     res->colors = std::move(extractedColors);
     res->parts = std::move(extractedParts);
+    res->treeNodes = std::move(extractedTree);
     res->fileName = fileName;
     res->elapsedSec = sec;
     res->sizeX = x2 - x1;
@@ -3490,11 +3775,9 @@ static void SaveScreenshotDialog() {
     HCURSOR prevCur = SetCursor(LoadCursor(nullptr, IDC_WAIT));
 
     const bool doPureLineArt = g_app.pureLineArtExport;
-    const bool needTempPureWhite = doPureLineArt && (g_app.showStepColors || g_app.enableShading || g_app.creoShadedMode);
+    const bool needTempPureWhite = doPureLineArt && (g_app.showStepColors || g_app.enableShading);
     const bool savedStepColors = g_app.showStepColors;
     const bool savedShading = g_app.enableShading;
-    const bool savedCreoShaded = g_app.creoShadedMode;
-    const bool effectiveIntSil = doPureLineArt ? g_app.enableInternalSil : (g_app.enableInternalSil && !g_app.creoShadedMode);
 
     std::vector<uint8_t> expBeauty;
     std::vector<float> expInnerInk;
@@ -3510,7 +3793,6 @@ static void SaveScreenshotDialog() {
         if (needTempPureWhite) {
             g_app.showStepColors = false;
             g_app.enableShading = false;
-            g_app.creoShadedMode = false;
             ApplyShapeAppearance(true, false);
         }
 
@@ -3520,20 +3802,16 @@ static void SaveScreenshotDialog() {
         if (needTempPureWhite) {
             g_app.showStepColors = savedStepColors;
             g_app.enableShading = savedShading;
-            g_app.creoShadedMode = savedCreoShaded;
             ApplyShapeAppearance(true, false);
         }
 
         if (!okCap) return;
 
         std::vector<float> expOuterDist, expOuterWeight, expIntSilDist, expInnerDist;
-        std::vector<int> expOuterNearest, expOuterSeeds, expIntSilNearest;
+        std::vector<int> expOuterNearest, expOuterSeeds;
 
         ComputeOuterSilhouetteData(expW, expH, expObjMask, expOuterDist, expOuterNearest, expOuterSeeds);
         ComputeOuterStyleWeights(expW, expH, expObjMask, expDepth, expHasDepth, expOuterSeeds, g_app.outerStyle, expOuterWeight);
-        if (effectiveIntSil) {
-            ComputeInternalSilhouettesEDT(expW, expH, expObjMask, expDepth, expNormZ, expHasDepth, expIntSilDist, expIntSilNearest);
-        }
 
         std::vector<uint8_t> expBGRA;
         CompositeLineArtBGRA(
@@ -3542,7 +3820,7 @@ static void SaveScreenshotDialog() {
             expInnerInk, expInnerDist,
             expObjMask,
             expOuterDist, expOuterNearest, expOuterWeight,
-            effectiveIntSil, expIntSilDist,
+            false, expIntSilDist,
             g_app.outerWidth * scale, g_app.innerWidth * scale,
             1.0f,
             g_app.transparentExport || doPureLineArt,
@@ -3554,12 +3832,9 @@ static void SaveScreenshotDialog() {
 
     // Ensure original display flags are always restored even if an exception occurred
     if (needTempPureWhite &&
-        (g_app.showStepColors != savedStepColors ||
-         g_app.enableShading != savedShading ||
-         g_app.creoShadedMode != savedCreoShaded)) {
+        (g_app.showStepColors != savedStepColors || g_app.enableShading != savedShading)) {
         g_app.showStepColors = savedStepColors;
         g_app.enableShading = savedShading;
-        g_app.creoShadedMode = savedCreoShaded;
         ApplyShapeAppearance(true, false);
     }
 
@@ -3593,7 +3868,7 @@ static void SaveScreenshotDialog() {
     }
 }
 
-static void CopyCurrentViewToClipboard() {
+static void CopyCurrentViewToClipboard(CopyMode mode = CopyMode::Current) {
     if (g_app.isLoading.load()) {
         SetStatusBadge(true, L"模型載入中，請稍候...", true);
         return;
@@ -3605,11 +3880,17 @@ static void CopyCurrentViewToClipboard() {
     int baseW = std::max(100, static_cast<int>(rc.right - rc.left));
     int baseH = std::max(100, static_cast<int>(rc.bottom - rc.top));
 
-    SetStatusBadge(true, L"正在複製高畫質圖片到剪貼簿...", true);
-    HCURSOR prevCur = SetCursor(LoadCursor(nullptr, IDC_WAIT));
+    const bool doPureLineArt = (mode == CopyMode::PureLineArt);
+    const bool doTransparent = (mode == CopyMode::TransparentPng || mode == CopyMode::PureLineArt);
+    const bool needTempPureWhite = doPureLineArt && (g_app.showStepColors || g_app.enableShading);
+    const bool savedStepColors = g_app.showStepColors;
+    const bool savedShading = g_app.enableShading;
 
-    const bool doPureLineArt = g_app.pureLineArtExport && !g_app.showStepColors && !g_app.enableShading && !g_app.creoShadedMode;
-    const bool effectiveIntSil = g_app.enableInternalSil && !g_app.creoShadedMode;
+    const wchar_t* busyMsg = doPureLineArt
+                                 ? L"正在複製純線稿到剪貼簿..."
+                                 : (doTransparent ? L"正在複製去背 PNG 到剪貼簿..." : L"正在複製高畫質圖片到剪貼簿...");
+    SetStatusBadge(true, busyMsg, true);
+    HCURSOR prevCur = SetCursor(LoadCursor(nullptr, IDC_WAIT));
 
     bool okCopy = false;
     int copyW = baseW;
@@ -3617,8 +3898,9 @@ static void CopyCurrentViewToClipboard() {
     std::wstring err;
 
     bool safeOk = SafeInvoke([&]() {
-        // Fast path: always copy at 2x high-res directly reusing cached 2x2 SSAA buffers (clean, no selection tint!)
-        if (g_app.hasComposite && g_app.cachedSS == 2 &&
+        // Fast path: reuse cached 2x2 SSAA buffers directly when no temporary appearance switch is needed
+        if (!needTempPureWhite &&
+            g_app.hasComposite && g_app.cachedSS == 2 &&
             !g_app.cachedBeautyRGB.empty() && !g_app.cachedObjMask.empty() &&
             g_app.cachedRenderW > 0 && g_app.cachedRenderH > 0)
         {
@@ -3632,10 +3914,10 @@ static void CopyCurrentViewToClipboard() {
                 g_app.cachedInnerInk, g_app.cachedInnerDist,
                 g_app.cachedObjMask,
                 g_app.cachedOuterDist, g_app.cachedOuterNearest, g_app.cachedOuterWeight,
-                effectiveIntSil, g_app.cachedIntSilDist,
+                false, g_app.cachedIntSilDist,
                 g_app.outerWidth * 2.0f, g_app.innerWidth * 2.0f,
                 1.0f,
-                g_app.transparentExport || doPureLineArt,
+                doTransparent,
                 hiBGRA,
                 doPureLineArt);
             okCopy = CopyBGRAtoClipboardForPPT(g_app.hwndMain, copyW, copyH, hiBGRA.data());
@@ -3650,23 +3932,32 @@ static void CopyCurrentViewToClipboard() {
         copyW = static_cast<int>(std::lround(baseW * scale));
         copyH = static_cast<int>(std::lround(baseH * scale));
 
+        if (needTempPureWhite) {
+            g_app.showStepColors = false;
+            g_app.enableShading = false;
+            ApplyShapeAppearance(true, false);
+        }
+
         std::vector<uint8_t> expBeauty, expObjMask, expBGRA;
         std::vector<float> expInnerInk, expDepth, expNormZ;
         bool expHasDepth = false;
 
-        if (!CaptureBeautyAndDepthNormal(
-                copyW, copyH, scale, expBeauty, expInnerInk, expObjMask, expDepth, expNormZ, expHasDepth)) {
-            return;
+        bool capOk = CaptureBeautyAndDepthNormal(
+            copyW, copyH, scale, expBeauty, expInnerInk, expObjMask, expDepth, expNormZ, expHasDepth);
+
+        if (needTempPureWhite) {
+            g_app.showStepColors = savedStepColors;
+            g_app.enableShading = savedShading;
+            ApplyShapeAppearance(true, false);
         }
 
+        if (!capOk) return;
+
         std::vector<float> expOuterDist, expOuterWeight, expIntSilDist, expInnerDist;
-        std::vector<int> expOuterNearest, expOuterSeeds, expIntSilNearest;
+        std::vector<int> expOuterNearest, expOuterSeeds;
 
         ComputeOuterSilhouetteData(copyW, copyH, expObjMask, expOuterDist, expOuterNearest, expOuterSeeds);
         ComputeOuterStyleWeights(copyW, copyH, expObjMask, expDepth, expHasDepth, expOuterSeeds, g_app.outerStyle, expOuterWeight);
-        if (effectiveIntSil) {
-            ComputeInternalSilhouettesEDT(copyW, copyH, expObjMask, expDepth, expNormZ, expHasDepth, expIntSilDist, expIntSilNearest);
-        }
 
         CompositeLineArtBGRA(
             copyW, copyH,
@@ -3674,23 +3965,36 @@ static void CopyCurrentViewToClipboard() {
             expInnerInk, expInnerDist,
             expObjMask,
             expOuterDist, expOuterNearest, expOuterWeight,
-            effectiveIntSil, expIntSilDist,
+            false, expIntSilDist,
             g_app.outerWidth * scale, g_app.innerWidth * scale,
             1.0f,
-            g_app.transparentExport || doPureLineArt,
+            doTransparent,
             expBGRA,
             doPureLineArt);
 
         okCopy = CopyBGRAtoClipboardForPPT(g_app.hwndMain, copyW, copyH, expBGRA.data());
     }, &err);
 
+    if (needTempPureWhite &&
+        (g_app.showStepColors != savedStepColors || g_app.enableShading != savedShading)) {
+        g_app.showStepColors = savedStepColors;
+        g_app.enableShading = savedShading;
+        ApplyShapeAppearance(true, false);
+    }
+
     SetCursor(prevCur);
 
     if (safeOk && okCopy) {
         g_app.copyFeedbackActive = true;
+        g_app.copyFeedbackLabel = doPureLineArt
+                                      ? L"已複製線稿!"
+                                      : (doTransparent ? L"已複製去背!" : L"已複製圖片!");
         SetTimer(g_app.hwndMain, TIMER_COPY_FEEDBACK, 1800, nullptr);
+        const wchar_t* donePrefix = doPureLineArt
+                                        ? L"已複製純線稿到剪貼簿"
+                                        : (doTransparent ? L"已複製去背 PNG 到剪貼簿" : L"已複製圖片到剪貼簿");
         std::wostringstream oss;
-        oss << L"已複製圖片到剪貼簿 (" << copyW << L"×" << copyH << L")";
+        oss << donePrefix << L" (" << copyW << L"×" << copyH << L")";
         SetStatusBadge(false, oss.str(), true);
         RepaintTopBarNow();
     } else {
@@ -3991,7 +4295,7 @@ static void ComputePanelLayout(int w, int h) {
         Sf(30.0f) + statusH + Sf(8.0f) +    // Brand header + status/progress
         Sf(42.0f) +                         // Open STEP button
         Sf(156.0f) + Sf(8.0f) +             // Card 01
-        Sf(124.0f) + Sf(8.0f) +             // Card 02
+        Sf(76.0f) + Sf(8.0f) +              // Card 02 (2 toggles: STEP Color + Soft Shading)
         Sf(116.0f) + Sf(8.0f) +             // Card 03
         Sf(70.0f) + Sf(12.0f);              // Min Footer + bottom padding
     const float totalNaturalH = contentTop + fixedBlocksH;
@@ -4009,10 +4313,12 @@ static void ComputePanelLayout(int w, int h) {
     L.btnOpen = {pad, y, cw, Sf(35.0f)};
     y += Sf(42.0f);
 
-    // Card 01: Line Weights + 4-Mode Perspective Style Selector
+    // Card 01: Line Weights + 4-Mode Perspective Style Selector + Clickable Numeric px Input Badges
     const float cPad = Sf(11.0f);
     const float innerW = cw - cPad * 2.0f;
-    L.cardWeights = {pad, y, cw, Sf(156.0f)};
+    const float badgeW = Sf(60.0f);
+    L.cardWeights      = {pad, y, cw, Sf(156.0f)};
+    L.outerValueBadge  = {pad + cPad + innerW - badgeW, y + Sf(27.0f), badgeW, Sf(19.0f)};
     L.sliderOuterHit   = {pad + cPad, y + Sf(45.0f), innerW, Sf(22.0f)};
     L.sliderOuterTrack = {pad + cPad + Sf(7.0f), y + Sf(53.0f), innerW - Sf(14.0f), Sf(6.0f)};
 
@@ -4024,16 +4330,15 @@ static void ComputePanelLayout(int w, int h) {
     L.btnStyleLight   = {pad + cPad + (sw + sGap) * 2.0f, sy, sw, Sf(23.0f)};
     L.btnStyleUniform = {pad + cPad + (sw + sGap) * 3.0f, sy, sw, Sf(23.0f)};
 
+    L.innerValueBadge  = {pad + cPad + innerW - badgeW, y + Sf(105.0f), badgeW, Sf(19.0f)};
     L.sliderInnerHit   = {pad + cPad, y + Sf(124.0f), innerW, Sf(22.0f)};
     L.sliderInnerTrack = {pad + cPad + Sf(7.0f), y + Sf(132.0f), innerW - Sf(14.0f), Sf(6.0f)};
     y += L.cardWeights.h + Sf(8.0f);
 
-    // Card 02: Appearance & Display (STEP Color, Soft Shading, Internal Silhouettes, Creo Shaded)
-    L.cardDisplay = {pad, y, cw, Sf(124.0f)};
-    L.toggleStepColor   = {pad + cPad, y + Sf(26.0f), innerW, Sf(22.0f)};
-    L.toggleShading     = {pad + cPad, y + Sf(50.0f), innerW, Sf(22.0f)};
-    L.toggleInternalSil = {pad + cPad, y + Sf(74.0f), innerW, Sf(22.0f)};
-    L.toggleCreoShaded  = {pad + cPad, y + Sf(98.0f), innerW, Sf(22.0f)};
+    // Card 02: Appearance & Display (STEP Color + Soft Shading)
+    L.cardDisplay = {pad, y, cw, Sf(76.0f)};
+    L.toggleStepColor = {pad + cPad, y + Sf(26.0f), innerW, Sf(22.0f)};
+    L.toggleShading   = {pad + cPad, y + Sf(50.0f), innerW, Sf(22.0f)};
     y += L.cardDisplay.h + Sf(8.0f);
 
     // Card 03: Always High-Res Export Options & CTA
@@ -4051,16 +4356,16 @@ static void ComputePanelLayout(int w, int h) {
 static UiItemId HitTestPanel(float x, float y) {
     const auto& L = g_app.layout;
     if (L.btnOpen.Contains(x, y)) return UiItemId::BtnOpen;
+    if (L.outerValueBadge.Contains(x, y)) return UiItemId::EditOuterPx;
     if (L.sliderOuterHit.Contains(x, y)) return UiItemId::SliderOuter;
     if (L.btnStyleHybrid.Contains(x, y)) return UiItemId::StyleHybrid;
     if (L.btnStyleDepth.Contains(x, y)) return UiItemId::StyleDepth;
     if (L.btnStyleLight.Contains(x, y)) return UiItemId::StyleLight;
     if (L.btnStyleUniform.Contains(x, y)) return UiItemId::StyleUniform;
+    if (L.innerValueBadge.Contains(x, y)) return UiItemId::EditInnerPx;
     if (L.sliderInnerHit.Contains(x, y)) return UiItemId::SliderInner;
     if (L.toggleStepColor.Contains(x, y)) return UiItemId::ToggleStepColor;
     if (L.toggleShading.Contains(x, y)) return UiItemId::ToggleShading;
-    if (L.toggleInternalSil.Contains(x, y)) return UiItemId::ToggleInternalSil;
-    if (L.toggleCreoShaded.Contains(x, y)) return UiItemId::ToggleCreoShaded;
     if (L.toggleTransparent.Contains(x, y)) return UiItemId::ToggleTransparent;
     if (L.togglePureLineArt.Contains(x, y)) return UiItemId::TogglePureLineArt;
     if (L.btnExport.Contains(x, y)) return UiItemId::BtnExport;
@@ -4409,10 +4714,13 @@ static void DrawToggleRow(
 static void DrawCustomSlider(
     Gdiplus::Graphics& g,
     const UiRect& trackRc,
+    const UiRect& badgeRc,
     float labelX, float labelY, float labelW,
     const std::wstring& title,
     float value, float minVal, float maxVal,
     bool active,
+    bool badgeHovered,
+    bool badgeEditing,
     const Gdiplus::Font& labelFont,
     const Gdiplus::Font& badgeFont)
 {
@@ -4420,16 +4728,24 @@ static void DrawCustomSlider(
     sfNear.SetAlignment(Gdiplus::StringAlignmentNear);
     sfNear.SetLineAlignment(Gdiplus::StringAlignmentCenter);
     Gdiplus::SolidBrush darkBr(kColDark);
-    g.DrawString(title.c_str(), -1, &labelFont, Gdiplus::RectF(labelX, labelY, labelW - Sf(60.0f), Sf(19.0f)), &sfNear, &darkBr);
+    g.DrawString(title.c_str(), -1, &labelFont, Gdiplus::RectF(labelX, labelY, labelW - badgeRc.w - Sf(4.0f), Sf(19.0f)), &sfNear, &darkBr);
 
-    std::wstring valStr = FormatFloat1(value) + L" px";
-    UiRect badgeRc = {labelX + labelW - Sf(56.0f), labelY + Sf(0.5f), Sf(56.0f), Sf(18.0f)};
-    FillRoundRect(g, badgeRc, Sf(9.0f), active ? kColOrange : kColOrangeSoft);
-    Gdiplus::StringFormat sfCenter;
-    sfCenter.SetAlignment(Gdiplus::StringAlignmentCenter);
-    sfCenter.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-    Gdiplus::SolidBrush badgeTxtBr(active ? kColWhite : kColOrangeText);
-    g.DrawString(valStr.c_str(), -1, &badgeFont, Gdiplus::RectF(badgeRc.x, badgeRc.y, badgeRc.w, badgeRc.h), &sfCenter, &badgeTxtBr);
+    if (badgeEditing) {
+        FillRoundRect(g, badgeRc, Sf(9.0f), kColWhite);
+        DrawRoundRectBorder(g, badgeRc, Sf(9.0f), kColOrange, Sf(1.8f));
+    } else {
+        Gdiplus::Color badgeBg = active ? kColOrange : (badgeHovered ? kColWhite : kColOrangeSoft);
+        Gdiplus::Color badgeBd = (badgeHovered || active) ? kColOrange : kColCardBorder;
+        Gdiplus::Color badgeTxt = active ? kColWhite : kColOrangeText;
+        FillRoundRect(g, badgeRc, Sf(9.0f), badgeBg);
+        DrawRoundRectBorder(g, badgeRc, Sf(9.0f), badgeBd, badgeHovered ? Sf(1.5f) : Sf(1.0f));
+        std::wstring valStr = FormatFloat1(value) + L" px";
+        Gdiplus::StringFormat sfCenter;
+        sfCenter.SetAlignment(Gdiplus::StringAlignmentCenter);
+        sfCenter.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        Gdiplus::SolidBrush badgeTxtBr(badgeTxt);
+        g.DrawString(valStr.c_str(), -1, &badgeFont, Gdiplus::RectF(badgeRc.x, badgeRc.y, badgeRc.w, badgeRc.h), &sfCenter, &badgeTxtBr);
+    }
 
     FillRoundRect(g, trackRc, trackRc.h * 0.5f, kColTrackBg);
 
@@ -4620,10 +4936,12 @@ static void PaintSidebar(HWND hwnd, HDC hdc) {
         DrawSectionHeader(g, L.cardWeights.x + cPad, L.cardWeights.y + Sf(7.0f), L"01", L"線稿粗細與透視質感", fSecNum, fSecTitle);
 
         DrawCustomSlider(
-            g, L.sliderOuterTrack,
+            g, L.sliderOuterTrack, L.outerValueBadge,
             L.cardWeights.x + cPad, L.cardWeights.y + Sf(27.0f), L.cardWeights.w - cPad * 2.0f,
             L"最外圍輪廓 (Outer)", g_app.outerWidth, 0.0f, 12.0f,
             g_app.hoverItem == UiItemId::SliderOuter || g_app.draggingSlider == UiItemId::SliderOuter,
+            g_app.hoverItem == UiItemId::EditOuterPx,
+            g_app.editingSlider == UiItemId::EditOuterPx,
             fLabel, fBadge);
 
         auto drawStylePill = [&](const UiRect& r, UiItemId id, OuterLineStyle st, const std::wstring& txt) {
@@ -4640,10 +4958,12 @@ static void PaintSidebar(HWND hwnd, HDC hdc) {
         drawStylePill(L.btnStyleUniform, UiItemId::StyleUniform, OuterLineStyle::Uniform, L"均勻");
 
         DrawCustomSlider(
-            g, L.sliderInnerTrack,
+            g, L.sliderInnerTrack, L.innerValueBadge,
             L.cardWeights.x + cPad, L.cardWeights.y + Sf(105.0f), L.cardWeights.w - cPad * 2.0f,
             L"內部特徵線 (Inner)", g_app.innerWidth, 0.0f, 5.0f,
             g_app.hoverItem == UiItemId::SliderInner || g_app.draggingSlider == UiItemId::SliderInner,
+            g_app.hoverItem == UiItemId::EditInnerPx,
+            g_app.editingSlider == UiItemId::EditInnerPx,
             fLabel, fBadge);
 
         // 5. Card 02: Appearance & Display Options
@@ -4651,14 +4971,10 @@ static void PaintSidebar(HWND hwnd, HDC hdc) {
         DrawRoundRectBorder(g, L.cardDisplay, Sf(15.0f), kColCardBorder, 1.2f);
         DrawSectionHeader(g, L.cardDisplay.x + cPad, L.cardDisplay.y + Sf(7.0f), L"02", L"模型上色與顯示", fSecNum, fSecTitle);
 
-        DrawToggleRow(g, L.toggleStepColor,   L"保留原 STEP 模型上色", g_app.showStepColors,
+        DrawToggleRow(g, L.toggleStepColor, L"保留原 STEP 模型上色", g_app.showStepColors,
                       g_app.hoverItem == UiItemId::ToggleStepColor, fLabel);
-        DrawToggleRow(g, L.toggleShading,     L"立體柔和陰影 (Shading)", g_app.enableShading,
+        DrawToggleRow(g, L.toggleShading,   L"立體柔和陰影 (Shading)", g_app.enableShading,
                       g_app.hoverItem == UiItemId::ToggleShading, fLabel);
-        DrawToggleRow(g, L.toggleInternalSil, L"補齊內部遮擋輪廓線", g_app.enableInternalSil,
-                      g_app.hoverItem == UiItemId::ToggleInternalSil, fLabel);
-        DrawToggleRow(g, L.toggleCreoShaded,  L"純著色模式 (無內部線)", g_app.creoShadedMode,
-                      g_app.hoverItem == UiItemId::ToggleCreoShaded, fLabel);
 
         // 6. Card 03: Always High-Res PNG Export Options
         FillRoundRect(g, L.cardExport, Sf(15.0f), kColCardBg);
@@ -4730,7 +5046,126 @@ static void UpdateSliderFromMouseX(UiItemId sliderId, float mx, bool isRelease =
     });
 }
 
+static void CloseInlinePxEditor(bool commit) {
+    if (!g_app.hwndInlineEdit || g_app.committingInlineEdit) return;
+    g_app.committingInlineEdit = true;
+
+    HWND hEdit = g_app.hwndInlineEdit;
+    UiItemId which = g_app.editingSlider;
+    wchar_t buf[64] = {};
+    if (commit) {
+        GetWindowTextW(hEdit, buf, 63);
+    }
+
+    g_app.hwndInlineEdit = nullptr;
+    g_app.editingSlider = UiItemId::None;
+    g_app.origInlineEditProc = nullptr;
+    DestroyWindow(hEdit);
+
+    if (commit && (which == UiItemId::EditOuterPx || which == UiItemId::EditInnerPx)) {
+        // Trim leading whitespace and parse decimal number (tolerates trailing "px")
+        const wchar_t* p = buf;
+        while (*p == L' ' || *p == L'\t') ++p;
+        wchar_t* endPtr = nullptr;
+        double parsed = std::wcstod(p, &endPtr);
+        if (endPtr != p && std::isfinite(parsed)) {
+            SafeInvoke([&]() {
+                if (which == UiItemId::EditOuterPx) {
+                    float clamped = static_cast<float>(std::clamp(std::round(parsed * 10.0) / 10.0, 0.0, 12.0));
+                    g_app.outerWidth = clamped;
+                    RecompositeFromCache(L"已套用｜外框 " + FormatFloat1(g_app.outerWidth) + L" px");
+                } else {
+                    float clamped = static_cast<float>(std::clamp(std::round(parsed * 10.0) / 10.0, 0.0, 5.0));
+                    g_app.innerWidth = clamped;
+                    ApplyShapeAppearance(true, true);
+                    SetStatusBadge(false, L"已套用｜內線 " + FormatFloat1(g_app.innerWidth) + L" px", true);
+                }
+            });
+        }
+    }
+
+    g_app.committingInlineEdit = false;
+    if (g_app.hwndPanel) {
+        InvalidateRect(g_app.hwndPanel, nullptr, FALSE);
+        UpdateWindow(g_app.hwndPanel);
+    }
+}
+
+static LRESULT CALLBACK InlinePxEditSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_KEYDOWN) {
+        if (wParam == VK_RETURN) {
+            CloseInlinePxEditor(true);
+            return 0;
+        }
+        if (wParam == VK_ESCAPE) {
+            CloseInlinePxEditor(false);
+            return 0;
+        }
+    } else if (msg == WM_CHAR) {
+        if (wParam == L'\r' || wParam == 0x1B) {
+            return 0; // Suppress default Windows error beep on Enter/Esc in single-line EDIT
+        }
+    }
+    if (g_app.origInlineEditProc) {
+        return CallWindowProcW(g_app.origInlineEditProc, hwnd, msg, wParam, lParam);
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+static void OpenInlinePxEditor(UiItemId which) {
+    if (g_app.isLoading.load() || !g_app.hwndPanel) return;
+    if (which != UiItemId::EditOuterPx && which != UiItemId::EditInnerPx) return;
+
+    if (g_app.hwndInlineEdit) {
+        if (g_app.editingSlider == which) return;
+        CloseInlinePxEditor(true);
+    }
+
+    const UiRect& badge = (which == UiItemId::EditOuterPx) ? g_app.layout.outerValueBadge : g_app.layout.innerValueBadge;
+    const float curVal = (which == UiItemId::EditOuterPx) ? g_app.outerWidth : g_app.innerWidth;
+    std::wstring initTxt = FormatFloat1(curVal);
+
+    if (!g_app.hInlineEditFont) {
+        g_app.hInlineEditFont = CreateFontW(
+            -Si(12.0f), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft JhengHei");
+    }
+    if (!g_app.hInlineEditBg) {
+        g_app.hInlineEditBg = CreateSolidBrush(RGB(255, 255, 255));
+    }
+
+    int ex = static_cast<int>(std::lround(badge.x + Sf(5.0f)));
+    int ey = static_cast<int>(std::lround(badge.y + Sf(2.5f)));
+    int ew = std::max(18, static_cast<int>(std::lround(badge.w - Sf(10.0f))));
+    int eh = std::max(12, static_cast<int>(std::lround(badge.h - Sf(4.5f))));
+
+    g_app.editingSlider = which;
+    HWND hEdit = CreateWindowExW(
+        0, L"EDIT", initTxt.c_str(),
+        WS_CHILD | WS_VISIBLE | ES_CENTER | ES_AUTOHSCROLL,
+        ex, ey, ew, eh,
+        g_app.hwndPanel, reinterpret_cast<HMENU>(static_cast<INT_PTR>(9001)),
+        GetModuleHandleW(nullptr), nullptr);
+    if (!hEdit) {
+        g_app.editingSlider = UiItemId::None;
+        return;
+    }
+
+    g_app.hwndInlineEdit = hEdit;
+    SendMessageW(hEdit, WM_SETFONT, reinterpret_cast<WPARAM>(g_app.hInlineEditFont), TRUE);
+    SendMessageW(hEdit, EM_LIMITTEXT, 8, 0);
+    g_app.origInlineEditProc = reinterpret_cast<WNDPROC>(
+        SetWindowLongPtrW(hEdit, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(InlinePxEditSubclassProc)));
+
+    InvalidateRect(g_app.hwndPanel, nullptr, FALSE);
+    UpdateWindow(g_app.hwndPanel);
+    SetFocus(hEdit);
+    SendMessageW(hEdit, EM_SETSEL, 0, -1);
+}
+
 static void HandlePanelMouseWheel(WPARAM wParam) {
+    if (g_app.hwndInlineEdit) CloseInlinePxEditor(true);
     if (g_app.panelMaxScroll <= 0.5f || !g_app.hwndPanel) return;
     int delta = GET_WHEEL_DELTA_WPARAM(wParam);
     float step = -static_cast<float>(delta) * Sf(0.35f);
@@ -4787,20 +5222,6 @@ static void ExecutePanelClick(UiItemId item) {
                 RepaintPanelNow();
                 ApplyShapeAppearance(true, true);
                 break;
-            case UiItemId::ToggleInternalSil:
-                g_app.enableInternalSil = !g_app.enableInternalSil;
-                RecompositeFromCache(g_app.enableInternalSil ? L"已開啟｜補齊內部遮擋線" : L"已關閉｜內部遮擋線");
-                RepaintPanelNow();
-                break;
-            case UiItemId::ToggleCreoShaded:
-                g_app.creoShadedMode = !g_app.creoShadedMode;
-                RepaintPanelNow();
-                ApplyShapeAppearance(true, true);
-                SetStatusBadge(false,
-                               g_app.creoShadedMode ? L"已開啟｜純著色模式（無內部線）"
-                                                    : L"已關閉｜恢復內部特徵線",
-                               true);
-                break;
             case UiItemId::ToggleTransparent:
                 g_app.transparentExport = !g_app.transparentExport;
                 SetStatusBadge(false, g_app.transparentExport ? L"匯出設定｜去背透明底" : L"匯出設定｜純白底", true);
@@ -4849,6 +5270,7 @@ static LRESULT CALLBACK PanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         case WM_ERASEBKGND:
             return 1;
         case WM_SIZE:
+            if (g_app.hwndInlineEdit) CloseInlinePxEditor(true);
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         case WM_PAINT: {
@@ -4858,14 +5280,34 @@ static LRESULT CALLBACK PanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             EndPaint(hwnd, &ps);
             return 0;
         }
+        case WM_CTLCOLOREDIT: {
+            if (reinterpret_cast<HWND>(lParam) == g_app.hwndInlineEdit) {
+                HDC hdcEdit = reinterpret_cast<HDC>(wParam);
+                SetTextColor(hdcEdit, RGB(198, 60, 8));
+                SetBkColor(hdcEdit, RGB(255, 255, 255));
+                return reinterpret_cast<LRESULT>(g_app.hInlineEditBg);
+            }
+            break;
+        }
+        case WM_COMMAND: {
+            if (reinterpret_cast<HWND>(lParam) == g_app.hwndInlineEdit && HIWORD(wParam) == EN_KILLFOCUS) {
+                CloseInlinePxEditor(true);
+                return 0;
+            }
+            break;
+        }
         case WM_MOUSEWHEEL: {
             HandlePanelMouseWheel(wParam);
             return 0;
         }
         case WM_SETCURSOR: {
             if (LOWORD(lParam) == HTCLIENT) {
-                bool interactive = (g_app.hoverItem != UiItemId::None || g_app.draggingSlider != UiItemId::None);
-                SetCursor(LoadCursor(nullptr, interactive ? IDC_HAND : IDC_ARROW));
+                if (g_app.hoverItem == UiItemId::EditOuterPx || g_app.hoverItem == UiItemId::EditInnerPx) {
+                    SetCursor(LoadCursor(nullptr, IDC_IBEAM));
+                } else {
+                    bool interactive = (g_app.hoverItem != UiItemId::None || g_app.draggingSlider != UiItemId::None);
+                    SetCursor(LoadCursor(nullptr, interactive ? IDC_HAND : IDC_ARROW));
+                }
                 return TRUE;
             }
             break;
@@ -4903,6 +5345,13 @@ static LRESULT CALLBACK PanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             float mx = static_cast<float>(GET_X_LPARAM(lParam));
             float my = static_cast<float>(GET_Y_LPARAM(lParam));
             UiItemId hit = HitTestPanel(mx, my);
+            if (hit == UiItemId::EditOuterPx || hit == UiItemId::EditInnerPx) {
+                OpenInlinePxEditor(hit);
+                return 0;
+            }
+            if (g_app.hwndInlineEdit) {
+                CloseInlinePxEditor(true);
+            }
             if (hit == UiItemId::SliderOuter || hit == UiItemId::SliderInner) {
                 g_app.draggingSlider = hit;
                 SetCapture(hwnd);
@@ -5197,8 +5646,8 @@ static void ComputeTopBarLayout(int w, int h) {
     T.btnPerspective = {x, by, Sf(62.0f), bh};
 
     // Right-aligned action pills at the top-right corner of the app
-    const float copyW = g_app.copyFeedbackActive ? Sf(102.0f) : Sf(96.0f);
-    const float partsW = Sf(106.0f);
+    const float copyW = Sf(108.0f);
+    const float partsW = Sf(114.0f);
     const float rx = static_cast<float>(w) - Sf(12.0f);
 
     T.btnCopyImage = {rx - copyW, by, copyW, bh};
@@ -5320,11 +5769,11 @@ static void PaintTopBar(HWND hwnd, HDC hdc) {
                          &sfPer, &perTxBr);
         }
 
-        // Parts Drawer toggle pill
+        // Creo Model Tree drawer toggle pill
         const int totalP = static_cast<int>(g_app.parts.size());
         const int visP = CountVisibleParts();
         std::wostringstream pLbl;
-        pLbl << L"零件 (";
+        pLbl << L"模型樹 (";
         if (visP < totalP) pLbl << visP << L"/" << totalP;
         else pLbl << totalP;
         pLbl << L")";
@@ -5336,13 +5785,13 @@ static void PaintTopBar(HWND hwnd, HDC hdc) {
         Gdiplus::Color pTc = pOpen ? kColWhite : (pHov ? kColOrangeText : kColDark);
         DrawPillButton(g, T.btnPartsToggle, pLbl.str(), fBtnSm, pBg, pBd, pTc, !pOpen);
 
-        // Top-right prominent Copy Image button (with vector copy icon)
+        // Top-right Copy Image dropdown button (Current / Transparent PNG / Pure Line-Art)
         bool cHov = isHov(TopBarItemId::BtnCopyImage);
         Gdiplus::Color cBg = g_app.copyFeedbackActive ? kColSuccess : (cHov ? kColOrange : kColDark);
         FillRoundRect(g, T.btnCopyImage, T.btnCopyImage.h * 0.5f, cBg);
 
         const float iconSz = Sf(12.5f);
-        const float iconX = T.btnCopyImage.x + Sf(11.0f);
+        const float iconX = T.btnCopyImage.x + Sf(10.0f);
         const float iconY = T.btnCopyImage.y + (T.btnCopyImage.h - iconSz) * 0.5f;
         if (g_app.copyFeedbackActive) {
             Gdiplus::Pen chkPen(kColWhite, Sf(2.0f));
@@ -5363,10 +5812,30 @@ static void PaintTopBar(HWND hwnd, HDC hdc) {
         sf.SetAlignment(Gdiplus::StringAlignmentCenter);
         sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
         Gdiplus::SolidBrush whiteBr(kColWhite);
-        const wchar_t* copyTxt = g_app.copyFeedbackActive ? L"已複製圖片!" : L"複製圖片";
-        g.DrawString(copyTxt, -1, &fBtnSm,
-                     Gdiplus::RectF(T.btnCopyImage.x + Sf(23.0f), T.btnCopyImage.y, T.btnCopyImage.w - Sf(28.0f), T.btnCopyImage.h),
-                     &sf, &whiteBr);
+        if (g_app.copyFeedbackActive) {
+            g.DrawString(g_app.copyFeedbackLabel.c_str(), -1, &fBtnSm,
+                         Gdiplus::RectF(T.btnCopyImage.x + Sf(23.0f), T.btnCopyImage.y,
+                                        T.btnCopyImage.w - Sf(28.0f), T.btnCopyImage.h),
+                         &sf, &whiteBr);
+        } else {
+            g.DrawString(L"複製圖片", -1, &fBtnSm,
+                         Gdiplus::RectF(T.btnCopyImage.x + Sf(22.0f), T.btnCopyImage.y,
+                                        T.btnCopyImage.w - Sf(38.0f), T.btnCopyImage.h),
+                         &sf, &whiteBr);
+            // Crisp downward dropdown chevron
+            float cx = T.btnCopyImage.x + T.btnCopyImage.w - Sf(12.5f);
+            float cy = T.btnCopyImage.y + T.btnCopyImage.h * 0.5f - Sf(1.0f);
+            Gdiplus::Pen chevPen(kColWhite, Sf(1.7f));
+            chevPen.SetStartCap(Gdiplus::LineCapRound);
+            chevPen.SetEndCap(Gdiplus::LineCapRound);
+            chevPen.SetLineJoin(Gdiplus::LineJoinRound);
+            Gdiplus::PointF cPts[3] = {
+                {cx - Sf(3.3f), cy - Sf(1.2f)},
+                {cx, cy + Sf(2.3f)},
+                {cx + Sf(3.3f), cy - Sf(1.2f)}
+            };
+            g.DrawLines(&chevPen, cPts, 3);
+        }
     }
 
     BitBlt(hdc, 0, 0, w, h, memDC, 0, 0, SRCCOPY);
@@ -5414,9 +5883,38 @@ static void ExecuteTopBarClick(TopBarItemId id) {
                 RepaintTopBarNow();
                 RepaintPartsPanelNow();
                 break;
-            case TopBarItemId::BtnCopyImage:
-                CopyCurrentViewToClipboard();
+            case TopBarItemId::BtnCopyImage: {
+                if (g_app.hwndInlineEdit) CloseInlinePxEditor(true);
+                HMENU hMenu = CreatePopupMenu();
+                if (!hMenu) {
+                    CopyCurrentViewToClipboard(CopyMode::Current);
+                    break;
+                }
+                AppendMenuW(hMenu, MF_STRING, 1, L"複製圖片（白底）");
+                AppendMenuW(hMenu, MF_STRING, 2, L"複製 PNG（去背）");
+                AppendMenuW(hMenu, MF_STRING, 3, L"複製純線稿（無底色僅留黑線）");
+
+                const auto& btn = g_app.topLayout.btnCopyImage;
+                POINT pt = {
+                    static_cast<LONG>(std::lround(btn.x + btn.w)),
+                    static_cast<LONG>(std::lround(btn.y + btn.h + Sf(3.0f)))
+                };
+                ClientToScreen(g_app.hwndTopBar, &pt);
+                SetForegroundWindow(g_app.hwndMain);
+                UINT cmd = TrackPopupMenuEx(
+                    hMenu, TPM_RIGHTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_LEFTBUTTON,
+                    pt.x, pt.y, g_app.hwndMain, nullptr);
+                DestroyMenu(hMenu);
+
+                if (cmd == 1) {
+                    CopyCurrentViewToClipboard(CopyMode::Current);
+                } else if (cmd == 2) {
+                    CopyCurrentViewToClipboard(CopyMode::TransparentPng);
+                } else if (cmd == 3) {
+                    CopyCurrentViewToClipboard(CopyMode::PureLineArt);
+                }
                 break;
+            }
             default:
                 break;
         }
@@ -5500,7 +5998,7 @@ static LRESULT CALLBACK TopBarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 }
 
 // -----------------------------------------------------------------------------
-// Collapsible Right-Side Parts Visibility & 3D Click-to-Jump Drawer
+// Collapsible Right-Side Creo-Style Hierarchical Model Tree Drawer
 // -----------------------------------------------------------------------------
 
 static void ComputePartsPanelLayout(int w, int h) {
@@ -5539,15 +6037,15 @@ static void ComputePartsPanelLayout(int w, int h) {
 
     const float listH = std::max(Sf(60.0f), static_cast<float>(h) - listTop - Sf(12.0f));
     P.listRect = {pad, listTop, cw, listH};
-    P.rowHeight = Sf(30.0f);
+    P.rowHeight = Sf(28.0f);
 
-    const float contentH = static_cast<float>(g_app.parts.size()) * P.rowHeight + Sf(8.0f);
+    const float contentH = static_cast<float>(g_app.visibleTreeRows.size()) * P.rowHeight + Sf(8.0f);
     g_app.partsMaxScroll = std::max(0.0f, contentH - listH);
     g_app.partsScrollY = std::clamp(g_app.partsScrollY, 0.0f, g_app.partsMaxScroll);
 }
 
-static void ScrollPartsListToRow(int rowIdx) {
-    if (rowIdx < 0 || rowIdx >= static_cast<int>(g_app.parts.size())) return;
+static void ScrollPartsListToRow(int visRowIdx) {
+    if (visRowIdx < 0 || visRowIdx >= static_cast<int>(g_app.visibleTreeRows.size())) return;
     if (g_app.hwndPartsPanel) {
         RECT rc;
         GetClientRect(g_app.hwndPartsPanel, &rc);
@@ -5558,9 +6056,16 @@ static void ScrollPartsListToRow(int rowIdx) {
         }
     }
     const auto& P = g_app.partsLayout;
-    const float rowCenter = static_cast<float>(rowIdx) * P.rowHeight + P.rowHeight * 0.5f;
+    const float rowCenter = static_cast<float>(visRowIdx) * P.rowHeight + P.rowHeight * 0.5f;
     const float targetScroll = rowCenter - P.listRect.h * 0.42f;
     g_app.partsScrollY = std::clamp(targetScroll, 0.0f, g_app.partsMaxScroll);
+}
+
+static void ScrollPartsListToPart(int partIdx) {
+    int visRow = ExpandAncestorsOfPart(partIdx);
+    if (visRow >= 0) {
+        ScrollPartsListToRow(visRow);
+    }
 }
 
 static void HandleViewportPartLeftClick(int x, int y) {
@@ -5581,7 +6086,7 @@ static void HandleViewportPartLeftClick(int x, int y) {
             LayoutMainChildWindows();
         }
         if (g_app.primarySelectedPart >= 0) {
-            ScrollPartsListToRow(g_app.primarySelectedPart);
+            ScrollPartsListToPart(g_app.primarySelectedPart);
         }
         RepaintTopBarNow();
         RepaintPartsPanelNow();
@@ -5633,7 +6138,7 @@ static void HandleViewportPartRightClick(int x, int y) {
             }
         }
         if (g_app.showPartsPanel) {
-            ScrollPartsListToRow(hit);
+            ScrollPartsListToPart(hit);
             RepaintPartsPanelNow();
         }
         RecompositeFromCache();
@@ -5650,7 +6155,7 @@ static void HandleViewportPartRightClick(int x, int y) {
             AppendMenuW(hMenu, MF_STRING, CMD_SHOW_ALL,  L"顯示全部零件");
         } else {
             const std::wstring& nm = g_app.parts[static_cast<size_t>(hit)].name;
-            AppendMenuW(hMenu, MF_STRING, CMD_LOCATE,    (L"在零件清單中定位：" + nm).c_str());
+            AppendMenuW(hMenu, MF_STRING, CMD_LOCATE,    (L"在模型樹中定位：" + nm).c_str());
             AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(hMenu, MF_STRING, CMD_HIDE,      L"隱藏此零件");
             AppendMenuW(hMenu, MF_STRING, CMD_ISOLATE,   L"獨顯此零件（並自動置中）");
@@ -5679,7 +6184,7 @@ static void HandleViewportPartRightClick(int x, int y) {
             g_app.showPartsPanel = true;
             LayoutMainChildWindows();
         }
-        ScrollPartsListToRow(hit);
+        ScrollPartsListToPart(hit);
         RepaintTopBarNow();
         RepaintPartsPanelNow();
     } else if (cmd == CMD_HIDE && !g_app.selectedParts.empty()) {
@@ -5689,7 +6194,7 @@ static void HandleViewportPartRightClick(int x, int y) {
             }
         }
         if (g_app.showPartsPanel && g_app.primarySelectedPart >= 0) {
-            ScrollPartsListToRow(g_app.primarySelectedPart);
+            ScrollPartsListToPart(g_app.primarySelectedPart);
         }
         RepaintTopBarNow();
         RepaintPartsPanelNow();
@@ -5699,7 +6204,7 @@ static void HandleViewportPartRightClick(int x, int y) {
             g_app.parts[static_cast<size_t>(i)].visible = IsPartSelected(i);
         }
         if (g_app.showPartsPanel && g_app.primarySelectedPart >= 0) {
-            ScrollPartsListToRow(g_app.primarySelectedPart);
+            ScrollPartsListToPart(g_app.primarySelectedPart);
         }
         RepaintTopBarNow();
         RepaintPartsPanelNow();
@@ -5727,19 +6232,132 @@ static void HandlePartsMouseWheel(WPARAM wParam) {
     }
 }
 
-static UiRect GetPartIsolateRect(int rowIdx) {
+static float GetTreeRowIndentX(int depth) {
+    const float indentStep = Sf(13.0f);
+    return g_app.partsLayout.listRect.x + Sf(7.0f) + static_cast<float>(std::min(depth, 6)) * indentStep;
+}
+
+static UiRect GetPartIsolateRect(int visRowIdx) {
     const auto& P = g_app.partsLayout;
-    const float ry = P.listRect.y + Sf(4.0f) + static_cast<float>(rowIdx) * P.rowHeight - g_app.partsScrollY;
-    const float btnW = Sf(40.0f);
-    const float btnH = Sf(20.0f);
+    const float ry = P.listRect.y + Sf(4.0f) + static_cast<float>(visRowIdx) * P.rowHeight - g_app.partsScrollY;
+    const float btnW = Sf(38.0f);
+    const float btnH = Sf(19.0f);
     return {P.listRect.x + P.listRect.w - btnW - Sf(10.0f), ry + (P.rowHeight - btnH) * 0.5f, btnW, btnH};
 }
 
-static void HitTestPartsPanel(float x, float y, PartsActionId& outAct, int& outRow, bool& outIsolate, bool& outCheckbox) {
+// Creo-inspired miniature 3D isometric stacked blocks icon for Assemblies (.asm)
+static void DrawCreoAssemblyIcon(Gdiplus::Graphics& g, float x, float y, float sz, bool dimmed) {
+    const BYTE a = dimmed ? 120 : 255;
+    Gdiplus::SolidBrush topYel(Gdiplus::Color(a, 255, 206, 86));
+    Gdiplus::SolidBrush leftOrg(Gdiplus::Color(a, 242, 114, 34));
+    Gdiplus::SolidBrush rightOrg(Gdiplus::Color(a, 206, 74, 18));
+    Gdiplus::SolidBrush subTop(Gdiplus::Color(a, 152, 198, 232));
+    Gdiplus::SolidBrush subSide(Gdiplus::Color(a, 86, 134, 176));
+    Gdiplus::Pen edgePen(Gdiplus::Color(a, 92, 48, 18), Sf(1.0f));
+    edgePen.SetLineJoin(Gdiplus::LineJoinRound);
+
+    // Lower-right secondary component cube
+    float bx = x + sz * 0.34f, by = y + sz * 0.36f, bs = sz * 0.62f;
+    Gdiplus::PointF bTop[4] = {
+        {bx + bs * 0.5f, by},
+        {bx + bs,        by + bs * 0.28f},
+        {bx + bs * 0.5f, by + bs * 0.56f},
+        {bx,             by + bs * 0.28f}
+    };
+    Gdiplus::PointF bRight[4] = {
+        {bx + bs * 0.5f, by + bs * 0.56f},
+        {bx + bs,        by + bs * 0.28f},
+        {bx + bs,        by + bs * 0.78f},
+        {bx + bs * 0.5f, by + bs}
+    };
+    Gdiplus::PointF bLeft[4] = {
+        {bx,             by + bs * 0.28f},
+        {bx + bs * 0.5f, by + bs * 0.56f},
+        {bx + bs * 0.5f, by + bs},
+        {bx,             by + bs * 0.78f}
+    };
+    g.FillPolygon(&subTop, bTop, 4);
+    g.FillPolygon(&subSide, bLeft, 4);
+    g.FillPolygon(&subSide, bRight, 4);
+    g.DrawPolygon(&edgePen, bTop, 4);
+    g.DrawPolygon(&edgePen, bLeft, 4);
+    g.DrawPolygon(&edgePen, bRight, 4);
+
+    // Upper-left primary warm-orange assembly block
+    float ax = x + sz * 0.02f, ay = y + sz * 0.04f, as = sz * 0.64f;
+    Gdiplus::PointF aTop[4] = {
+        {ax + as * 0.5f, ay},
+        {ax + as,        ay + as * 0.28f},
+        {ax + as * 0.5f, ay + as * 0.56f},
+        {ax,             ay + as * 0.28f}
+    };
+    Gdiplus::PointF aLeft[4] = {
+        {ax,             ay + as * 0.28f},
+        {ax + as * 0.5f, ay + as * 0.56f},
+        {ax + as * 0.5f, ay + as},
+        {ax,             ay + as * 0.76f}
+    };
+    Gdiplus::PointF aRight[4] = {
+        {ax + as * 0.5f, ay + as * 0.56f},
+        {ax + as,        ay + as * 0.28f},
+        {ax + as,        ay + as * 0.76f},
+        {ax + as * 0.5f, ay + as}
+    };
+    g.FillPolygon(&topYel, aTop, 4);
+    g.FillPolygon(&leftOrg, aLeft, 4);
+    g.FillPolygon(&rightOrg, aRight, 4);
+    g.DrawPolygon(&edgePen, aTop, 4);
+    g.DrawPolygon(&edgePen, aLeft, 4);
+    g.DrawPolygon(&edgePen, aRight, 4);
+}
+
+// Creo-inspired crisp single 3D isometric cube icon for Parts (.prt)
+static void DrawCreoPartIcon(Gdiplus::Graphics& g, float x, float y, float sz, bool dimmed) {
+    const BYTE a = dimmed ? 115 : 255;
+    Gdiplus::SolidBrush topBr(Gdiplus::Color(a, 186, 214, 238));
+    Gdiplus::SolidBrush leftBr(Gdiplus::Color(a, 118, 160, 198));
+    Gdiplus::SolidBrush rightBr(Gdiplus::Color(a, 78, 118, 156));
+    Gdiplus::Pen edgePen(Gdiplus::Color(a, 46, 74, 102), Sf(1.05f));
+    edgePen.SetLineJoin(Gdiplus::LineJoinRound);
+
+    float pad = sz * 0.08f;
+    float cx = x + pad, cy = y + pad, cs = sz - pad * 2.0f;
+    Gdiplus::PointF pTop[4] = {
+        {cx + cs * 0.5f, cy},
+        {cx + cs,        cy + cs * 0.27f},
+        {cx + cs * 0.5f, cy + cs * 0.54f},
+        {cx,             cy + cs * 0.27f}
+    };
+    Gdiplus::PointF pLeft[4] = {
+        {cx,             cy + cs * 0.27f},
+        {cx + cs * 0.5f, cy + cs * 0.54f},
+        {cx + cs * 0.5f, cy + cs},
+        {cx,             cy + cs * 0.74f}
+    };
+    Gdiplus::PointF pRight[4] = {
+        {cx + cs * 0.5f, cy + cs * 0.54f},
+        {cx + cs,        cy + cs * 0.27f},
+        {cx + cs,        cy + cs * 0.74f},
+        {cx + cs * 0.5f, cy + cs}
+    };
+    g.FillPolygon(&topBr, pTop, 4);
+    g.FillPolygon(&leftBr, pLeft, 4);
+    g.FillPolygon(&rightBr, pRight, 4);
+    g.DrawPolygon(&edgePen, pTop, 4);
+    g.DrawPolygon(&edgePen, pLeft, 4);
+    g.DrawPolygon(&edgePen, pRight, 4);
+}
+
+static void HitTestPartsPanel(
+    float x, float y,
+    PartsActionId& outAct, int& outRow,
+    bool& outIsolate, bool& outCheckbox, bool& outChevron)
+{
     outAct = PartsActionId::None;
     outRow = -1;
     outIsolate = false;
     outCheckbox = false;
+    outChevron = false;
 
     const auto& P = g_app.partsLayout;
     if (P.btnClose.Contains(x, y))        { outAct = PartsActionId::CloseDrawer; return; }
@@ -5749,14 +6367,26 @@ static void HitTestPartsPanel(float x, float y, PartsActionId& outAct, int& outR
     if (P.btnSelToggleVis.Contains(x, y)) { outAct = PartsActionId::SelToggleVis; return; }
     if (P.btnSelIsolate.Contains(x, y))   { outAct = PartsActionId::SelIsolate; return; }
 
-    if (P.listRect.Contains(x, y) && !g_app.parts.empty()) {
+    if (P.listRect.Contains(x, y) && !g_app.visibleTreeRows.empty()) {
         float relY = y - (P.listRect.y + Sf(4.0f)) + g_app.partsScrollY;
         int idx = static_cast<int>(std::floor(relY / P.rowHeight));
-        if (idx >= 0 && idx < static_cast<int>(g_app.parts.size())) {
+        if (idx >= 0 && idx < static_cast<int>(g_app.visibleTreeRows.size())) {
             outRow = idx;
+            const int nodeIdx = g_app.visibleTreeRows[static_cast<size_t>(idx)];
+            const TreeNode& nd = g_app.treeNodes[static_cast<size_t>(nodeIdx)];
+
             UiRect isoRc = GetPartIsolateRect(idx);
             outIsolate = isoRc.Contains(x, y);
-            outCheckbox = (x <= P.listRect.x + Sf(32.0f));
+
+            const float x0 = GetTreeRowIndentX(nd.depth);
+            const float chevW = Sf(15.0f);
+            const float cbX = x0 + chevW;
+            const float cbSz = Sf(15.0f);
+            if (nd.isAssembly && !nd.children.empty() && x >= x0 - Sf(3.0f) && x <= x0 + chevW) {
+                outChevron = true;
+            } else if (x >= cbX - Sf(1.0f) && x <= cbX + cbSz + Sf(2.0f)) {
+                outCheckbox = true;
+            }
         }
     }
 }
@@ -5785,8 +6415,9 @@ static void PaintPartsPanel(HWND hwnd, HDC hdc) {
         Gdiplus::FontFamily ff(L"Microsoft JhengHei");
         Gdiplus::Font fTitle(&ff, Sf(13.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
         Gdiplus::Font fBtn(&ff, Sf(11.4f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-        Gdiplus::Font fRow(&ff, Sf(11.8f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-        Gdiplus::Font fMini(&ff, Sf(10.5f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font fAsm(&ff, Sf(11.8f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font fPart(&ff, Sf(11.5f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font fMini(&ff, Sf(10.3f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
 
         const auto& P = g_app.partsLayout;
         const float pad = Sf(12.0f);
@@ -5802,15 +6433,16 @@ static void PaintPartsPanel(HWND hwnd, HDC hdc) {
         sfCenter.SetLineAlignment(Gdiplus::StringAlignmentCenter);
 
         Gdiplus::SolidBrush darkBr(kColDark);
+        Gdiplus::SolidBrush partTxtBr(Gdiplus::Color(255, 58, 49, 42));
         Gdiplus::SolidBrush orangeTxtBr(kColOrangeText);
         Gdiplus::SolidBrush mutedBr(Gdiplus::Color(255, 148, 134, 120));
         Gdiplus::SolidBrush whiteBr(kColWhite);
 
-        // Header title + visible count
+        // Header title + visible count (Creo Model Tree style)
         const int totalP = static_cast<int>(g_app.parts.size());
         const int visP = CountVisibleParts();
         std::wostringstream hdr;
-        hdr << L"零件清單  " << visP << L"/" << totalP;
+        hdr << L"模型樹  " << visP << L"/" << totalP;
         g.DrawString(hdr.str().c_str(), -1, &fTitle,
                      Gdiplus::RectF(pad, Sf(9.0f), static_cast<float>(w) - pad * 2.0f - Sf(28.0f), Sf(26.0f)),
                      &sfLeft, &darkBr);
@@ -5834,7 +6466,7 @@ static void PaintPartsPanel(HWND hwnd, HDC hdc) {
                        haHov ? kColDark : kColCardBorder,
                        haHov ? kColWhite : kColDark, !haHov);
 
-        // Selected-part(s) quick action card (supports both single and Ctrl multi-selection!)
+        // Selected-part(s) quick action card (supports single part, sub-assembly, or Ctrl multi-selection!)
         if (!g_app.selectedParts.empty() && totalP > 0 && P.selCard.h > 1.0f) {
             FillRoundRect(g, P.selCard, Sf(11.0f), kColOrangeSoft);
             DrawRoundRectBorder(g, P.selCard, Sf(11.0f), kColOrange, 1.3f);
@@ -5850,21 +6482,18 @@ static void PaintPartsPanel(HWND hwnd, HDC hdc) {
                 bannerTitle = sTitle.str();
             }
 
-            // Orange dot + selected part name / count
             Gdiplus::SolidBrush dotBr(kColOrange);
             g.FillEllipse(&dotBr, P.selCard.x + Sf(9.0f), P.selCard.y + Sf(11.0f), Sf(7.0f), Sf(7.0f));
-            g.DrawString(bannerTitle.c_str(), -1, &fRow,
+            g.DrawString(bannerTitle.c_str(), -1, &fAsm,
                          Gdiplus::RectF(P.selCard.x + Sf(20.0f), P.selCard.y + Sf(4.0f),
                                         P.selCard.w - Sf(46.0f), Sf(21.0f)),
                          &sfLeft, &orangeTxtBr);
 
-            // Deselect mini '✕'
             bool clrHov = (g_app.partsActionHover == PartsActionId::SelClear);
             DrawPillButton(g, P.btnSelClear, L"✕", fMini,
                            clrHov ? kColOrange : kColCardBg,
                            kColOrange, clrHov ? kColWhite : kColOrangeText, !clrHov);
 
-            // Quick Hide/Show & Isolate buttons (works on 1 or all N selected parts!)
             bool tvHov = (g_app.partsActionHover == PartsActionId::SelToggleVis);
             bool siHov = (g_app.partsActionHover == PartsActionId::SelIsolate);
             std::wstring tvLbl, isoLbl;
@@ -5887,70 +6516,149 @@ static void PaintPartsPanel(HWND hwnd, HDC hdc) {
                            kColOrange, kColWhite, false);
         }
 
-        // Scrollable list container card
+        // Scrollable Creo Model Tree card
         FillRoundRect(g, P.listRect, Sf(13.0f), kColCardBg);
         DrawRoundRectBorder(g, P.listRect, Sf(13.0f), kColCardBorder, 1.2f);
 
-        // Clip drawing strictly to the interior of the list card
         Gdiplus::Region prevClip;
         g.GetClip(&prevClip);
         g.SetClip(Gdiplus::RectF(P.listRect.x + 2.0f, P.listRect.y + 2.0f,
                                  P.listRect.w - 4.0f, P.listRect.h - 4.0f));
 
-        if (g_app.parts.empty()) {
-            g.DrawString(L"尚無零件資料", -1, &fRow,
+        const int totalRows = static_cast<int>(g_app.visibleTreeRows.size());
+        if (totalRows == 0) {
+            g.DrawString(L"尚無模型樹資料", -1, &fAsm,
                          Gdiplus::RectF(P.listRect.x, P.listRect.y, P.listRect.w, Sf(48.0f)),
                          &sfCenter, &mutedBr);
         } else {
             const int firstRow = std::max(0, static_cast<int>(std::floor(g_app.partsScrollY / P.rowHeight)) - 1);
-            const int visRows = static_cast<int>(std::ceil(P.listRect.h / P.rowHeight)) + 2;
-            const int lastRow = std::min(totalP - 1, firstRow + visRows);
+            const int visCount = static_cast<int>(std::ceil(P.listRect.h / P.rowHeight)) + 2;
+            const int lastRow = std::min(totalRows - 1, firstRow + visCount);
 
-            for (int i = firstRow; i <= lastRow; ++i) {
-                const auto& part = g_app.parts[static_cast<size_t>(i)];
-                const float ry = P.listRect.y + Sf(4.0f) + static_cast<float>(i) * P.rowHeight - g_app.partsScrollY;
-                const bool hov = (i == g_app.partsHoverRow);
-                const bool sel = IsPartSelected(i);
-                const bool isIsolated = (visP == 1 && part.visible);
+            Gdiplus::Pen guidePen(Gdiplus::Color(255, 224, 212, 198), Sf(1.0f));
 
-                if (sel) {
-                    UiRect rowBg = {P.listRect.x + Sf(5.0f), ry + Sf(1.0f), P.listRect.w - Sf(12.0f), P.rowHeight - Sf(2.0f)};
-                    FillRoundRect(g, rowBg, Sf(8.0f), kColOrangeSoft);
-                    UiRect bar = {P.listRect.x + Sf(5.0f), ry + Sf(5.0f), Sf(3.2f), P.rowHeight - Sf(10.0f)};
-                    FillRoundRect(g, bar, Sf(1.6f), kColOrange);
-                } else if (hov) {
-                    UiRect rowBg = {P.listRect.x + Sf(5.0f), ry + Sf(1.0f), P.listRect.w - Sf(12.0f), P.rowHeight - Sf(2.0f)};
-                    FillRoundRect(g, rowBg, Sf(8.0f), kColSidebarBg);
+            for (int r = firstRow; r <= lastRow; ++r) {
+                const int nodeIdx = g_app.visibleTreeRows[static_cast<size_t>(r)];
+                const TreeNode& nd = g_app.treeNodes[static_cast<size_t>(nodeIdx)];
+                const float ry = P.listRect.y + Sf(4.0f) + static_cast<float>(r) * P.rowHeight - g_app.partsScrollY;
+                const bool hov = (r == g_app.partsHoverRow);
+                const bool sel = IsTreeNodeSelected(nodeIdx);
+                const int visState = GetTreeNodeVisState(nodeIdx); // 0=hidden, 1=partial, 2=all visible
+
+                bool isIsolated = false;
+                if (!nd.isAssembly && nd.partIdx >= 0 && nd.partIdx < totalP) {
+                    isIsolated = (visP == 1 && g_app.parts[static_cast<size_t>(nd.partIdx)].visible);
+                } else if (nd.isAssembly && visState == 2) {
+                    int descN = CountDescendantParts(nodeIdx);
+                    isIsolated = (descN > 0 && descN == visP && visP < totalP);
                 }
 
-                // Custom rounded checkbox
-                const float cbSz = Sf(16.0f);
-                UiRect cbRc = {P.listRect.x + Sf(12.0f), ry + (P.rowHeight - cbSz) * 0.5f, cbSz, cbSz};
-                if (part.visible) {
-                    FillRoundRect(g, cbRc, Sf(4.5f), kColOrange);
-                    Gdiplus::Pen chkPen(kColWhite, Sf(2.0f));
+                // Row highlight pill
+                if (sel) {
+                    UiRect rowBg = {P.listRect.x + Sf(5.0f), ry + Sf(1.0f), P.listRect.w - Sf(12.0f), P.rowHeight - Sf(2.0f)};
+                    FillRoundRect(g, rowBg, Sf(7.0f), kColOrangeSoft);
+                    UiRect bar = {P.listRect.x + Sf(5.0f), ry + Sf(4.5f), Sf(3.0f), P.rowHeight - Sf(9.0f)};
+                    FillRoundRect(g, bar, Sf(1.5f), kColOrange);
+                } else if (hov) {
+                    UiRect rowBg = {P.listRect.x + Sf(5.0f), ry + Sf(1.0f), P.listRect.w - Sf(12.0f), P.rowHeight - Sf(2.0f)};
+                    FillRoundRect(g, rowBg, Sf(7.0f), kColSidebarBg);
+                } else if (nd.isAssembly && nd.depth == 0) {
+                    UiRect rowBg = {P.listRect.x + Sf(5.0f), ry + Sf(1.0f), P.listRect.w - Sf(12.0f), P.rowHeight - Sf(2.0f)};
+                    FillRoundRect(g, rowBg, Sf(7.0f), Gdiplus::Color(255, 252, 245, 236));
+                }
+
+                // Subtle vertical tree guide lines for ancestor depths
+                const int clampedDepth = std::min(nd.depth, 6);
+                for (int d = 0; d < clampedDepth; ++d) {
+                    float gx = GetTreeRowIndentX(d) + Sf(6.5f);
+                    g.DrawLine(&guidePen, gx, ry, gx, ry + P.rowHeight);
+                }
+
+                const float x0 = GetTreeRowIndentX(nd.depth);
+                const float midY = ry + P.rowHeight * 0.5f;
+
+                // 1. Expand / Collapse Chevron for Assemblies
+                if (nd.isAssembly && !nd.children.empty()) {
+                    bool chevHov = (hov && g_app.partsHoverChevron);
+                    Gdiplus::SolidBrush chevBr(chevHov ? kColOrange : Gdiplus::Color(255, 132, 114, 96));
+                    float cx = x0 + Sf(6.5f);
+                    if (nd.expanded) {
+                        Gdiplus::PointF tri[3] = {
+                            {cx - Sf(3.8f), midY - Sf(2.0f)},
+                            {cx + Sf(3.8f), midY - Sf(2.0f)},
+                            {cx,            midY + Sf(3.0f)}
+                        };
+                        g.FillPolygon(&chevBr, tri, 3);
+                    } else {
+                        Gdiplus::PointF tri[3] = {
+                            {cx - Sf(2.0f), midY - Sf(3.8f)},
+                            {cx + Sf(3.0f), midY},
+                            {cx - Sf(2.0f), midY + Sf(3.8f)}
+                        };
+                        g.FillPolygon(&chevBr, tri, 3);
+                    }
+                } else if (nd.depth > 0) {
+                    // Subtle horizontal branch tick connecting to parent guide line
+                    float gx = GetTreeRowIndentX(nd.depth - 1) + Sf(6.5f);
+                    g.DrawLine(&guidePen, gx, midY, x0 + Sf(11.0f), midY);
+                }
+
+                // 2. Tri-state Rounded Visibility Checkbox (2=checked, 1=partial dash, 0=unchecked)
+                const float cbSz = Sf(15.0f);
+                const float cbX = x0 + Sf(15.0f);
+                UiRect cbRc = {cbX, ry + (P.rowHeight - cbSz) * 0.5f, cbSz, cbSz};
+                if (visState == 2) {
+                    FillRoundRect(g, cbRc, Sf(4.0f), kColOrange);
+                    Gdiplus::Pen chkPen(kColWhite, Sf(1.9f));
                     chkPen.SetStartCap(Gdiplus::LineCapRound);
                     chkPen.SetEndCap(Gdiplus::LineCapRound);
                     chkPen.SetLineJoin(Gdiplus::LineJoinRound);
                     Gdiplus::PointF pts[3] = {
-                        {cbRc.x + Sf(3.5f), cbRc.y + Sf(8.2f)},
-                        {cbRc.x + Sf(6.8f), cbRc.y + Sf(11.6f)},
-                        {cbRc.x + Sf(12.5f), cbRc.y + Sf(4.6f)}
+                        {cbRc.x + Sf(3.2f), cbRc.y + Sf(7.8f)},
+                        {cbRc.x + Sf(6.3f), cbRc.y + Sf(11.0f)},
+                        {cbRc.x + Sf(11.8f), cbRc.y + Sf(4.3f)}
                     };
                     g.DrawLines(&chkPen, pts, 3);
+                } else if (visState == 1) {
+                    FillRoundRect(g, cbRc, Sf(4.0f), kColOrangeSoft);
+                    DrawRoundRectBorder(g, cbRc, Sf(4.0f), kColOrange, Sf(1.4f));
+                    Gdiplus::Pen dashPen(kColOrange, Sf(2.0f));
+                    dashPen.SetStartCap(Gdiplus::LineCapRound);
+                    dashPen.SetEndCap(Gdiplus::LineCapRound);
+                    g.DrawLine(&dashPen, cbRc.x + Sf(3.6f), cbRc.y + cbSz * 0.5f,
+                               cbRc.x + cbSz - Sf(3.6f), cbRc.y + cbSz * 0.5f);
                 } else {
-                    FillRoundRect(g, cbRc, Sf(4.5f), kColWhite);
-                    DrawRoundRectBorder(g, cbRc, Sf(4.5f), kColToggleOff, Sf(1.5f));
+                    FillRoundRect(g, cbRc, Sf(4.0f), kColWhite);
+                    DrawRoundRectBorder(g, cbRc, Sf(4.0f), kColToggleOff, Sf(1.4f));
                 }
 
-                // Isolate ("獨顯") mini pill on hover, when selected, or when isolated
-                UiRect isoRc = GetPartIsolateRect(i);
-                const bool showIso = hov || sel || isIsolated;
-                const float textRight = showIso ? (isoRc.x - Sf(6.0f)) : (P.listRect.x + P.listRect.w - Sf(12.0f));
-                const float textX = cbRc.x + cbSz + Sf(8.0f);
+                // 3. Creo-Style Assembly (.asm) vs Part (.prt) Vector Icon
+                const float icoSz = Sf(14.5f);
+                const float icoX = cbX + cbSz + Sf(5.0f);
+                const float icoY = ry + (P.rowHeight - icoSz) * 0.5f;
+                if (nd.isAssembly) {
+                    DrawCreoAssemblyIcon(g, icoX, icoY, icoSz, visState == 0);
+                } else {
+                    DrawCreoPartIcon(g, icoX, icoY, icoSz, visState == 0);
+                }
 
-                Gdiplus::SolidBrush* rowTxtBr = !part.visible ? &mutedBr : (sel ? &orangeTxtBr : &darkBr);
-                g.DrawString(part.name.c_str(), -1, &fRow,
+                // 4. Node Label (Assemblies show compact child part count) + Isolate ("獨顯") mini pill
+                UiRect isoRc = GetPartIsolateRect(r);
+                const bool showIso = hov || sel || isIsolated;
+                const float textRight = showIso ? (isoRc.x - Sf(5.0f)) : (P.listRect.x + P.listRect.w - Sf(10.0f));
+                const float textX = icoX + icoSz + Sf(5.0f);
+
+                std::wstring dispName = nd.name;
+                if (nd.isAssembly) {
+                    int descCount = CountDescendantParts(nodeIdx);
+                    if (descCount > 0) {
+                        dispName += L" (" + std::to_wstring(descCount) + L")";
+                    }
+                }
+
+                Gdiplus::SolidBrush* rowTxtBr =
+                    (visState == 0) ? &mutedBr : (sel ? &orangeTxtBr : (nd.isAssembly ? &darkBr : &partTxtBr));
+                g.DrawString(dispName.c_str(), -1, nd.isAssembly ? &fAsm : &fPart,
                              Gdiplus::RectF(textX, ry, std::max(Sf(20.0f), textRight - textX), P.rowHeight),
                              &sfLeft, rowTxtBr);
 
@@ -6016,16 +6724,18 @@ static LRESULT CALLBACK PartsPanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
             }
             PartsActionId act;
             int row;
-            bool iso, cb;
+            bool iso, cb, chev;
             HitTestPartsPanel(static_cast<float>(GET_X_LPARAM(lParam)),
                               static_cast<float>(GET_Y_LPARAM(lParam)),
-                              act, row, iso, cb);
+                              act, row, iso, cb, chev);
             if (act != g_app.partsActionHover || row != g_app.partsHoverRow ||
-                iso != g_app.partsHoverIsolate || cb != g_app.partsHoverCheckbox) {
+                iso != g_app.partsHoverIsolate || cb != g_app.partsHoverCheckbox ||
+                chev != g_app.partsHoverChevron) {
                 g_app.partsActionHover = act;
                 g_app.partsHoverRow = row;
                 g_app.partsHoverIsolate = iso;
                 g_app.partsHoverCheckbox = cb;
+                g_app.partsHoverChevron = chev;
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
@@ -6036,17 +6746,37 @@ static LRESULT CALLBACK PartsPanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
             g_app.partsHoverRow = -1;
             g_app.partsHoverIsolate = false;
             g_app.partsHoverCheckbox = false;
+            g_app.partsHoverChevron = false;
             InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case WM_LBUTTONDBLCLK: {
+            if (g_app.isLoading.load()) return 0;
+            PartsActionId act;
+            int row;
+            bool iso, cb, chev;
+            HitTestPartsPanel(static_cast<float>(GET_X_LPARAM(lParam)),
+                              static_cast<float>(GET_Y_LPARAM(lParam)),
+                              act, row, iso, cb, chev);
+            if (row >= 0 && row < static_cast<int>(g_app.visibleTreeRows.size()) && !iso && !cb) {
+                int nodeIdx = g_app.visibleTreeRows[static_cast<size_t>(row)];
+                TreeNode& nd = g_app.treeNodes[static_cast<size_t>(nodeIdx)];
+                if (nd.isAssembly && !nd.children.empty()) {
+                    nd.expanded = !nd.expanded;
+                    RebuildVisibleTreeRows();
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+            }
             return 0;
         }
         case WM_LBUTTONDOWN: {
             if (g_app.isLoading.load()) return 0;
             PartsActionId act;
             int row;
-            bool iso, cb;
+            bool iso, cb, chev;
             HitTestPartsPanel(static_cast<float>(GET_X_LPARAM(lParam)),
                               static_cast<float>(GET_Y_LPARAM(lParam)),
-                              act, row, iso, cb);
+                              act, row, iso, cb, chev);
             if (act == PartsActionId::CloseDrawer) {
                 g_app.showPartsPanel = false;
                 LayoutMainChildWindows();
@@ -6066,7 +6796,6 @@ static LRESULT CALLBACK PartsPanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
                 InvalidateRect(hwnd, nullptr, FALSE);
                 RecompositeFromCache(L"已取消選取零件");
             } else if (act == PartsActionId::SelToggleVis && !g_app.selectedParts.empty()) {
-                // If any selected part is visible -> hide all selected; otherwise show all selected
                 const bool targetVis = (CountVisibleSelectedParts() == 0);
                 const int n = static_cast<int>(g_app.parts.size());
                 for (int idx : g_app.selectedParts) {
@@ -6084,40 +6813,109 @@ static LRESULT CALLBACK PartsPanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
                 InvalidateRect(hwnd, nullptr, FALSE);
                 RepaintTopBarNow();
                 SchedulePartsVisibilityApply(true);
-            } else if (row >= 0 && row < static_cast<int>(g_app.parts.size())) {
+            } else if (row >= 0 && row < static_cast<int>(g_app.visibleTreeRows.size())) {
+                const int nodeIdx = g_app.visibleTreeRows[static_cast<size_t>(row)];
+                TreeNode& nd = g_app.treeNodes[static_cast<size_t>(nodeIdx)];
                 const bool ctrlDown = (GetKeyState(VK_CONTROL) < 0);
                 const bool shiftDown = (GetKeyState(VK_SHIFT) < 0);
-                if (iso) {
-                    // Isolate this single part and auto-zoom right to it!
-                    SetSingleSelectedPart(row);
-                    for (int i = 0; i < static_cast<int>(g_app.parts.size()); ++i) {
-                        g_app.parts[static_cast<size_t>(i)].visible = (i == row);
-                    }
+
+                if (chev && nd.isAssembly && !nd.children.empty()) {
+                    nd.expanded = !nd.expanded;
+                    RebuildVisibleTreeRows();
                     InvalidateRect(hwnd, nullptr, FALSE);
-                    RepaintTopBarNow();
-                    SchedulePartsVisibilityApply(true);
+                } else if (iso) {
+                    // Isolate single part OR entire sub-assembly and auto-zoom right to it!
+                    std::vector<int> targetIds;
+                    CollectDescendantParts(nodeIdx, targetIds);
+                    if (!targetIds.empty()) {
+                        g_app.selectedParts = targetIds;
+                        g_app.primarySelectedPart = targetIds.front();
+                        for (int i = 0; i < static_cast<int>(g_app.parts.size()); ++i) {
+                            g_app.parts[static_cast<size_t>(i)].visible = IsPartSelected(i);
+                        }
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                        RepaintTopBarNow();
+                        SchedulePartsVisibilityApply(true);
+                    }
                 } else if (cb) {
-                    // Clicking checkbox directly toggles show/hide
-                    if (!IsPartSelected(row)) {
-                        SetSingleSelectedPart(row);
+                    // Checkbox toggles single part OR entire sub-assembly
+                    std::vector<int> targetIds;
+                    CollectDescendantParts(nodeIdx, targetIds);
+                    if (!targetIds.empty()) {
+                        int visState = GetTreeNodeVisState(nodeIdx);
+                        bool targetVis = (visState != 2); // If all visible -> hide all; if hidden/partial -> show all
+                        for (int pid : targetIds) {
+                            g_app.parts[static_cast<size_t>(pid)].visible = targetVis;
+                        }
+                        if (!nd.isAssembly && nd.partIdx >= 0 && !IsPartSelected(nd.partIdx)) {
+                            SetSingleSelectedPart(nd.partIdx);
+                        }
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                        RepaintTopBarNow();
+                        SchedulePartsVisibilityApply(false);
                     }
-                    g_app.parts[static_cast<size_t>(row)].visible = !g_app.parts[static_cast<size_t>(row)].visible;
-                    InvalidateRect(hwnd, nullptr, FALSE);
-                    RepaintTopBarNow();
-                    SchedulePartsVisibilityApply(false);
                 } else {
-                    // Clicking part name: supports normal select, Ctrl multi-select, and Shift range-select!
-                    if (ctrlDown) {
-                        TogglePartSelection(row);
-                    } else if (shiftDown && g_app.primarySelectedPart >= 0) {
-                        SelectPartsRange(g_app.primarySelectedPart, row);
-                    } else {
-                        SetSingleSelectedPart(row);
+                    // Clicking row label: selects part or all parts in sub-assembly (with Ctrl/Shift support!)
+                    if (!nd.isAssembly && nd.partIdx >= 0) {
+                        if (ctrlDown) {
+                            TogglePartSelection(nd.partIdx);
+                        } else if (shiftDown && g_app.primarySelectedPart >= 0) {
+                            // Range-select leaf parts across visible rows between anchor and clicked row
+                            int anchorRow = -1;
+                            for (int vr = 0; vr < static_cast<int>(g_app.visibleTreeRows.size()); ++vr) {
+                                const TreeNode& vnd = g_app.treeNodes[static_cast<size_t>(g_app.visibleTreeRows[static_cast<size_t>(vr)])];
+                                if (!vnd.isAssembly && vnd.partIdx == g_app.primarySelectedPart) {
+                                    anchorRow = vr;
+                                    break;
+                                }
+                            }
+                            if (anchorRow >= 0) {
+                                g_app.selectedParts.clear();
+                                int lo = std::min(anchorRow, row), hi = std::max(anchorRow, row);
+                                for (int vr = lo; vr <= hi; ++vr) {
+                                    const TreeNode& vnd = g_app.treeNodes[static_cast<size_t>(g_app.visibleTreeRows[static_cast<size_t>(vr)])];
+                                    if (!vnd.isAssembly && vnd.partIdx >= 0) {
+                                        g_app.selectedParts.push_back(vnd.partIdx);
+                                    }
+                                }
+                                g_app.primarySelectedPart = nd.partIdx;
+                            } else {
+                                SetSingleSelectedPart(nd.partIdx);
+                            }
+                        } else {
+                            SetSingleSelectedPart(nd.partIdx);
+                        }
+                    } else if (nd.isAssembly) {
+                        std::vector<int> descIds;
+                        CollectDescendantParts(nodeIdx, descIds);
+                        if (!descIds.empty()) {
+                            if (ctrlDown) {
+                                bool allSel = IsTreeNodeSelected(nodeIdx);
+                                if (allSel) {
+                                    for (int pid : descIds) {
+                                        auto it = std::find(g_app.selectedParts.begin(), g_app.selectedParts.end(), pid);
+                                        if (it != g_app.selectedParts.end()) g_app.selectedParts.erase(it);
+                                    }
+                                    g_app.primarySelectedPart = g_app.selectedParts.empty() ? -1 : g_app.selectedParts.back();
+                                } else {
+                                    for (int pid : descIds) {
+                                        if (!IsPartSelected(pid)) g_app.selectedParts.push_back(pid);
+                                    }
+                                    g_app.primarySelectedPart = descIds.front();
+                                }
+                            } else {
+                                g_app.selectedParts = descIds;
+                                g_app.primarySelectedPart = descIds.front();
+                            }
+                        }
                     }
+
                     InvalidateRect(hwnd, nullptr, FALSE);
                     std::wostringstream oss;
                     if (g_app.selectedParts.empty()) {
                         oss << L"已取消選取零件";
+                    } else if (nd.isAssembly && !ctrlDown) {
+                        oss << L"已選取組件：" << nd.name << L" (" << g_app.selectedParts.size() << L" 零件)";
                     } else if (g_app.selectedParts.size() == 1) {
                         oss << L"已選取：" << g_app.parts[static_cast<size_t>(g_app.selectedParts[0])].name;
                     } else {
@@ -6201,7 +6999,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                     oss << L"｜含 " << res->colors.size() << L" 組上色";
                 }
                 oss << L"\n左鍵點選零件｜右鍵快選隱藏｜中鍵旋轉｜Ctrl+C 複製";
-                DisplayShape(res->shape, res->colors, res->parts, res->center, oss.str());
+                DisplayShape(res->shape, res->colors, res->parts, res->treeNodes, res->center, oss.str());
                 delete res;
             }
             return 0;
@@ -6240,7 +7038,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     g_app.dpiScale = QuerySystemDpiScale();
     g_app.panelWidth = Si(328.0f);
     g_app.topBarHeight = Si(46.0f);
-    g_app.partsPanelWidth = Si(276.0f);
+    g_app.partsPanelWidth = Si(292.0f);
 
     HICON hIconBig = static_cast<HICON>(LoadImageW(
         hInstance, MAKEINTRESOURCEW(101), IMAGE_ICON,
@@ -6274,6 +7072,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     RegisterClassW(&wcTopBar);
 
     WNDCLASSW wcParts = {};
+    wcParts.style = CS_DBLCLKS;
     wcParts.lpfnWndProc = PartsPanelWndProc;
     wcParts.hInstance = hInstance;
     wcParts.lpszClassName = L"IDLineViewerPartsPanel";
@@ -6310,7 +7109,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
 
     g_app.hwndPanel = CreateWindowExW(
         0, L"IDLineViewerPanel", L"",
-        WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
+        WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
         0, 0, g_app.panelWidth, 600,
         g_app.hwndMain, nullptr, hInstance, nullptr);
 
@@ -6381,11 +7180,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         gp_Pnt demoCenter;
         std::vector<ShapeColorPair> demoColors;
         std::vector<PartEntry> demoParts;
-        TopoDS_Shape demo = BuildDefaultDemoShape(demoCenter, demoColors, demoParts);
-        DisplayShape(demo, demoColors, demoParts, demoCenter,
-                     L"模型：範例方塊（支援拖放 STEP 與零件管理）\n"
+        std::vector<TreeNode> demoTree;
+        TopoDS_Shape demo = BuildDefaultDemoShape(demoCenter, demoColors, demoParts, demoTree);
+        DisplayShape(demo, demoColors, demoParts, demoTree, demoCenter,
+                     L"模型：範例組件（支援拖放 STEP 與 Creo 模型樹）\n"
                      L"左鍵點選｜Ctrl+左鍵多選｜右鍵快選隱藏／獨顯\n"
-                     L"中鍵旋轉｜Shift+中鍵平移｜滾輪縮放｜Ctrl+C 複製");
+                     L"中鍵旋轉｜Shift+中鍵平移｜滾輪縮放｜點擊 px 可手動輸入");
 
         // Auto-open STEP file if dropped onto ID_LineViewer.exe or passed via command line
         int argc = 0;
@@ -6403,7 +7203,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0)) {
-        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+        const bool editingPx = (g_app.hwndInlineEdit != nullptr && GetFocus() == g_app.hwndInlineEdit);
+        if (!editingPx && msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
             if (!g_app.selectedParts.empty()) {
                 ClearSelectedParts();
                 RepaintPartsPanelNow();
@@ -6411,16 +7212,19 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
             }
             continue;
         }
-        if (msg.message == WM_KEYDOWN && msg.wParam == 'F' &&
+        if (!editingPx && msg.message == WM_KEYDOWN && msg.wParam == 'F' &&
             (GetKeyState(VK_CONTROL) >= 0) && (GetKeyState(VK_MENU) >= 0)) {
             if (!g_app.isLoading.load()) {
                 SafeInvoke([&]() { ResetAndFitView(); });
             }
             continue;
         }
-        if (msg.message == WM_KEYDOWN && msg.wParam == 'C' &&
+        if (!editingPx && msg.message == WM_KEYDOWN && msg.wParam == 'C' &&
             (GetKeyState(VK_CONTROL) < 0) && (GetKeyState(VK_MENU) >= 0)) {
-            CopyCurrentViewToClipboard();
+            CopyMode cm = g_app.pureLineArtExport
+                              ? CopyMode::PureLineArt
+                              : (g_app.transparentExport ? CopyMode::TransparentPng : CopyMode::Current);
+            CopyCurrentViewToClipboard(cm);
             continue;
         }
         if (msg.message == WM_MOUSEWHEEL) {
@@ -6445,6 +7249,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         DispatchMessageW(&msg);
     }
 
+    if (g_app.hInlineEditFont) { DeleteObject(g_app.hInlineEditFont); g_app.hInlineEditFont = nullptr; }
+    if (g_app.hInlineEditBg) { DeleteObject(g_app.hInlineEditBg); g_app.hInlineEditBg = nullptr; }
     FreeEmbeddedCatSprite();
     if (g_app.gdiplusToken) {
         Gdiplus::GdiplusShutdown(g_app.gdiplusToken);
