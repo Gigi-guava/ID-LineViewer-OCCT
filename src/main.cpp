@@ -1037,41 +1037,80 @@ static void ComputeOuterStyleWeights(
     outWeights.assign(total, 1.0f);
     if (outerSeeds.empty() || style == OuterLineStyle::Uniform) return;
 
-    // Normalize 3D depth strictly across the outer contour seeds so foreground (Red arrow) = 1.0 and background (Blue arrow) = 0.0
+    // CRITICAL: outerSeeds come from 4x MSAA alpha edges, while depth01 is 0x MSAA!
+    // Directly reading depth01[seed] hits background (1.0f) on alternating sub-pixel curve steps,
+    // causing alternating thick/thin beads! Always sample the minimum valid interior depth in a 5x5
+    // neighborhood so every silhouette seed gets clean foreground depth and zMax is never poisoned to 1.0f.
+    std::vector<float> seedDepth(outerSeeds.size(), 1.0f);
+    std::vector<uint8_t> hasSeedDepth(outerSeeds.size(), 0);
     float zMin = 1.0f, zMax = 0.0f;
+    size_t validDepthSeeds = 0;
+
     if (hasValidDepth && depth01.size() == total) {
-        for (int idx : outerSeeds) {
-            float z = depth01[static_cast<size_t>(idx)];
-            if (z < zMin) zMin = z;
-            if (z > zMax) zMax = z;
+        for (size_t k = 0; k < outerSeeds.size(); ++k) {
+            const int idx = outerSeeds[k];
+            const int x = idx % w;
+            const int y = idx / w;
+            float bestZ = 1.0f;
+            bool found = false;
+            for (int dy = -2; dy <= 2; ++dy) {
+                int ny = y + dy;
+                if (ny < 0 || ny >= h) continue;
+                const size_t nRow = static_cast<size_t>(ny) * static_cast<size_t>(w);
+                for (int dx = -2; dx <= 2; ++dx) {
+                    int nx = x + dx;
+                    if (nx < 0 || nx >= w) continue;
+                    float z = depth01[nRow + static_cast<size_t>(nx)];
+                    if (z >= 0.0f && z < 0.99999f) {
+                        if (!found || z < bestZ) {
+                            bestZ = z;
+                            found = true;
+                        }
+                    }
+                }
+            }
+            if (found) {
+                seedDepth[k] = bestZ;
+                hasSeedDepth[k] = 1;
+                if (bestZ < zMin) zMin = bestZ;
+                if (bestZ > zMax) zMax = bestZ;
+                ++validDepthSeeds;
+            }
         }
     }
+    const bool useSeedDepth = (validDepthSeeds > 16 && (zMax - zMin) > 1e-6f);
     const float zRange = std::max(zMax - zMin, 1e-6f);
 
     std::vector<uint8_t> isSeed(total, 0);
-    for (int idx : outerSeeds) {
+    for (size_t k = 0; k < outerSeeds.size(); ++k) {
+        const int idx = outerSeeds[k];
         isSeed[static_cast<size_t>(idx)] = 1;
-        int x = idx % w;
-        int y = idx / w;
+        const int x = idx % w;
+        const int y = idx / w;
 
         // 1. 3D Depth Proximity factor (1.0 = closest foreground, 0.0 = farthest background)
         float depthNear = 0.5f;
-        if (hasValidDepth && depth01.size() == total && (zMax - zMin) > 1e-6f) {
-            depthNear = std::clamp(1.0f - (depth01[static_cast<size_t>(idx)] - zMin) / zRange, 0.0f, 1.0f);
+        if (useSeedDepth && hasSeedDepth[k]) {
+            depthNear = std::clamp(1.0f - (seedDepth[k] - zMin) / zRange, 0.0f, 1.0f);
         } else {
             // Fallback diagonal perspective if depth unavailable
             depthNear = std::clamp(0.5f * (static_cast<float>(x) / w) + 0.5f * (static_cast<float>(y) / h), 0.0f, 1.0f);
         }
 
-        // 2. 2D Outward Normal -> Studio Light/Shadow factor (top-left lit = thin, bottom-right grounded = bold)
+        // 2. Smooth Gaussian-weighted 2D Outward Normal (+-4 px window eliminates stair-step normal jitter!)
         float gx = 0.0f, gy = 0.0f;
-        for (int dy = -2; dy <= 2; ++dy) {
+        for (int dy = -4; dy <= 4; ++dy) {
             int ny = std::clamp(y + dy, 0, h - 1);
-            for (int dx = -2; dx <= 2; ++dx) {
+            const size_t nRow = static_cast<size_t>(ny) * static_cast<size_t>(w);
+            for (int dx = -4; dx <= 4; ++dx) {
+                if (dx == 0 && dy == 0) continue;
                 int nx = std::clamp(x + dx, 0, w - 1);
-                float val = objMask[static_cast<size_t>(ny) * w + nx] ? 1.0f : 0.0f;
-                gx -= val * static_cast<float>(dx);
-                gy -= val * static_cast<float>(dy);
+                if (objMask[nRow + static_cast<size_t>(nx)]) {
+                    float d2 = static_cast<float>(dx * dx + dy * dy);
+                    float gw = std::exp(-d2 * 0.125f);
+                    gx -= gw * static_cast<float>(dx);
+                    gy -= gw * static_cast<float>(dy);
+                }
             }
         }
         float gl = std::sqrt(gx * gx + gy * gy);
@@ -1099,22 +1138,23 @@ static void ComputeOuterStyleWeights(
         outWeights[static_cast<size_t>(idx)] = wMult;
     }
 
-    // Smooth weights along the contour seeds (6 passes -> silky calligraphy taper!)
+    // Smooth weights along the contour seeds (14 passes over +-3 px -> silky, bead-free calligraphy taper!)
     std::vector<float> tmp(outerSeeds.size());
-    for (int iter = 0; iter < 6; ++iter) {
+    for (int iter = 0; iter < 14; ++iter) {
         for (size_t k = 0; k < outerSeeds.size(); ++k) {
-            int idx = outerSeeds[k];
-            int x = idx % w;
-            int y = idx / w;
+            const int idx = outerSeeds[k];
+            const int x = idx % w;
+            const int y = idx / w;
             float sum = outWeights[static_cast<size_t>(idx)] * 2.0f;
             float cnt = 2.0f;
-            for (int dy = -2; dy <= 2; ++dy) {
+            for (int dy = -3; dy <= 3; ++dy) {
                 int ny = y + dy;
                 if (ny < 0 || ny >= h) continue;
-                for (int dx = -2; dx <= 2; ++dx) {
+                const size_t nRow = static_cast<size_t>(ny) * static_cast<size_t>(w);
+                for (int dx = -3; dx <= 3; ++dx) {
                     int nx = x + dx;
                     if (nx < 0 || nx >= w) continue;
-                    size_t ni = static_cast<size_t>(ny) * w + nx;
+                    size_t ni = nRow + static_cast<size_t>(nx);
                     if (isSeed[ni]) {
                         sum += outWeights[ni];
                         cnt += 1.0f;
@@ -1901,6 +1941,9 @@ static bool EnsurePickIdBuffer(int w, int h) {
                         Quantity_Color idCol(r, g, bl, Quantity_TOC_sRGB);
                         asp->SetShadingModel(Graphic3d_TypeOfShadingModel_Unlit);
                         asp->SetFaceCulling(Graphic3d_TypeOfBackfacingModel_DoubleSided);
+                        // Tiny per-part depth tie-breaker (~0.0001mm/step) stops coplanar overlapping parts
+                        // (e.g. two shims occupying the same pad) from Z-fighting into diagonal zebra stripes!
+                        asp->SetPolygonOffsets(Aspect_POM_Fill, 0.0f, static_cast<float>(i % 16) * 2.0f);
                         asp->SetDistinguishOff();
                         asp->SetInteriorColor(idCol);
                         asp->SetBackInteriorColor(idCol);
@@ -1912,9 +1955,10 @@ static bool EnsurePickIdBuffer(int w, int h) {
         if (g_app.pickShape.IsNull()) return;
 
         const Standard_Boolean prevImm = g_app.view->SetImmediateUpdate(Standard_False);
+        g_app.view->ZFitAll(2.0);
         Graphic3d_RenderingParams& rParams = g_app.view->ChangeRenderingParams();
         const int prevMsaa = rParams.NbMsaaSamples;
-        const Quantity_Color whiteBg(kCanvasR / 255.0, kCanvasG / 255.0, kCanvasB / 255.0, Quantity_TOC_RGB);
+        const Quantity_Color whiteBg(kCanvasR / 255.0, kCanvasG / 255.0, kCanvasB / 255.0, Quantity_TOC_sRGB);
         const Quantity_Color blackBg(0.0, 0.0, 0.0, Quantity_TOC_sRGB);
 
         rParams.NbMsaaSamples = 0;
@@ -1927,7 +1971,7 @@ static bool EnsurePickIdBuffer(int w, int h) {
 
         Image_PixMap pickImg;
         if (pickImg.InitZero(Image_Format_RGB, static_cast<size_t>(w), static_cast<size_t>(h))) {
-            pickImg.SetTopDown(true);
+            pickImg.SetTopDown(false);
             V3d_ImageDumpOptions opts;
             opts.Width = w;
             opts.Height = h;
@@ -2019,32 +2063,112 @@ static void ApplySelectedPartOverlayToCompBGRA() {
 
     const int w = g_app.compWidth;
     const int h = g_app.compHeight;
-    if (w <= 4 || h <= 4 || g_app.compBGRA.size() != static_cast<size_t>(w) * static_cast<size_t>(h) * 4) {
+    const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
+    if (w <= 4 || h <= 4 || g_app.compBGRA.size() != total * 4) {
         return;
     }
     if (!EnsurePickIdBuffer(w, h)) return;
 
-    auto isSelAt = [&](size_t pIdx) -> bool {
-        int id = g_app.pickIdBuf[pIdx];
-        return (id >= 0 && id < nParts && selMask[static_cast<size_t>(id)] != 0);
-    };
+    // 1. Build binary selection mask
+    std::vector<uint8_t> rawSel(total, 0);
+    for (size_t i = 0; i < total; ++i) {
+        int id = g_app.pickIdBuf[i];
+        if (id >= 0 && id < nParts && selMask[static_cast<size_t>(id)]) {
+            rawSel[i] = 1;
+        }
+    }
 
+    // 2. Morphological closing (dilate 2px -> erode 2px within model pixels) heals any
+    //    coplanar Z-fighting micro-stripes, followed by 1px opening to strip isolated 1px speckles!
+    std::vector<uint8_t> tmp(total, 0);
+    std::vector<uint8_t> cleanSel(total, 0);
+
+    // Dilate r=2 (clamped to non-background pixels so selection never spills onto background)
     for (int y = 0; y < h; ++y) {
         const size_t rowBase = static_cast<size_t>(y) * static_cast<size_t>(w);
         for (int x = 0; x < w; ++x) {
             const size_t idx = rowBase + static_cast<size_t>(x);
-            const int pid = g_app.pickIdBuf[idx];
-            if (pid < 0 || pid >= nParts || !selMask[static_cast<size_t>(pid)]) continue;
+            if (g_app.pickIdBuf[idx] < 0) continue;
+            uint8_t hit = 0;
+            for (int dy = -2; dy <= 2 && !hit; ++dy) {
+                int ny = y + dy;
+                if (ny < 0 || ny >= h) continue;
+                const size_t nRow = static_cast<size_t>(ny) * static_cast<size_t>(w);
+                for (int dx = -2; dx <= 2; ++dx) {
+                    int nx = x + dx;
+                    if (nx < 0 || nx >= w) continue;
+                    if (rawSel[nRow + static_cast<size_t>(nx)]) {
+                        hit = 1;
+                        break;
+                    }
+                }
+            }
+            tmp[idx] = hit;
+        }
+    }
 
-            // Detect 2px outline around each selected part for crisp visual confirmation
+    // Erode r=2
+    for (int y = 0; y < h; ++y) {
+        const size_t rowBase = static_cast<size_t>(y) * static_cast<size_t>(w);
+        for (int x = 0; x < w; ++x) {
+            const size_t idx = rowBase + static_cast<size_t>(x);
+            if (!tmp[idx]) continue;
+            uint8_t allHit = 1;
+            for (int dy = -2; dy <= 2 && allHit; ++dy) {
+                int ny = y + dy;
+                if (ny < 0 || ny >= h) { allHit = 0; break; }
+                const size_t nRow = static_cast<size_t>(ny) * static_cast<size_t>(w);
+                for (int dx = -2; dx <= 2; ++dx) {
+                    int nx = x + dx;
+                    if (nx < 0 || nx >= w || !tmp[nRow + static_cast<size_t>(nx)]) {
+                        allHit = 0;
+                        break;
+                    }
+                }
+            }
+            cleanSel[idx] = allHit;
+        }
+    }
+
+    // Opening (erode 1px -> dilate 1px) strips stray 1px bleed-through speckles
+    std::fill(tmp.begin(), tmp.end(), 0);
+    for (int y = 1; y < h - 1; ++y) {
+        const size_t rowBase = static_cast<size_t>(y) * static_cast<size_t>(w);
+        for (int x = 1; x < w - 1; ++x) {
+            const size_t idx = rowBase + static_cast<size_t>(x);
+            if (cleanSel[idx] && cleanSel[idx - 1] && cleanSel[idx + 1] &&
+                cleanSel[idx - static_cast<size_t>(w)] && cleanSel[idx + static_cast<size_t>(w)]) {
+                tmp[idx] = 1;
+            }
+        }
+    }
+    std::fill(cleanSel.begin(), cleanSel.end(), 0);
+    for (int y = 1; y < h - 1; ++y) {
+        const size_t rowBase = static_cast<size_t>(y) * static_cast<size_t>(w);
+        for (int x = 1; x < w - 1; ++x) {
+            const size_t idx = rowBase + static_cast<size_t>(x);
+            if (tmp[idx] || tmp[idx - 1] || tmp[idx + 1] ||
+                tmp[idx - static_cast<size_t>(w)] || tmp[idx + static_cast<size_t>(w)]) {
+                cleanSel[idx] = 1;
+            }
+        }
+    }
+
+    // 3. Draw crisp 2px orange outline ONLY along clean selection boundary + gentle translucent tint inside
+    for (int y = 0; y < h; ++y) {
+        const size_t rowBase = static_cast<size_t>(y) * static_cast<size_t>(w);
+        for (int x = 0; x < w; ++x) {
+            const size_t idx = rowBase + static_cast<size_t>(x);
+            if (!cleanSel[idx]) continue;
+
             bool isEdge = (x <= 1 || y <= 1 || x >= w - 2 || y >= h - 2);
             if (!isEdge) {
-                if (g_app.pickIdBuf[idx - 1] != pid || g_app.pickIdBuf[idx + 1] != pid ||
-                    g_app.pickIdBuf[idx - static_cast<size_t>(w)] != pid ||
-                    g_app.pickIdBuf[idx + static_cast<size_t>(w)] != pid ||
-                    !isSelAt(idx - 2) || !isSelAt(idx + 2) ||
-                    !isSelAt(idx - static_cast<size_t>(w) * 2) ||
-                    !isSelAt(idx + static_cast<size_t>(w) * 2)) {
+                if (!cleanSel[idx - 1] || !cleanSel[idx + 1] ||
+                    !cleanSel[idx - static_cast<size_t>(w)] ||
+                    !cleanSel[idx + static_cast<size_t>(w)] ||
+                    !cleanSel[idx - 2] || !cleanSel[idx + 2] ||
+                    !cleanSel[idx - static_cast<size_t>(w) * 2] ||
+                    !cleanSel[idx + static_cast<size_t>(w) * 2]) {
                     isEdge = true;
                 }
             }
@@ -2052,14 +2176,14 @@ static void ApplySelectedPartOverlayToCompBGRA() {
             uint8_t* px = &g_app.compBGRA[idx * 4];
             if (isEdge) {
                 // Vivid signature orange outline (#F25C19 -> B=25, G=92, R=242)
-                px[0] = static_cast<uint8_t>((px[0] * 18 + 25 * 82) / 100);
-                px[1] = static_cast<uint8_t>((px[1] * 18 + 92 * 82) / 100);
-                px[2] = static_cast<uint8_t>((px[2] * 18 + 242 * 82) / 100);
+                px[0] = static_cast<uint8_t>((px[0] * 22 + 25 * 78) / 100);
+                px[1] = static_cast<uint8_t>((px[1] * 22 + 92 * 78) / 100);
+                px[2] = static_cast<uint8_t>((px[2] * 22 + 242 * 78) / 100);
             } else {
-                // Soft translucent warm orange wash (#FF7D38 -> B=56, G=125, R=255) preserving ink lines
-                px[0] = static_cast<uint8_t>((px[0] * 74 + 56 * 26) / 100);
-                px[1] = static_cast<uint8_t>((px[1] * 74 + 125 * 26) / 100);
-                px[2] = static_cast<uint8_t>((px[2] * 74 + 255 * 26) / 100);
+                // Soft translucent warm peach wash (#FF8844 -> B=68, G=136, R=255) preserving dark ink lines
+                px[0] = static_cast<uint8_t>((px[0] * 80 + 68 * 20) / 100);
+                px[1] = static_cast<uint8_t>((px[1] * 80 + 136 * 20) / 100);
+                px[2] = static_cast<uint8_t>((px[2] * 80 + 255 * 20) / 100);
             }
         }
     }
