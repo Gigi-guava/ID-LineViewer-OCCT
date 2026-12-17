@@ -4205,7 +4205,7 @@ static LRESULT CALLBACK ThemedNoticeWndProc(HWND hwnd, UINT msg, WPARAM wParam, 
                     sfNear.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
 
                     Gdiplus::SolidBrush headBr(st->isError ? Gdiplus::Color(255, 196, 48, 36) : kColDark);
-                    Gdiplus::SolidBrush bodyBr(kColMuted);
+                    Gdiplus::SolidBrush bodyBr(kColInfoText);
 
                     Gdiplus::RectF headRc(textX, cardRc.y + Sf(14.0f), textW, Sf(24.0f));
                     g.DrawString(st->headline.c_str(), -1, &fHead, headRc, &sfNear, &headBr);
@@ -4295,9 +4295,12 @@ static void ShowThemedNoticeDialog(
         wc.cbSize = sizeof(wc);
         wc.lpfnWndProc = ThemedNoticeWndProc;
         wc.hInstance = hInst;
-        wc.hIcon = LoadIconW(hInst, MAKEINTRESOURCEW(IDI_APP_ICON));
-        wc.hIconSm = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(IDI_APP_ICON),
-                                                   IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR));
+        wc.hIcon = static_cast<HICON>(LoadImageW(
+            hInst, MAKEINTRESOURCEW(101), IMAGE_ICON,
+            GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR));
+        wc.hIconSm = static_cast<HICON>(LoadImageW(
+            hInst, MAKEINTRESOURCEW(101), IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
         wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
         wc.lpszClassName = L"IDLineViewerNoticeDialog";
         RegisterClassExW(&wc);
