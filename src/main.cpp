@@ -348,8 +348,8 @@ struct AppSnapshot {
     float outerWidth = 4.2f;
     float innerWidth = 1.0f;
     OuterLineStyle outerStyle = OuterLineStyle::Hybrid;
-    bool showStepColors = false;
-    bool enableShading = false;
+    bool showStepColors = true;
+    bool enableShading = true;
     std::wstring label;
 };
 
@@ -457,8 +457,8 @@ struct AppState {
     float outerWidth = 4.2f;                        // 0.0 ~ 12.0 px
     float innerWidth = 1.0f;                        // 0.0 ~ 5.0 px
     OuterLineStyle outerStyle = OuterLineStyle::Hybrid;
-    bool showStepColors = false;                    // Preserve original STEP colors
-    bool enableShading = false;                     // Soft studio shading / clay look
+    bool showStepColors = true;                     // Preserve original STEP colors by default
+    bool enableShading = true;                      // Soft studio shading / clay look by default
     bool usePerspective = false;
     bool transparentExport = false;                 // Transparent canvas background (model body opaque)
     bool pureLineArtExport = false;                 // Pure transparent line-art (no background AND no model fill)
