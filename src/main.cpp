@@ -27,6 +27,8 @@
 #include <streambuf>
 #include <string>
 #include <thread>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -48,10 +50,13 @@ using std::min;
 #include <BRepAlgoAPI_Cut.hxx>
 #include <BRepAlgoAPI_Fuse.hxx>
 #include <BRepBndLib.hxx>
+#include <BRepBuilderAPI_MakeFace.hxx>
+#include <BRepBuilderAPI_MakePolygon.hxx>
 #include <BRepFilletAPI_MakeFillet.hxx>
 #include <BRepMesh_IncrementalMesh.hxx>
 #include <BRepPrimAPI_MakeBox.hxx>
 #include <BRepPrimAPI_MakeCylinder.hxx>
+#include <BRepPrimAPI_MakePrism.hxx>
 #include <BRep_Builder.hxx>
 #include <Bnd_Box.hxx>
 #include <GeomAbs_Shape.hxx>
@@ -81,7 +86,10 @@ using std::min;
 #include <STEPConstruct_RenderingProperties.hxx>
 #include <STEPConstruct_Styles.hxx>
 #include <STEPControl_Reader.hxx>
+#include <SelectMgr_EntityOwner.hxx>
+#include <SelectMgr_SelectableObject.hxx>
 #include <SelectMgr_ViewerSelector.hxx>
+#include <StdSelect_ViewerSelector3d.hxx>
 #include <Standard_Failure.hxx>
 #include <StepBasic_Product.hxx>
 #include <StepBasic_ProductDefinition.hxx>
@@ -134,7 +142,6 @@ using std::min;
 
 #define TIMER_RECOMPOSITE    2001
 #define TIMER_LOAD_TICK      2002
-#define TIMER_PARTS_APPLY    2003
 #define TIMER_COPY_FEEDBACK  2004
 
 #ifndef WM_DPICHANGED
@@ -168,7 +175,8 @@ static const Gdiplus::Color kColSuccess(255, 34, 139, 76);       // #228B4C 複�
 enum class UiItemId {
     None = 0,
     BtnOpen,
-    ToggleLineArtMode,
+    ModeLineArt,
+    ModePureViewer,
     SliderOuter,
     EditOuterPx,
     StyleHybrid,
@@ -202,7 +210,6 @@ enum class TopBarItemId {
     BtnLeft,
     BtnTop,
     BtnPerspective,
-    BtnPureViewer,
     BtnPartsToggle,
     BtnCopyImage
 };
@@ -250,9 +257,10 @@ struct UiRect {
 struct PanelLayout {
     UiRect statusPill;
     UiRect btnOpen;
+    UiRect btnModeLineArt;
+    UiRect btnModePureViewer;
 
     UiRect cardWeights;
-    UiRect toggleLineArtMode;
     UiRect outerValueBadge;
     UiRect sliderOuterHit;
     UiRect sliderOuterTrack;
@@ -287,7 +295,6 @@ struct TopBarLayout {
     UiRect btnLeft;
     UiRect btnTop;
     UiRect btnPerspective;
-    UiRect btnPureViewer;
     UiRect btnPartsToggle;
     UiRect btnCopyImage;
 };
@@ -304,11 +311,24 @@ struct PartsPanelLayout {
     float rowHeight = 30.0f;
 };
 
+using ShapeColorPair = std::pair<TopoDS_Shape, Quantity_Color>;
+
 struct PartEntry {
     std::wstring name;
     TopoDS_Shape shape;
     bool visible = true;
     int treeNodeIdx = -1;
+
+    // Instant O(1) per-part GPU presentation & pre-bound STEP colors (zero rebuild on hide/show!)
+    Handle(AIS_ColoredShape) aisShape;
+    bool displayed = false;
+    bool appearanceDirty = true;
+    bool hadCustomAspects = false;
+    bool hadFaceBoundaryDraw = true;
+    float appliedLineW = 1.0f;
+    bool hasBaseColor = false;
+    Quantity_Color baseColor = Quantity_Color(1.0, 1.0, 1.0, Quantity_TOC_RGB);
+    std::vector<ShapeColorPair> localColors;
 };
 
 struct TreeNode {
@@ -321,16 +341,9 @@ struct TreeNode {
     std::vector<int> children;          // child indices in treeNodes
 };
 
+// Edits-only Undo/Redo snapshot: tracks real parameter & visibility edits, NEVER camera navigation or selection!
 struct AppSnapshot {
     std::vector<uint8_t> partVis;
-    std::vector<int> selectedParts;
-    int primarySelectedPart = -1;
-    gp_Pnt camEye = gp_Pnt(0.0, 0.0, 100.0);
-    gp_Pnt camCenter = gp_Pnt(0.0, 0.0, 0.0);
-    gp_Dir camUp = gp_Dir(0.0, 1.0, 0.0);
-    double camScale = 100.0;
-    bool hasCamera = false;
-    bool usePerspective = false;
     bool lineArtMode = true;
     float outerWidth = 4.2f;
     float innerWidth = 1.0f;
@@ -339,8 +352,6 @@ struct AppSnapshot {
     bool enableShading = false;
     std::wstring label;
 };
-
-using ShapeColorPair = std::pair<TopoDS_Shape, Quantity_Color>;
 
 struct LoadedStepResult {
     TopoDS_Shape shape;
@@ -412,14 +423,11 @@ struct AppState {
     PartsActionId partsActionHover = PartsActionId::None;
     PartsActionId partsActionPressed = PartsActionId::None;
     bool trackingPartsPanel = false;
-    bool pendingPartsRefit = false;
-    std::wstring pendingPartsHistoryLabel;
 
-    // Undo / Redo timeline (Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z)
+    // Edits-only Undo / Redo timeline (Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z)
     std::vector<AppSnapshot> history;
     int historyIdx = -1;
     bool restoringHistory = false;
-    bool wheelZoomDirty = false;
 
     // Status feedback badge, progress bar & info text
     bool statusBusy = false;
@@ -431,26 +439,18 @@ struct AppState {
     std::mutex progressMutex;
     std::wstring loadingStageText;
 
-    // OpenCASCADE objects
+    // OpenCASCADE objects (per-part AIS_ColoredShape stored in g_app.parts for O(1) instant hide/show!)
     Handle(Aspect_DisplayConnection) displayConn;
     Handle(OpenGl_GraphicDriver) graphicDriver;
     Handle(V3d_Viewer) viewer;
     Handle(V3d_View) view;
     Handle(AIS_InteractiveContext) context;
-    Handle(AIS_ColoredShape) coloredShape;
-    Handle(AIS_Shape) depthShape;
-    Handle(AIS_ColoredShape) pickShape;
+    std::unordered_map<const SelectMgr_SelectableObject*, int> aisToPartIdx;
     Handle(AIS_Shape) highlightShape;
     Handle(Graphic3d_ShaderProgram) depthNormalShader;
     TopoDS_Shape fullShape;
     std::vector<ShapeColorPair> stepColors;
     gp_Pnt modelCenter = gp_Pnt(0.0, 0.0, 0.0);
-
-    // Cached GPU Color-ID buffer for instant 3D click-to-part picking & viewport highlight
-    int pickBufW = 0;
-    int pickBufH = 0;
-    bool pickBufferValid = false;
-    std::vector<int32_t> pickIdBuf;
 
     // Line-art & appearance settings
     bool lineArtMode = true;                        // true = Line-Art silhouette mode, false = Pure 60fps STEP Viewer
@@ -1859,190 +1859,54 @@ static bool CaptureBeautyAndDepthNormal(
     return true;
 }
 
-static void InvalidatePickBuffer(bool dropShape = false) {
-    g_app.pickBufferValid = false;
-    if (dropShape) {
-        if (!g_app.context.IsNull() && !g_app.pickShape.IsNull()) {
-            SafeInvoke([&]() {
-                g_app.context->Remove(g_app.pickShape, Standard_False);
-            });
-        }
-        g_app.pickShape.Nullify();
-    }
-}
-
-static bool EnsurePickIdBuffer(int w, int h) {
-    if (g_app.view.IsNull() || g_app.context.IsNull() || g_app.parts.empty()) return false;
-    if (w <= 4 || h <= 4) return false;
-    if (g_app.pickBufferValid && g_app.pickBufW == w && g_app.pickBufH == h &&
-        g_app.pickIdBuf.size() == static_cast<size_t>(w) * static_cast<size_t>(h)) {
-        return true;
-    }
-
-    const int nParts = static_cast<int>(g_app.parts.size());
-    bool okPick = false;
-
-    SafeInvoke([&]() {
-        // Lazily construct pickShape from visible parts so every part.shape is a direct child with exact TopLoc_Location
-        if (g_app.pickShape.IsNull()) {
-            BRep_Builder b;
-            TopoDS_Compound pickComp;
-            b.MakeCompound(pickComp);
-            int added = 0;
-            for (int i = 0; i < nParts && i < 4094; ++i) {
-                if (g_app.parts[static_cast<size_t>(i)].visible && !g_app.parts[static_cast<size_t>(i)].shape.IsNull()) {
-                    b.Add(pickComp, g_app.parts[static_cast<size_t>(i)].shape);
-                    ++added;
-                }
-            }
-            if (added == 0) return;
-
-            g_app.pickShape = new AIS_ColoredShape(pickComp);
-            Handle(Prs3d_Drawer) pDrawer = g_app.pickShape->Attributes();
-            pDrawer->SetAutoTriangulation(Standard_False);
-            pDrawer->SetFaceBoundaryDraw(Standard_False);
-            pDrawer->SetupOwnShadingAspect();
-            if (!pDrawer->ShadingAspect().IsNull() && !pDrawer->ShadingAspect()->Aspect().IsNull()) {
-                auto baseAsp = pDrawer->ShadingAspect()->Aspect();
-                Quantity_Color blackId(0.0, 0.0, 0.0, Quantity_TOC_sRGB);
-                baseAsp->SetShadingModel(Graphic3d_TypeOfShadingModel_Unlit);
-                baseAsp->SetFaceCulling(Graphic3d_TypeOfBackfacingModel_DoubleSided);
-                baseAsp->SetDistinguishOff();
-                baseAsp->SetInteriorColor(blackId);
-                baseAsp->SetBackInteriorColor(blackId);
-            }
-
-            for (int i = 0; i < nParts && i < 4094; ++i) {
-                const auto& part = g_app.parts[static_cast<size_t>(i)];
-                if (!part.visible || part.shape.IsNull()) continue;
-                const uint32_t id = static_cast<uint32_t>(i + 1);
-                const double r = static_cast<double>((id & 0xFu) * 17u) / 255.0;
-                const double g = static_cast<double>(((id >> 4u) & 0xFu) * 17u) / 255.0;
-                const double bl = static_cast<double>(((id >> 8u) & 0xFu) * 17u) / 255.0;
-
-                Handle(AIS_ColoredDrawer) subD = g_app.pickShape->CustomAspects(part.shape);
-                if (!subD.IsNull()) {
-                    subD->SetupOwnShadingAspect(pDrawer);
-                    if (!subD->ShadingAspect().IsNull() && !subD->ShadingAspect()->Aspect().IsNull()) {
-                        auto asp = subD->ShadingAspect()->Aspect();
-                        Quantity_Color idCol(r, g, bl, Quantity_TOC_sRGB);
-                        asp->SetShadingModel(Graphic3d_TypeOfShadingModel_Unlit);
-                        asp->SetFaceCulling(Graphic3d_TypeOfBackfacingModel_DoubleSided);
-                        // Tiny per-part depth tie-breaker (~0.0001mm/step) stops coplanar overlapping parts
-                        // (e.g. two shims occupying the same pad) from Z-fighting into diagonal zebra stripes!
-                        asp->SetPolygonOffsets(Aspect_POM_Fill, 0.0f, static_cast<float>(i % 16) * 2.0f);
-                        asp->SetDistinguishOff();
-                        asp->SetInteriorColor(idCol);
-                        asp->SetBackInteriorColor(idCol);
-                    }
-                }
-            }
-        }
-
-        if (g_app.pickShape.IsNull()) return;
-
-        ScopedHideHighlight hideHl;
-        const Standard_Boolean prevImm = g_app.view->SetImmediateUpdate(Standard_False);
-        g_app.view->ZFitAll(2.0);
-        Graphic3d_RenderingParams& rParams = g_app.view->ChangeRenderingParams();
-        const int prevMsaa = rParams.NbMsaaSamples;
-        const Quantity_Color whiteBg(kCanvasR / 255.0, kCanvasG / 255.0, kCanvasB / 255.0, Quantity_TOC_sRGB);
-        const Quantity_Color blackBg(0.0, 0.0, 0.0, Quantity_TOC_sRGB);
-
-        rParams.NbMsaaSamples = 0;
-        g_app.view->SetBackgroundColor(blackBg);
-
-        if (!g_app.coloredShape.IsNull()) {
-            g_app.context->Erase(g_app.coloredShape, Standard_False);
-        }
-        g_app.context->Display(g_app.pickShape, AIS_Shaded, 0, Standard_False);
-
-        Image_PixMap pickImg;
-        if (pickImg.InitZero(Image_Format_RGB, static_cast<size_t>(w), static_cast<size_t>(h))) {
-            pickImg.SetTopDown(false);
-            V3d_ImageDumpOptions opts;
-            opts.Width = w;
-            opts.Height = h;
-            opts.BufferType = Graphic3d_BT_RGB;
-            opts.ToAdjustAspect = true;
-            if (g_app.view->ToPixMap(pickImg, opts)) {
-                g_app.pickIdBuf.assign(static_cast<size_t>(w) * static_cast<size_t>(h), -1);
-                for (int y = 0; y < h; ++y) {
-                    const uint8_t* row = pickImg.Row(static_cast<size_t>(y));
-                    const size_t base = static_cast<size_t>(y) * static_cast<size_t>(w);
-                    for (int x = 0; x < w; ++x) {
-                        const int R = row[x * 3 + 0];
-                        const int G = row[x * 3 + 1];
-                        const int B = row[x * 3 + 2];
-                        if (R == 0 && G == 0 && B == 0) continue;
-                        const int r4 = (R + 8) / 17;
-                        const int g4 = (G + 8) / 17;
-                        const int b4 = (B + 8) / 17;
-                        if (std::abs(R - r4 * 17) <= 5 &&
-                            std::abs(G - g4 * 17) <= 5 &&
-                            std::abs(B - b4 * 17) <= 5) {
-                            const int id = r4 | (g4 << 4) | (b4 << 8);
-                            if (id >= 1 && id <= nParts) {
-                                g_app.pickIdBuf[base + static_cast<size_t>(x)] = id - 1;
-                            }
-                        }
-                    }
-                }
-                g_app.pickBufW = w;
-                g_app.pickBufH = h;
-                g_app.pickBufferValid = true;
-                okPick = true;
-            }
-        }
-
-        g_app.context->Erase(g_app.pickShape, Standard_False);
-        if (!g_app.coloredShape.IsNull()) {
-            g_app.context->Display(g_app.coloredShape, AIS_Shaded, 0, Standard_False);
-        }
-        g_app.view->SetBackgroundColor(whiteBg);
-        rParams.NbMsaaSamples = prevMsaa;
-        g_app.view->SetImmediateUpdate(prevImm);
-    });
-
-    return okPick;
-}
-
 static int PickPartAtViewportPoint(int x, int y) {
-    if (g_app.parts.empty() || !g_app.hwndViewGL) return -1;
+    if (g_app.context.IsNull() || g_app.view.IsNull() || g_app.parts.empty() || g_app.aisToPartIdx.empty()) {
+        return -1;
+    }
+    if (!g_app.hwndViewGL) return -1;
     RECT rc;
     GetClientRect(g_app.hwndViewGL, &rc);
     int w = static_cast<int>(rc.right - rc.left);
     int h = static_cast<int>(rc.bottom - rc.top);
     if (w <= 4 || h <= 4 || x < 0 || y < 0 || x >= w || y >= h) return -1;
 
-    if (!EnsurePickIdBuffer(w, h)) return -1;
-
-    int hit = g_app.pickIdBuf[static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)];
-    if (hit >= 0) return hit;
-
-    // Small 3px tolerance radius in case the user clicked right on a thick silhouette outline
-    for (int rad = 1; rad <= 3; ++rad) {
-        for (int dy = -rad; dy <= rad; ++dy) {
-            int ny = y + dy;
-            if (ny < 0 || ny >= h) continue;
-            for (int dx = -rad; dx <= rad; ++dx) {
-                int nx = x + dx;
-                if (nx < 0 || nx >= w) continue;
-                int v = g_app.pickIdBuf[static_cast<size_t>(ny) * static_cast<size_t>(w) + static_cast<size_t>(nx)];
-                if (v >= 0) return v;
+    int hitIdx = -1;
+    SafeInvoke([&]() {
+        const Handle(StdSelect_ViewerSelector3d)& sel = g_app.context->MainSelector();
+        if (sel.IsNull()) return;
+        sel->SetPixelTolerance(4);
+        sel->Pick(x, y, g_app.view);
+        const Standard_Integer nb = sel->NbPicked();
+        const int nParts = static_cast<int>(g_app.parts.size());
+        for (Standard_Integer k = 1; k <= nb; ++k) {
+            Handle(SelectMgr_EntityOwner) owner = sel->Picked(k);
+            if (owner.IsNull() || !owner->HasSelectable()) continue;
+            const SelectMgr_SelectableObject* rawObj = owner->Selectable().get();
+            auto it = g_app.aisToPartIdx.find(rawObj);
+            if (it != g_app.aisToPartIdx.end()) {
+                int idx = it->second;
+                if (idx >= 0 && idx < nParts && g_app.parts[static_cast<size_t>(idx)].visible) {
+                    hitIdx = idx;
+                    return;
+                }
             }
         }
-    }
-    return -1;
+    });
+    return hitIdx;
 }
 
 static void ApplySelectedPartOverlayToCompBGRA() {
-    if (g_app.selectedParts.empty() || g_app.parts.empty()) return;
+    if (g_app.selectedParts.empty() || g_app.parts.empty() ||
+        g_app.view.IsNull() || g_app.context.IsNull()) {
+        return;
+    }
+
     const int nParts = static_cast<int>(g_app.parts.size());
     std::vector<uint8_t> selMask(static_cast<size_t>(nParts), 0);
     bool anyVisSel = false;
     for (int idx : g_app.selectedParts) {
-        if (idx >= 0 && idx < nParts && g_app.parts[static_cast<size_t>(idx)].visible) {
+        if (idx >= 0 && idx < nParts && g_app.parts[static_cast<size_t>(idx)].visible &&
+            !g_app.parts[static_cast<size_t>(idx)].aisShape.IsNull()) {
             selMask[static_cast<size_t>(idx)] = 1;
             anyVisSel = true;
         }
@@ -2055,28 +1919,151 @@ static void ApplySelectedPartOverlayToCompBGRA() {
     if (w <= 4 || h <= 4 || g_app.compBGRA.size() != total * 4) {
         return;
     }
-    if (!EnsurePickIdBuffer(w, h)) return;
 
-    // 1. Build binary selection mask
-    std::vector<uint8_t> rawSel(total, 0);
-    for (size_t i = 0; i < total; ++i) {
-        int id = g_app.pickIdBuf[i];
-        if (id >= 0 && id < nParts && selMask[static_cast<size_t>(id)]) {
-            rawSel[i] = 1;
+    // 1. Render 1x hardware depth ONLY for selected parts (keeping exact camera ZNear/ZFar from cachedDepth01!)
+    std::vector<float> selDepth01(total, 1.0f);
+    bool gotSelDepth = false;
+
+    SafeInvoke([&]() {
+        ScopedHideHighlight hideHl;
+        const Standard_Boolean prevImm = g_app.view->SetImmediateUpdate(Standard_False);
+        Graphic3d_RenderingParams& rParams = g_app.view->ChangeRenderingParams();
+        const int prevMsaa = rParams.NbMsaaSamples;
+        const unsigned int prevRes = rParams.Resolution;
+
+        std::vector<int> tempHidden;
+        tempHidden.reserve(static_cast<size_t>(nParts));
+        for (int i = 0; i < nParts; ++i) {
+            auto& p = g_app.parts[static_cast<size_t>(i)];
+            if (p.displayed && !selMask[static_cast<size_t>(i)] && !p.aisShape.IsNull()) {
+                g_app.context->Erase(p.aisShape, Standard_False);
+                tempHidden.push_back(i);
+            }
         }
-    }
 
-    // 2. Morphological closing (dilate 2px -> erode 2px within model pixels) heals any
-    //    coplanar Z-fighting micro-stripes, followed by 1px opening to strip isolated 1px speckles!
-    std::vector<uint8_t> tmp(total, 0);
-    std::vector<uint8_t> cleanSel(total, 0);
+        auto captureSelDepth = [&](Image_Format fmt) -> bool {
+            Image_PixMap dImg;
+            if (!dImg.InitZero(fmt, static_cast<size_t>(w), static_cast<size_t>(h))) return false;
+            dImg.SetTopDown(false);
+            rParams.NbMsaaSamples = 0;
+            rParams.Resolution = 10u;
+            V3d_ImageDumpOptions optsD;
+            optsD.Width = w;
+            optsD.Height = h;
+            optsD.BufferType = Graphic3d_BT_Depth;
+            optsD.TargetZLayerId = Graphic3d_ZLayerId_Default;
+            optsD.IsSingleLayer = Standard_True;
+            optsD.ToAdjustAspect = true;
+            if (!g_app.view->ToPixMap(dImg, optsD)) return false;
 
-    // Dilate r=2 (clamped to non-background pixels so selection never spills onto background)
+            size_t hits = 0;
+            for (int y = 0; y < h; ++y) {
+                const size_t base = static_cast<size_t>(y) * static_cast<size_t>(w);
+                if (fmt == Image_Format_GrayF) {
+                    const float* row = reinterpret_cast<const float*>(dImg.Row(static_cast<size_t>(y)));
+                    for (int x = 0; x < w; ++x) {
+                        float z = row[x];
+                        if (z >= 0.0f && z < 0.9999995f) {
+                            selDepth01[base + static_cast<size_t>(x)] = z;
+                            ++hits;
+                        }
+                    }
+                } else {
+                    const uint16_t* row = reinterpret_cast<const uint16_t*>(dImg.Row(static_cast<size_t>(y)));
+                    for (int x = 0; x < w; ++x) {
+                        uint16_t raw = row[x];
+                        if (raw < 65535u) {
+                            selDepth01[base + static_cast<size_t>(x)] = static_cast<float>(raw) / 65535.0f;
+                            ++hits;
+                        }
+                    }
+                }
+            }
+            return hits > 0;
+        };
+
+        gotSelDepth = captureSelDepth(Image_Format_GrayF) || captureSelDepth(Image_Format_Gray16);
+
+        for (int idx : tempHidden) {
+            auto& p = g_app.parts[static_cast<size_t>(idx)];
+            if (!p.aisShape.IsNull()) {
+                g_app.context->Display(p.aisShape, AIS_Shaded, 0, Standard_False);
+            }
+        }
+
+        rParams.NbMsaaSamples = prevMsaa;
+        rParams.Resolution = prevRes;
+        g_app.view->SetImmediateUpdate(prevImm);
+    });
+
+    if (!gotSelDepth) return;
+
+    // 2. Compare selected depth against full-scene cachedDepth01 for exact 3D foreground occlusion
+    const int ss = std::max(1, g_app.cachedSS);
+    const int rw = g_app.cachedRenderW;
+    const int rh = g_app.cachedRenderH;
+    const bool hasFullDepth =
+        g_app.cachedHasValidDepth &&
+        rw == w * ss && rh == h * ss &&
+        g_app.cachedDepth01.size() == static_cast<size_t>(rw) * static_cast<size_t>(rh);
+    const bool hasFullMask =
+        rw == w * ss && rh == h * ss &&
+        g_app.cachedObjMask.size() == static_cast<size_t>(rw) * static_cast<size_t>(rh);
+
+    std::vector<uint8_t> rawSel(total, 0);
+    std::vector<uint8_t> modelMask1x(total, 0);
+
     for (int y = 0; y < h; ++y) {
         const size_t rowBase = static_cast<size_t>(y) * static_cast<size_t>(w);
         for (int x = 0; x < w; ++x) {
             const size_t idx = rowBase + static_cast<size_t>(x);
-            if (g_app.pickIdBuf[idx] < 0) continue;
+            uint8_t onModel = 0;
+            if (hasFullMask) {
+                for (int sy = 0; sy < ss && !onModel; ++sy) {
+                    const size_t rRow = static_cast<size_t>(y * ss + sy) * static_cast<size_t>(rw);
+                    for (int sx = 0; sx < ss; ++sx) {
+                        if (g_app.cachedObjMask[rRow + static_cast<size_t>(x * ss + sx)]) {
+                            onModel = 1;
+                            break;
+                        }
+                    }
+                }
+            } else {
+                onModel = 1;
+            }
+            modelMask1x[idx] = onModel;
+
+            const float sz = selDepth01[idx];
+            if (sz >= 0.9999995f) continue;
+
+            if (hasFullDepth) {
+                float fullMinZ = 1.0f;
+                for (int sy = 0; sy < ss; ++sy) {
+                    const size_t rRow = static_cast<size_t>(y * ss + sy) * static_cast<size_t>(rw);
+                    for (int sx = 0; sx < ss; ++sx) {
+                        float fz = g_app.cachedDepth01[rRow + static_cast<size_t>(x * ss + sx)];
+                        if (fz < fullMinZ) fullMinZ = fz;
+                    }
+                }
+                if (sz <= fullMinZ + 0.0012f) {
+                    rawSel[idx] = 1;
+                }
+            } else {
+                rawSel[idx] = 1;
+            }
+        }
+    }
+
+    // 3. Morphological closing (dilate 2px -> erode 2px within model pixels) heals any
+    //    coplanar Z-fighting micro-stripes, followed by 1px opening to strip isolated 1px speckles!
+    std::vector<uint8_t> tmp(total, 0);
+    std::vector<uint8_t> cleanSel(total, 0);
+
+    for (int y = 0; y < h; ++y) {
+        const size_t rowBase = static_cast<size_t>(y) * static_cast<size_t>(w);
+        for (int x = 0; x < w; ++x) {
+            const size_t idx = rowBase + static_cast<size_t>(x);
+            if (!modelMask1x[idx]) continue;
             uint8_t hit = 0;
             for (int dy = -2; dy <= 2 && !hit; ++dy) {
                 int ny = y + dy;
@@ -2095,7 +2082,6 @@ static void ApplySelectedPartOverlayToCompBGRA() {
         }
     }
 
-    // Erode r=2
     for (int y = 0; y < h; ++y) {
         const size_t rowBase = static_cast<size_t>(y) * static_cast<size_t>(w);
         for (int x = 0; x < w; ++x) {
@@ -2118,7 +2104,6 @@ static void ApplySelectedPartOverlayToCompBGRA() {
         }
     }
 
-    // Opening (erode 1px -> dilate 1px) strips stray 1px bleed-through speckles
     std::fill(tmp.begin(), tmp.end(), 0);
     for (int y = 1; y < h - 1; ++y) {
         const size_t rowBase = static_cast<size_t>(y) * static_cast<size_t>(w);
@@ -2142,7 +2127,7 @@ static void ApplySelectedPartOverlayToCompBGRA() {
         }
     }
 
-    // 3. Draw crisp 2px orange outline ONLY along clean selection boundary + gentle translucent tint inside
+    // 4. Draw crisp 2px orange outline ONLY along clean selection boundary + gentle translucent tint inside
     for (int y = 0; y < h; ++y) {
         const size_t rowBase = static_cast<size_t>(y) * static_cast<size_t>(w);
         for (int x = 0; x < w; ++x) {
@@ -2220,7 +2205,8 @@ static void SyncLiveSelectionHighlight(bool redrawView = true) {
                     asp->SetFrontMaterial(mat);
                     asp->SetBackMaterial(mat);
                 }
-                g_app.context->Display(g_app.highlightShape, AIS_Shaded, 0, Standard_False);
+                // Selection mode -1: purely visual overlay, never builds BVH or interferes with picking!
+                g_app.context->Display(g_app.highlightShape, AIS_Shaded, -1, Standard_False);
             }
         }
         if (redrawView && !g_app.view.IsNull()) {
@@ -2231,7 +2217,6 @@ static void SyncLiveSelectionHighlight(bool redrawView = true) {
 
 static void HideCompositeOverlay() {
     g_app.hasComposite = false;
-    g_app.pickBufferValid = false;
     if (g_app.hwndViewComp && IsWindowVisible(g_app.hwndViewComp)) {
         ShowWindow(g_app.hwndViewComp, SW_HIDE);
     }
@@ -2332,7 +2317,6 @@ static void UpdateCompositeView() {
     // Pure STEP Viewer mode: stay 100% on live hardware OpenGL (zero CPU silhouette overhead!)
     if (!g_app.lineArtMode) {
         HideCompositeOverlay();
-        g_app.pickBufferValid = false;
         SafeInvoke([&]() {
             auto& rp = g_app.view->ChangeRenderingParams();
             if (rp.NbMsaaSamples != 4) rp.NbMsaaSamples = 4;
@@ -2358,8 +2342,6 @@ static void UpdateCompositeView() {
     int w = rc.right - rc.left;
     int h = rc.bottom - rc.top;
     if (w <= 4 || h <= 4) return;
-
-    g_app.pickBufferValid = false;
 
     // 2x2 SSAA (+ 4x MSAA = 16x effective anti-aliasing!) for razor-sharp, silky-smooth line art
     int ss = (w <= 1700 && h <= 1200) ? 2 : 1;
@@ -2481,39 +2463,105 @@ static void ConfigureAspectSurface(const Handle(Graphic3d_AspectFillArea3d)& asp
     asp->SetBackMaterial(mat);
 }
 
-static void ApplyShapeAppearance(bool recomputeGeometry, bool updateComposite) {
-    if (g_app.coloredShape.IsNull() || g_app.context.IsNull()) return;
+static void BindColorsToParts() {
+    for (auto& p : g_app.parts) {
+        p.hasBaseColor = false;
+        p.baseColor = Quantity_Color(1.0, 1.0, 1.0, Quantity_TOC_RGB);
+        p.localColors.clear();
+    }
+    if (g_app.stepColors.empty() || g_app.parts.empty()) return;
 
-    SafeInvoke([&]() {
-        Quantity_Color whiteCol(kCanvasR / 255.0, kCanvasG / 255.0, kCanvasB / 255.0, Quantity_TOC_RGB);
-        Quantity_Color clayWhite(0.95, 0.94, 0.92, Quantity_TOC_RGB);
-        const Quantity_Color& baseSurfCol = g_app.enableShading ? clayWhite : whiteCol;
-
-        // Line-Art mode uses exact innerWidth slider; Pure STEP Viewer uses crisp 1.0px CAD edges
-        const float glLineW = g_app.lineArtMode ? std::max(0.5f, g_app.innerWidth) : 1.0f;
-        const bool drawBRepEdges = g_app.lineArtMode ? (g_app.innerWidth > 0.05f) : true;
-
-        Handle(Prs3d_Drawer) drawer = g_app.coloredShape->Attributes();
-        drawer->SetAutoTriangulation(Standard_False);
-        drawer->SetupOwnShadingAspect();
-        if (!drawer->ShadingAspect().IsNull()) {
-            ConfigureAspectSurface(drawer->ShadingAspect()->Aspect(), baseSurfCol, g_app.enableShading);
+    std::unordered_map<const TopoDS_TShape*, std::vector<size_t>> colorByTShape;
+    colorByTShape.reserve(g_app.stepColors.size() * 2);
+    for (size_t i = 0; i < g_app.stepColors.size(); ++i) {
+        const TopoDS_Shape& s = g_app.stepColors[i].first;
+        if (!s.IsNull() && !s.TShape().IsNull()) {
+            colorByTShape[s.TShape().get()].push_back(i);
         }
+    }
+    if (colorByTShape.empty()) return;
 
-        drawer->SetFaceBoundaryDraw(drawBRepEdges ? Standard_True : Standard_False);
-        drawer->SetFaceBoundaryUpperContinuity(GeomAbs_CN);
-        drawer->SetupOwnFaceBoundaryAspect();
-        drawer->SetFaceBoundaryAspect(new Prs3d_LineAspect(Quantity_NOC_BLACK, Aspect_TOL_SOLID, glLineW));
-        drawer->SetWireAspect(new Prs3d_LineAspect(Quantity_NOC_BLACK, Aspect_TOL_SOLID, glLineW));
-        drawer->SetFreeBoundaryAspect(new Prs3d_LineAspect(Quantity_NOC_BLACK, Aspect_TOL_SOLID, glLineW));
-        drawer->SetUnFreeBoundaryAspect(new Prs3d_LineAspect(Quantity_NOC_BLACK, Aspect_TOL_SOLID, glLineW));
+    auto findColor = [&](const TopoDS_Shape& s, Quantity_Color& outCol) -> bool {
+        if (s.IsNull() || s.TShape().IsNull()) return false;
+        auto it = colorByTShape.find(s.TShape().get());
+        if (it == colorByTShape.end()) return false;
+        // Prefer exact (TShape + Location) match for repeated assembly instances
+        for (size_t ci : it->second) {
+            if (g_app.stepColors[ci].first.IsSame(s)) {
+                outCol = g_app.stepColors[ci].second;
+                return true;
+            }
+        }
+        // Fallback to TShape match (covers WorkSession colors where location is identity)
+        outCol = g_app.stepColors[it->second.front()].second;
+        return true;
+    };
 
-        // Apply or clear original STEP colors per part / face safely
-        g_app.coloredShape->ClearCustomAspects();
-        if (g_app.showStepColors && !g_app.stepColors.empty()) {
-            for (const auto& kv : g_app.stepColors) {
+    constexpr size_t kMaxLocalColorsPerPart = 512;
+    const TopAbs_ShapeEnum subTypes[3] = {TopAbs_SOLID, TopAbs_SHELL, TopAbs_FACE};
+
+    for (auto& p : g_app.parts) {
+        if (p.shape.IsNull()) continue;
+        Quantity_Color col;
+        if (findColor(p.shape, col)) {
+            p.hasBaseColor = true;
+            p.baseColor = col;
+        }
+        const TopoDS_TShape* rootTS = p.shape.TShape().get();
+        std::unordered_set<const TopoDS_TShape*> seenSub;
+        for (TopAbs_ShapeEnum st : subTypes) {
+            for (TopExp_Explorer exp(p.shape, st); exp.More(); exp.Next()) {
+                if (p.localColors.size() >= kMaxLocalColorsPerPart) break;
+                const TopoDS_Shape& sub = exp.Current();
+                if (sub.IsNull() || sub.TShape().IsNull()) continue;
+                const TopoDS_TShape* ts = sub.TShape().get();
+                if (ts == rootTS) continue;
+                if (findColor(sub, col)) {
+                    if (seenSub.insert(ts).second) {
+                        p.localColors.emplace_back(sub, col);
+                    }
+                }
+            }
+            if (p.localColors.size() >= kMaxLocalColorsPerPart) break;
+        }
+    }
+}
+
+static void ConfigurePartAppearance(PartEntry& p, bool& outNeedRedisplay) {
+    outNeedRedisplay = false;
+    if (p.aisShape.IsNull()) return;
+
+    const Quantity_Color whiteCol(kCanvasR / 255.0, kCanvasG / 255.0, kCanvasB / 255.0, Quantity_TOC_RGB);
+    const Quantity_Color clayWhite(0.95, 0.94, 0.92, Quantity_TOC_RGB);
+    const Quantity_Color& fallbackCol = g_app.enableShading ? clayWhite : whiteCol;
+    const Quantity_Color& partBaseCol = (g_app.showStepColors && p.hasBaseColor) ? p.baseColor : fallbackCol;
+
+    // Line-Art mode uses exact innerWidth slider; Pure STEP Viewer uses crisp 1.0px CAD edges
+    const float glLineW = g_app.lineArtMode ? std::max(0.5f, g_app.innerWidth) : 1.0f;
+    const bool drawBRepEdges = g_app.lineArtMode ? (g_app.innerWidth > 0.05f) : true;
+
+    Handle(Prs3d_Drawer) drawer = p.aisShape->Attributes();
+    drawer->SetAutoTriangulation(Standard_False);
+    drawer->SetupOwnShadingAspect();
+    if (!drawer->ShadingAspect().IsNull()) {
+        ConfigureAspectSurface(drawer->ShadingAspect()->Aspect(), partBaseCol, g_app.enableShading);
+    }
+
+    drawer->SetFaceBoundaryDraw(drawBRepEdges ? Standard_True : Standard_False);
+    drawer->SetFaceBoundaryUpperContinuity(GeomAbs_CN);
+    drawer->SetupOwnFaceBoundaryAspect();
+    drawer->SetFaceBoundaryAspect(new Prs3d_LineAspect(Quantity_NOC_BLACK, Aspect_TOL_SOLID, glLineW));
+    drawer->SetWireAspect(new Prs3d_LineAspect(Quantity_NOC_BLACK, Aspect_TOL_SOLID, glLineW));
+    drawer->SetFreeBoundaryAspect(new Prs3d_LineAspect(Quantity_NOC_BLACK, Aspect_TOL_SOLID, glLineW));
+    drawer->SetUnFreeBoundaryAspect(new Prs3d_LineAspect(Quantity_NOC_BLACK, Aspect_TOL_SOLID, glLineW));
+
+    const bool wantCustom = (g_app.showStepColors && !p.localColors.empty());
+    if (p.hadCustomAspects || wantCustom) {
+        p.aisShape->ClearCustomAspects();
+        if (wantCustom) {
+            for (const auto& kv : p.localColors) {
                 if (kv.first.IsNull()) continue;
-                Handle(AIS_ColoredDrawer) subD = g_app.coloredShape->CustomAspects(kv.first);
+                Handle(AIS_ColoredDrawer) subD = p.aisShape->CustomAspects(kv.first);
                 if (!subD.IsNull()) {
                     subD->SetupOwnShadingAspect(drawer);
                     if (!subD->ShadingAspect().IsNull()) {
@@ -2522,7 +2570,23 @@ static void ApplyShapeAppearance(bool recomputeGeometry, bool updateComposite) {
                 }
             }
         }
+        outNeedRedisplay = true;
+    }
 
+    if (p.hadFaceBoundaryDraw != drawBRepEdges || std::fabs(p.appliedLineW - glLineW) > 0.01f) {
+        outNeedRedisplay = true;
+    }
+
+    p.hadCustomAspects = wantCustom;
+    p.hadFaceBoundaryDraw = drawBRepEdges;
+    p.appliedLineW = glLineW;
+    p.appearanceDirty = false;
+}
+
+static void ApplyShapeAppearance(bool recomputeGeometry, bool updateComposite) {
+    if (g_app.context.IsNull() || g_app.parts.empty()) return;
+
+    SafeInvoke([&]() {
         if (!g_app.view.IsNull()) {
             g_app.view->SetShadingModel(
                 g_app.enableShading ? Graphic3d_TypeOfShadingModel_Phong : Graphic3d_TypeOfShadingModel_Unlit);
@@ -2534,13 +2598,30 @@ static void ApplyShapeAppearance(bool recomputeGeometry, bool updateComposite) {
             g_app.view->ZFitAll(2.0);
         }
 
-        if (recomputeGeometry) {
-            SetStatusBadge(true, L"正在更新模型外觀...", true);
-            HCURSOR prevCur = SetCursor(LoadCursor(nullptr, IDC_WAIT));
-            g_app.context->Redisplay(g_app.coloredShape, Standard_False);
+        // Only update currently visible parts immediately; hidden parts update lazily when next shown!
+        bool showedWait = false;
+        HCURSOR prevCur = nullptr;
+        for (auto& p : g_app.parts) {
+            if (p.aisShape.IsNull()) continue;
+            if (!p.displayed) {
+                p.appearanceDirty = true;
+                continue;
+            }
+            bool needRedisp = false;
+            ConfigurePartAppearance(p, needRedisp);
+            if (needRedisp) {
+                if (recomputeGeometry && !showedWait && g_app.parts.size() > 24) {
+                    SetStatusBadge(true, L"正在更新模型外觀...", true);
+                    prevCur = SetCursor(LoadCursor(nullptr, IDC_WAIT));
+                    showedWait = true;
+                }
+                g_app.context->Redisplay(p.aisShape, Standard_False);
+            } else {
+                p.aisShape->SynchronizeAspects();
+            }
+        }
+        if (showedWait) {
             SetCursor(prevCur);
-        } else {
-            g_app.coloredShape->SynchronizeAspects();
         }
 
         if (updateComposite && !g_app.view.IsNull()) {
@@ -2602,30 +2683,51 @@ static void ApplyCreoCameraOrientation(CreoView v) {
     cam->OrthogonalizeUp();
 }
 
-static void SetDisplayedShapeGeometry(const TopoDS_Shape& shape, bool resetCamera, bool fitCamera) {
+static void InitPerPartAisObjects(bool resetCamera, bool fitCamera) {
     if (g_app.context.IsNull() || g_app.view.IsNull()) return;
 
     HideCompositeOverlay();
-    InvalidatePickBuffer(true);
     g_app.context->RemoveAll(Standard_False);
-    g_app.coloredShape.Nullify();
-    g_app.depthShape.Nullify();
+    g_app.aisToPartIdx.clear();
     g_app.highlightShape.Nullify();
 
-    if (shape.IsNull()) {
+    if (g_app.parts.empty()) {
         g_app.cachedBeautyRGB.clear();
         g_app.cachedObjMask.clear();
         g_app.view->Redraw();
         return;
     }
 
-    // Main beauty display shape (supports STEP original colors + soft shading + native GPU wide B-Rep edges)
-    // Hardware 32-bit float depth is read directly via Graphic3d_BT_Depth with zero duplicate geometry!
-    g_app.coloredShape = new AIS_ColoredShape(shape);
-    g_app.coloredShape->Attributes()->SetAutoTriangulation(Standard_False);
+    g_app.view->SetShadingModel(
+        g_app.enableShading ? Graphic3d_TypeOfShadingModel_Phong : Graphic3d_TypeOfShadingModel_Unlit);
+    g_app.view->SetComputedMode(Standard_False);
+    g_app.view->Camera()->SetProjectionType(
+        g_app.usePerspective
+            ? Graphic3d_Camera::Projection_Perspective
+            : Graphic3d_Camera::Projection_Orthographic);
 
-    ApplyShapeAppearance(false, false);
-    g_app.context->Display(g_app.coloredShape, AIS_Shaded, 0, Standard_False);
+    g_app.aisToPartIdx.reserve(g_app.parts.size() * 2);
+    for (int i = 0; i < static_cast<int>(g_app.parts.size()); ++i) {
+        auto& p = g_app.parts[static_cast<size_t>(i)];
+        p.aisShape.Nullify();
+        p.displayed = false;
+        p.hadCustomAspects = false;
+        p.hadFaceBoundaryDraw = true;
+        p.appliedLineW = 1.0f;
+        p.appearanceDirty = true;
+        if (p.shape.IsNull()) continue;
+
+        p.aisShape = new AIS_ColoredShape(p.shape);
+        p.aisShape->Attributes()->SetAutoTriangulation(Standard_False);
+        bool dummyNeed = false;
+        ConfigurePartAppearance(p, dummyNeed);
+        g_app.aisToPartIdx[p.aisShape.get()] = i;
+
+        if (p.visible) {
+            g_app.context->Display(p.aisShape, AIS_Shaded, 0, Standard_False);
+            p.displayed = true;
+        }
+    }
 
     if (resetCamera) {
         ApplyCreoCameraOrientation(CreoView::Iso);
@@ -2648,77 +2750,95 @@ static int CountVisibleParts() {
 
 static void PushHistorySnapshot(const std::wstring& label);
 
-static void RebuildVisiblePartsDisplay(bool refitCamera, bool skipComposite = false) {
+// O(K_changed) instant visibility toggle: zero BRepBndLib, zero compound rebuild, zero VBO re-upload!
+static void SyncPartsVisibilityFast(
+    bool refitCamera,
+    bool debounceLineArt = false,
+    const std::wstring& histLabel = L"")
+{
     if (g_app.context.IsNull() || g_app.view.IsNull()) return;
 
     std::wstring err;
     bool ok = SafeInvoke([&]() {
+        if (g_app.hwndViewGL) {
+            KillTimer(g_app.hwndViewGL, TIMER_RECOMPOSITE);
+        }
+
         const int totalParts = static_cast<int>(g_app.parts.size());
-        const int visCount = CountVisibleParts();
+        int visCount = 0;
 
-        TopoDS_Shape activeShape;
-        if (totalParts == 0 || visCount == totalParts) {
-            activeShape = g_app.fullShape;
-        } else if (visCount > 0) {
-            BRep_Builder b;
-            TopoDS_Compound comp;
-            b.MakeCompound(comp);
-            for (const auto& p : g_app.parts) {
-                if (p.visible && !p.shape.IsNull()) {
-                    b.Add(comp, p.shape);
+        for (auto& p : g_app.parts) {
+            if (p.visible) ++visCount;
+            if (p.aisShape.IsNull()) continue;
+
+            if (p.visible && !p.displayed) {
+                bool needRedisp = false;
+                if (p.appearanceDirty) {
+                    ConfigurePartAppearance(p, needRedisp);
                 }
-            }
-            activeShape = comp;
-        }
-
-        if (!activeShape.IsNull()) {
-            Bnd_Box bb;
-            BRepBndLib::Add(activeShape, bb);
-            if (!bb.IsVoid()) {
-                double x1, y1, z1, x2, y2, z2;
-                bb.Get(x1, y1, z1, x2, y2, z2);
-                g_app.modelCenter = gp_Pnt((x1 + x2) * 0.5, (y1 + y2) * 0.5, (z1 + z2) * 0.5);
-                if (refitCamera) g_app.rotPivot = g_app.modelCenter;
+                g_app.context->Display(p.aisShape, AIS_Shaded, 0, Standard_False);
+                p.displayed = true;
+                if (needRedisp) {
+                    g_app.context->Redisplay(p.aisShape, Standard_False);
+                }
+            } else if (!p.visible && p.displayed) {
+                g_app.context->Erase(p.aisShape, Standard_False);
+                p.displayed = false;
             }
         }
 
-        if (skipComposite) {
+        if (refitCamera && visCount > 0) {
+            g_app.view->FitAll(0.08, Standard_False);
+            g_app.view->ZFitAll(2.0);
+            if (!g_app.view->Camera().IsNull()) {
+                g_app.modelCenter = g_app.view->Camera()->Center();
+                g_app.rotPivot = g_app.modelCenter;
+            }
+        }
+
+        if (!g_app.lineArtMode) {
+            // Pure STEP Viewer mode: 0ms instant hardware OpenGL update!
             HideCompositeOverlay();
-            InvalidatePickBuffer(true);
-            g_app.context->RemoveAll(Standard_False);
-            g_app.coloredShape.Nullify();
-            g_app.depthShape.Nullify();
-            g_app.highlightShape.Nullify();
-            if (!activeShape.IsNull()) {
-                g_app.coloredShape = new AIS_ColoredShape(activeShape);
-                g_app.coloredShape->Attributes()->SetAutoTriangulation(Standard_False);
-                ApplyShapeAppearance(false, false);
-                g_app.context->Display(g_app.coloredShape, AIS_Shaded, 0, Standard_False);
-            } else {
-                g_app.cachedBeautyRGB.clear();
-                g_app.cachedObjMask.clear();
-            }
+            SyncLiveSelectionHighlight(false);
+            g_app.view->Redraw();
+        } else if (visCount == 0) {
+            HideCompositeOverlay();
+            g_app.cachedBeautyRGB.clear();
+            g_app.cachedObjMask.clear();
+            g_app.view->Redraw();
+        } else if (debounceLineArt) {
+            // Immediate live OpenGL feedback while rapidly clicking checkboxes; crisp 2x outline 70ms later
+            HideCompositeOverlay();
+            g_app.view->Redraw();
+            ScheduleRecomposite(70);
         } else {
-            SetDisplayedShapeGeometry(activeShape, false, refitCamera);
-            if (visCount == 0 && totalParts > 0) {
-                SetStatusBadge(false, L"已隱藏所有零件（可點擊「全部顯示」）", true);
-            } else if (totalParts > 0) {
-                std::wostringstream oss;
-                oss << L"已更新顯示｜" << visCount << L" / " << totalParts << L" 個零件";
-                SetStatusBadge(false, oss.str(), true);
-            }
+            HideCompositeOverlay();
+            g_app.view->Redraw();
+            UpdateCompositeView();
         }
+
+        if (visCount == 0 && totalParts > 0) {
+            SetStatusBadge(false, L"已隱藏所有零件（可點擊「全部顯示」）", true);
+        } else if (totalParts > 0) {
+            std::wostringstream oss;
+            oss << L"已更新顯示｜" << visCount << L" / " << totalParts << L" 個零件";
+            SetStatusBadge(false, oss.str(), true);
+        }
+
         RepaintTopBarNow();
         RepaintPartsPanelNow();
     }, &err);
 
     if (!ok) {
         SetStatusBadge(false, L"更新零件顯示發生例外（已安全保護）", true);
+    } else if (!histLabel.empty()) {
+        PushHistorySnapshot(histLabel);
     }
 }
 
 // -----------------------------------------------------------------------------
-// Undo / Redo Timeline Engine (Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z) + Mode Switch
+// Edits-Only Undo / Redo Timeline Engine (Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z)
+// Tracks real parameter & part-visibility edits ONLY (never camera or selection!)
 // -----------------------------------------------------------------------------
 
 static bool CanUndo() {
@@ -2735,17 +2855,6 @@ static AppSnapshot CaptureCurrentSnapshot(const std::wstring& label) {
     for (const auto& p : g_app.parts) {
         s.partVis.push_back(p.visible ? 1 : 0);
     }
-    s.selectedParts = g_app.selectedParts;
-    s.primarySelectedPart = g_app.primarySelectedPart;
-    if (!g_app.view.IsNull() && !g_app.view->Camera().IsNull()) {
-        const Handle(Graphic3d_Camera)& cam = g_app.view->Camera();
-        s.camEye = cam->Eye();
-        s.camCenter = cam->Center();
-        s.camUp = cam->OrthogonalizedUp();
-        s.camScale = cam->Scale();
-        s.hasCamera = true;
-    }
-    s.usePerspective = g_app.usePerspective;
     s.lineArtMode = g_app.lineArtMode;
     s.outerWidth = g_app.outerWidth;
     s.innerWidth = g_app.innerWidth;
@@ -2758,21 +2867,12 @@ static AppSnapshot CaptureCurrentSnapshot(const std::wstring& label) {
 
 static bool SnapshotsEqual(const AppSnapshot& a, const AppSnapshot& b) {
     if (a.partVis != b.partVis) return false;
-    if (a.selectedParts != b.selectedParts) return false;
-    if (a.usePerspective != b.usePerspective) return false;
     if (a.lineArtMode != b.lineArtMode) return false;
     if (std::fabs(a.outerWidth - b.outerWidth) > 0.01f) return false;
     if (std::fabs(a.innerWidth - b.innerWidth) > 0.01f) return false;
     if (a.outerStyle != b.outerStyle) return false;
     if (a.showStepColors != b.showStepColors) return false;
     if (a.enableShading != b.enableShading) return false;
-    if (a.hasCamera != b.hasCamera) return false;
-    if (a.hasCamera) {
-        if (a.camEye.SquareDistance(b.camEye) > 1e-4) return false;
-        if (a.camCenter.SquareDistance(b.camCenter) > 1e-4) return false;
-        if (std::fabs(a.camScale - b.camScale) > std::max(1e-4, std::fabs(a.camScale) * 1e-4)) return false;
-        if (a.camUp.Angle(b.camUp) > 1e-4) return false;
-    }
     return true;
 }
 
@@ -2803,28 +2903,10 @@ static void PushHistorySnapshot(const std::wstring& label) {
     RepaintTopBarNow();
 }
 
-static void FlushPendingPartsTimerForHistory() {
-    if (g_app.hwndMain) {
-        KillTimer(g_app.hwndMain, TIMER_PARTS_APPLY);
-    }
-    if (!g_app.pendingPartsHistoryLabel.empty()) {
-        std::wstring lbl = std::move(g_app.pendingPartsHistoryLabel);
-        g_app.pendingPartsHistoryLabel.clear();
-        bool doRefit = g_app.pendingPartsRefit;
-        g_app.pendingPartsRefit = false;
-        RebuildVisiblePartsDisplay(doRefit);
-        PushHistorySnapshot(lbl);
-    }
-}
-
 static void RestoreHistorySnapshot(const AppSnapshot& target, const std::wstring& statusMsg) {
     if (g_app.isLoading.load()) return;
     g_app.restoringHistory = true;
-    g_app.wheelZoomDirty = false;
     if (g_app.hwndViewGL) KillTimer(g_app.hwndViewGL, TIMER_RECOMPOSITE);
-    if (g_app.hwndMain) KillTimer(g_app.hwndMain, TIMER_PARTS_APPLY);
-    g_app.pendingPartsRefit = false;
-    g_app.pendingPartsHistoryLabel.clear();
 
     SafeInvoke([&]() {
         bool visChanged = false;
@@ -2843,22 +2925,8 @@ static void RestoreHistorySnapshot(const AppSnapshot& target, const std::wstring
             (g_app.showStepColors != target.showStepColors) ||
             (g_app.enableShading != target.enableShading) ||
             (std::fabs(g_app.innerWidth - target.innerWidth) > 0.01f) ||
-            (g_app.usePerspective != target.usePerspective) ||
             modeChanged;
 
-        bool camChanged = false;
-        if (target.hasCamera && !g_app.view.IsNull() && !g_app.view->Camera().IsNull()) {
-            const Handle(Graphic3d_Camera)& cam = g_app.view->Camera();
-            camChanged =
-                (cam->Eye().SquareDistance(target.camEye) > 1e-4) ||
-                (cam->Center().SquareDistance(target.camCenter) > 1e-4) ||
-                (std::fabs(cam->Scale() - target.camScale) > std::max(1e-4, std::fabs(target.camScale) * 1e-4)) ||
-                (cam->OrthogonalizedUp().Angle(target.camUp) > 1e-4);
-        }
-
-        g_app.selectedParts = target.selectedParts;
-        g_app.primarySelectedPart = target.primarySelectedPart;
-        g_app.usePerspective = target.usePerspective;
         g_app.lineArtMode = target.lineArtMode;
         g_app.outerWidth = target.outerWidth;
         g_app.innerWidth = target.innerWidth;
@@ -2866,34 +2934,14 @@ static void RestoreHistorySnapshot(const AppSnapshot& target, const std::wstring
         g_app.showStepColors = target.showStepColors;
         g_app.enableShading = target.enableShading;
 
-        auto applyCamera = [&]() {
-            if (target.hasCamera && !g_app.view.IsNull() && !g_app.view->Camera().IsNull()) {
-                const Handle(Graphic3d_Camera)& cam = g_app.view->Camera();
-                cam->SetProjectionType(
-                    g_app.usePerspective
-                        ? Graphic3d_Camera::Projection_Perspective
-                        : Graphic3d_Camera::Projection_Orthographic);
-                cam->SetEyeAndCenter(target.camEye, target.camCenter);
-                cam->SetUp(target.camUp);
-                cam->OrthogonalizeUp();
-                cam->SetScale(target.camScale);
-                g_app.view->ZFitAll(2.0);
-            }
-        };
-
-        if (visChanged) {
-            RebuildVisiblePartsDisplay(false, true);
-            applyCamera();
-            if (!g_app.view.IsNull()) g_app.view->Redraw();
-            UpdateCompositeView();
+        // Camera angle & selection stay completely untouched on Undo/Redo!
+        if (visChanged && appChanged) {
+            SyncPartsVisibilityFast(false, false);
+            ApplyShapeAppearance(false, true);
+        } else if (visChanged) {
+            SyncPartsVisibilityFast(false, false);
         } else if (appChanged) {
-            applyCamera();
-            ApplyShapeAppearance(true, true);
-        } else if (camChanged) {
-            HideCompositeOverlay();
-            applyCamera();
-            if (!g_app.view.IsNull()) g_app.view->Redraw();
-            UpdateCompositeView();
+            ApplyShapeAppearance(false, true);
         } else {
             RecompositeFromCache();
         }
@@ -2909,7 +2957,6 @@ static void RestoreHistorySnapshot(const AppSnapshot& target, const std::wstring
 
 static void UndoHistory() {
     if (g_app.isLoading.load()) return;
-    FlushPendingPartsTimerForHistory();
     if (!CanUndo()) {
         SetStatusBadge(false, L"已經是最初步驟", true);
         return;
@@ -2941,10 +2988,10 @@ static void SetLineArtMode(bool enableLineArt, bool recordHistory = true) {
     RepaintTopBarNow();
     ApplyShapeAppearance(true, true);
     SetStatusBadge(false,
-                   enableLineArt ? L"已開啟｜線稿輪廓模式" : L"已切換｜純粹瀏覽 STEP 模式（極速流暢）",
+                   enableLineArt ? L"已切換｜線稿模式（外框與粗細）" : L"已切換｜純瀏覽模式（極速 3D 檢視）",
                    true);
     if (recordHistory) {
-        PushHistorySnapshot(enableLineArt ? L"開啟線稿模式" : L"切換純瀏覽模式");
+        PushHistorySnapshot(enableLineArt ? L"切換線稿模式" : L"切換純瀏覽模式");
     }
 }
 
@@ -3174,6 +3221,10 @@ static void DisplayShape(
         g_app.stepColors = colors;
         g_app.parts = parts;
         g_app.treeNodes = treeNodes;
+        if (g_app.parts.empty()) {
+            g_app.parts.push_back({L"模型主體", shape, true, 0});
+            g_app.treeNodes.clear();
+        }
         PruneAndNormalizeModelTree(g_app.treeNodes, g_app.parts);
         RebuildVisibleTreeRows();
         ClearSelectedParts();
@@ -3184,7 +3235,8 @@ static void DisplayShape(
         g_app.rotPivot = center;
         g_app.modelInfoText = infoText;
 
-        SetDisplayedShapeGeometry(shape, true, true);
+        BindColorsToParts();
+        InitPerPartAisObjects(true, true);
         ResetHistory(L"載入模型");
         RepaintTopBarNow();
         RepaintPartsPanelNow();
@@ -3203,75 +3255,138 @@ static TopoDS_Shape BuildDefaultDemoShape(
     std::vector<PartEntry>& outParts,
     std::vector<TreeNode>& outTree)
 {
+    // Minimalist geometric 3D Cat Head echoing the app icon
     // Oriented in Creo Y-up coordinate system (+Y Up, +Z Front, +X Right)
-    outCenter = gp_Pnt(0.0, 27.0, 0.0);
+    outCenter = gp_Pnt(0.0, 6.0, 0.0);
     outColors.clear();
     outParts.clear();
     outTree.clear();
-    try {
-        TopoDS_Shape body = BRepPrimAPI_MakeBox(gp_Pnt(-50.0, 0.0, -30.0), gp_Pnt(50.0, 36.0, 30.0)).Shape();
 
-        BRepFilletAPI_MakeFillet fil(body);
-        for (TopExp_Explorer exp(body, TopAbs_EDGE); exp.More(); exp.Next()) {
+    try {
+        auto makeTriPrism = [](const gp_Pnt& p0, const gp_Pnt& p1, const gp_Pnt& p2,
+                               double zStart, double zThickness) -> TopoDS_Shape {
+            BRepBuilderAPI_MakePolygon poly(
+                gp_Pnt(p0.X(), p0.Y(), zStart),
+                gp_Pnt(p1.X(), p1.Y(), zStart),
+                gp_Pnt(p2.X(), p2.Y(), zStart),
+                Standard_True);
+            BRepBuilderAPI_MakeFace mkFace(poly.Wire(), Standard_True);
+            return BRepPrimAPI_MakePrism(mkFace.Face(), gp_Vec(0.0, 0.0, zThickness)).Shape();
+        };
+
+        const Quantity_Color colCream(0.96, 0.93, 0.89, Quantity_TOC_RGB);  // Warm ivory cat face
+        const Quantity_Color colOrange(0.95, 0.38, 0.12, Quantity_TOC_RGB); // Signature icon orange
+        const Quantity_Color colInk(0.13, 0.11, 0.10, Quantity_TOC_RGB);    // Crisp charcoal ink
+
+        // 1. Plump rounded cat head block
+        TopoDS_Shape head = BRepPrimAPI_MakeBox(gp_Pnt(-42.0, -28.0, -20.0), gp_Pnt(42.0, 30.0, 20.0)).Shape();
+        BRepFilletAPI_MakeFillet headFillet(head);
+        for (TopExp_Explorer exp(head, TopAbs_EDGE); exp.More(); exp.Next()) {
             const TopoDS_Edge& e = TopoDS::Edge(exp.Current());
             Bnd_Box eb;
             BRepBndLib::Add(e, eb);
             double x1, y1, z1, x2, y2, z2;
             eb.Get(x1, y1, z1, x2, y2, z2);
-            if ((x2 - x1) < 1e-3 && (z2 - z1) < 1e-3 && (y2 - y1) > 1.0) {
-                fil.Add(10.0, e);
+            // Round the 4 front-to-back corner edges along Z for a cute chubby cat silhouette
+            if ((x2 - x1) < 1e-3 && (y2 - y1) < 1e-3 && (z2 - z1) > 1.0) {
+                headFillet.Add(16.0, e);
             }
         }
-        fil.Build();
-        if (fil.IsDone()) body = fil.Shape();
+        headFillet.Build();
+        if (headFillet.IsDone()) head = headFillet.Shape();
 
-        TopoDS_Shape cyl = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(22.0, -5.0, 0.0), gp_Dir(0.0, 1.0, 0.0)), 13.0, 50.0).Shape();
-        BRepAlgoAPI_Cut cutter(body, cyl);
-        if (cutter.IsDone()) body = cutter.Shape();
-
-        // Separate orange boss block on +Y top
-        TopoDS_Shape boss = BRepPrimAPI_MakeBox(gp_Pnt(-38.0, 36.0, -18.0), gp_Pnt(-4.0, 54.0, 18.0)).Shape();
+        // 2. Left & Right pointed ears + signature orange inner-ear triangles
+        TopoDS_Shape earL = makeTriPrism(gp_Pnt(-35.0, 22.0, 0.0), gp_Pnt(-27.0, 54.0, 0.0), gp_Pnt(-7.0, 26.0, 0.0), -11.0, 22.0);
+        TopoDS_Shape earR = makeTriPrism(gp_Pnt(35.0, 22.0, 0.0), gp_Pnt(27.0, 54.0, 0.0), gp_Pnt(7.0, 26.0, 0.0), -11.0, 22.0);
+        TopoDS_Shape innerEarL = makeTriPrism(gp_Pnt(-29.5, 27.0, 0.0), gp_Pnt(-25.0, 45.0, 0.0), gp_Pnt(-13.5, 29.0, 0.0), 11.0, 2.5);
+        TopoDS_Shape innerEarR = makeTriPrism(gp_Pnt(29.5, 27.0, 0.0), gp_Pnt(25.0, 45.0, 0.0), gp_Pnt(13.5, 29.0, 0.0), 11.0, 2.5);
 
         BRep_Builder b;
+        TopoDS_Compound earsComp;
+        b.MakeCompound(earsComp);
+        b.Add(earsComp, earL);
+        b.Add(earsComp, earR);
+        b.Add(earsComp, innerEarL);
+        b.Add(earsComp, innerEarR);
+
+        // 3. Minimalist icon-matching face details (button eyes + tiny orange nose + cheek whiskers)
+        TopoDS_Shape eyeL = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(-16.5, 4.0, 19.5), gp_Dir(0.0, 0.0, 1.0)), 5.0, 3.0).Shape();
+        TopoDS_Shape eyeR = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(16.5, 4.0, 19.5), gp_Dir(0.0, 0.0, 1.0)), 5.0, 3.0).Shape();
+        TopoDS_Shape nose = makeTriPrism(gp_Pnt(-5.0, -3.0, 0.0), gp_Pnt(5.0, -3.0, 0.0), gp_Pnt(0.0, -9.5, 0.0), 19.5, 3.0);
+        TopoDS_Shape whiskL1 = BRepPrimAPI_MakeBox(gp_Pnt(-48.0, -3.0, 13.0), gp_Pnt(-34.0, -0.4, 16.5)).Shape();
+        TopoDS_Shape whiskL2 = BRepPrimAPI_MakeBox(gp_Pnt(-47.0, -10.5, 13.0), gp_Pnt(-34.0, -7.9, 16.5)).Shape();
+        TopoDS_Shape whiskR1 = BRepPrimAPI_MakeBox(gp_Pnt(34.0, -3.0, 13.0), gp_Pnt(48.0, -0.4, 16.5)).Shape();
+        TopoDS_Shape whiskR2 = BRepPrimAPI_MakeBox(gp_Pnt(34.0, -10.5, 13.0), gp_Pnt(47.0, -7.9, 16.5)).Shape();
+
+        TopoDS_Compound faceComp;
+        b.MakeCompound(faceComp);
+        b.Add(faceComp, eyeL);
+        b.Add(faceComp, eyeR);
+        b.Add(faceComp, nose);
+        b.Add(faceComp, whiskL1);
+        b.Add(faceComp, whiskL2);
+        b.Add(faceComp, whiskR1);
+        b.Add(faceComp, whiskR2);
+
         TopoDS_Compound comp;
         b.MakeCompound(comp);
-        b.Add(comp, body);
-        b.Add(comp, boss);
+        b.Add(comp, head);
+        b.Add(comp, earsComp);
+        b.Add(comp, faceComp);
 
-        outColors.emplace_back(body, Quantity_Color(0.92, 0.90, 0.86, Quantity_TOC_RGB)); // Warm ID ivory
-        outColors.emplace_back(boss, Quantity_Color(0.95, 0.38, 0.12, Quantity_TOC_RGB)); // Signature orange
+        outColors.emplace_back(head, colCream);
+        outColors.emplace_back(earL, colCream);
+        outColors.emplace_back(earR, colCream);
+        outColors.emplace_back(innerEarL, colOrange);
+        outColors.emplace_back(innerEarR, colOrange);
+        outColors.emplace_back(eyeL, colInk);
+        outColors.emplace_back(eyeR, colInk);
+        outColors.emplace_back(nose, colOrange);
+        outColors.emplace_back(whiskL1, colInk);
+        outColors.emplace_back(whiskL2, colInk);
+        outColors.emplace_back(whiskR1, colInk);
+        outColors.emplace_back(whiskR2, colInk);
 
         BRepMesh_IncrementalMesh mesher(comp, 0.08, Standard_False, 0.18, Standard_True);
         mesher.Perform();
 
-        outParts.push_back({L"主體圓角外殼 (Body)", body, true, 1});
-        outParts.push_back({L"頂部橘色凸塊 (Boss)", boss, true, 2});
+        outParts.push_back({L"貓咪頭部 (Cat_Head)", head, true, 1});
+        outParts.push_back({L"貓咪雙耳 (Cat_Ears)", earsComp, true, 2});
+        outParts.push_back({L"貓咪五官 (Cat_Face)", faceComp, true, 3});
 
         TreeNode rootAsm;
-        rootAsm.name = L"ID_DEMO_ASM";
+        rootAsm.name = L"ID_CAT_ASM";
         rootAsm.isAssembly = true;
         rootAsm.parentIdx = -1;
         rootAsm.depth = 0;
         rootAsm.partIdx = -1;
         rootAsm.expanded = true;
-        rootAsm.children = {1, 2};
+        rootAsm.children = {1, 2, 3};
         outTree.push_back(std::move(rootAsm));
 
-        TreeNode nBody;
-        nBody.name = L"主體圓角外殼 (Body)";
-        nBody.isAssembly = false;
-        nBody.parentIdx = 0;
-        nBody.depth = 1;
-        nBody.partIdx = 0;
-        outTree.push_back(std::move(nBody));
+        TreeNode nHead;
+        nHead.name = L"貓咪頭部 (Cat_Head)";
+        nHead.isAssembly = false;
+        nHead.parentIdx = 0;
+        nHead.depth = 1;
+        nHead.partIdx = 0;
+        outTree.push_back(std::move(nHead));
 
-        TreeNode nBoss;
-        nBoss.name = L"頂部橘色凸塊 (Boss)";
-        nBoss.isAssembly = false;
-        nBoss.parentIdx = 0;
-        nBoss.depth = 1;
-        nBoss.partIdx = 1;
-        outTree.push_back(std::move(nBoss));
+        TreeNode nEars;
+        nEars.name = L"貓咪雙耳 (Cat_Ears)";
+        nEars.isAssembly = false;
+        nEars.parentIdx = 0;
+        nEars.depth = 1;
+        nEars.partIdx = 1;
+        outTree.push_back(std::move(nEars));
+
+        TreeNode nFace;
+        nFace.name = L"貓咪五官 (Cat_Face)";
+        nFace.isAssembly = false;
+        nFace.parentIdx = 0;
+        nFace.depth = 1;
+        nFace.partIdx = 2;
+        outTree.push_back(std::move(nFace));
 
         return comp;
     } catch (...) {
@@ -4481,7 +4596,6 @@ static void ResetAndFitView() {
     g_app.view->ZFitAll(2.0);
     g_app.view->Redraw();
     UpdateCompositeView();
-    PushHistorySnapshot(L"視角置中");
 }
 
 static void SetCreoView(CreoView orient) {
@@ -4492,16 +4606,6 @@ static void SetCreoView(CreoView orient) {
     g_app.view->ZFitAll(2.0);
     g_app.view->Redraw();
     UpdateCompositeView();
-    const wchar_t* vName = L"切換視角";
-    switch (orient) {
-        case CreoView::Iso:   vName = L"等角視圖"; break;
-        case CreoView::Front: vName = L"前視圖"; break;
-        case CreoView::Back:  vName = L"後視圖"; break;
-        case CreoView::Right: vName = L"右視圖"; break;
-        case CreoView::Left:  vName = L"左視圖"; break;
-        case CreoView::Top:   vName = L"俯視圖"; break;
-    }
-    PushHistorySnapshot(vName);
 }
 
 static void HandleViewMouseWheel(WPARAM wParam, int clientX, int clientY) {
@@ -4549,7 +4653,6 @@ static void HandleViewMouseWheel(WPARAM wParam, int clientX, int clientY) {
         g_app.view->ZFitAll(2.0);
     }
     g_app.view->Redraw();
-    g_app.wheelZoomDirty = true;
     ScheduleRecomposite(g_app.lineArtMode ? 320 : 200);
 }
 
@@ -4591,17 +4694,12 @@ static void HandleMiddleDown(int x, int y) {
 
 static void FinishNavInteraction() {
     if (g_app.navMode == NavMode::None) return;
-    NavMode finished = g_app.navMode;
     g_app.navMode = NavMode::None;
     ReleaseCapture();
     if (!g_app.view.IsNull()) {
         g_app.view->ZFitAll(2.0);
     }
     UpdateCompositeView();
-    const wchar_t* lbl = (finished == NavMode::Pan)
-                             ? L"平移視角"
-                             : ((finished == NavMode::Zoom) ? L"縮放視角" : L"旋轉視角");
-    PushHistorySnapshot(lbl);
 }
 
 // -----------------------------------------------------------------------------
@@ -4727,12 +4825,15 @@ static void ComputePanelLayout(int w, int h) {
     // First compute natural content height to clamp scroll smoothly
     const float statusH = g_app.isLoading.load() ? Sf(62.0f) : Sf(28.0f);
     const float contentTop = Sf(10.0f);
+    const float modeCardsH = Sf(64.0f);
+    const float weightsCardBlockH = g_app.lineArtMode ? (Sf(156.0f) + Sf(8.0f)) : 0.0f;
     const float fixedBlocksH =
         Sf(30.0f) + statusH + Sf(8.0f) +    // Brand header + status/progress
         Sf(42.0f) +                         // Open STEP button
-        Sf(182.0f) + Sf(8.0f) +             // Card 01 (Line-Art toggle + weights + perspective styles)
-        Sf(76.0f) + Sf(8.0f) +              // Card 02 (2 toggles: STEP Color + Soft Shading)
-        Sf(116.0f) + Sf(8.0f) +             // Card 03
+        modeCardsH + Sf(8.0f) +             // Big equal-weight Mode Switcher (Line-Art | Pure STEP Viewer)
+        weightsCardBlockH +                 // Card 01 (shown only in Line-Art mode)
+        Sf(76.0f) + Sf(8.0f) +              // Card 02 (STEP Color + Soft Shading)
+        Sf(116.0f) + Sf(8.0f) +             // Card 03 (Export)
         Sf(70.0f) + Sf(12.0f);              // Min Footer + bottom padding
     const float totalNaturalH = contentTop + fixedBlocksH;
     g_app.panelMaxScroll = std::max(0.0f, totalNaturalH - static_cast<float>(h));
@@ -4745,32 +4846,52 @@ static void ComputePanelLayout(int w, int h) {
     L.statusPill = {pad, y, cw, statusH};
     y += statusH + Sf(8.0f);
 
-    // Primary Open STEP Button (View buttons now live cleanly in the top toolbar!)
+    // Primary Open STEP Button
     L.btnOpen = {pad, y, cw, Sf(35.0f)};
     y += Sf(42.0f);
 
-    // Card 01: Line-Art Mode Toggle + Line Weights + 4-Mode Perspective Style Selector + Clickable px Badges
+    // Equal-importance 2-Mode Big Icon Switcher: Line-Art Mode vs Pure STEP Viewer Mode
+    const float modeGap = Sf(8.0f);
+    const float modeW = (cw - modeGap) * 0.5f;
+    L.btnModeLineArt    = {pad, y, modeW, modeCardsH};
+    L.btnModePureViewer = {pad + modeW + modeGap, y, modeW, modeCardsH};
+    y += modeCardsH + Sf(8.0f);
+
+    // Card 01: Line Weights + 4-Mode Perspective Style Selector + Clickable px Badges (Line-Art mode only!)
     const float cPad = Sf(11.0f);
     const float innerW = cw - cPad * 2.0f;
     const float badgeW = Sf(60.0f);
-    L.cardWeights       = {pad, y, cw, Sf(182.0f)};
-    L.toggleLineArtMode = {pad + cPad, y + Sf(26.0f), innerW, Sf(22.0f)};
-    L.outerValueBadge   = {pad + cPad + innerW - badgeW, y + Sf(53.0f), badgeW, Sf(19.0f)};
-    L.sliderOuterHit    = {pad + cPad, y + Sf(71.0f), innerW, Sf(22.0f)};
-    L.sliderOuterTrack  = {pad + cPad + Sf(7.0f), y + Sf(79.0f), innerW - Sf(14.0f), Sf(6.0f)};
+    if (g_app.lineArtMode) {
+        L.cardWeights      = {pad, y, cw, Sf(156.0f)};
+        L.outerValueBadge  = {pad + cPad + innerW - badgeW, y + Sf(27.0f), badgeW, Sf(19.0f)};
+        L.sliderOuterHit   = {pad + cPad, y + Sf(45.0f), innerW, Sf(22.0f)};
+        L.sliderOuterTrack = {pad + cPad + Sf(7.0f), y + Sf(53.0f), innerW - Sf(14.0f), Sf(6.0f)};
 
-    const float sGap = Sf(4.0f);
-    const float sw = (innerW - sGap * 3.0f) / 4.0f;
-    const float sy = y + Sf(98.0f);
-    L.btnStyleHybrid  = {pad + cPad + (sw + sGap) * 0.0f, sy, sw, Sf(23.0f)};
-    L.btnStyleDepth   = {pad + cPad + (sw + sGap) * 1.0f, sy, sw, Sf(23.0f)};
-    L.btnStyleLight   = {pad + cPad + (sw + sGap) * 2.0f, sy, sw, Sf(23.0f)};
-    L.btnStyleUniform = {pad + cPad + (sw + sGap) * 3.0f, sy, sw, Sf(23.0f)};
+        const float sGap = Sf(4.0f);
+        const float sw = (innerW - sGap * 3.0f) / 4.0f;
+        const float sy = y + Sf(72.0f);
+        L.btnStyleHybrid  = {pad + cPad + (sw + sGap) * 0.0f, sy, sw, Sf(23.0f)};
+        L.btnStyleDepth   = {pad + cPad + (sw + sGap) * 1.0f, sy, sw, Sf(23.0f)};
+        L.btnStyleLight   = {pad + cPad + (sw + sGap) * 2.0f, sy, sw, Sf(23.0f)};
+        L.btnStyleUniform = {pad + cPad + (sw + sGap) * 3.0f, sy, sw, Sf(23.0f)};
 
-    L.innerValueBadge  = {pad + cPad + innerW - badgeW, y + Sf(131.0f), badgeW, Sf(19.0f)};
-    L.sliderInnerHit   = {pad + cPad, y + Sf(150.0f), innerW, Sf(22.0f)};
-    L.sliderInnerTrack = {pad + cPad + Sf(7.0f), y + Sf(158.0f), innerW - Sf(14.0f), Sf(6.0f)};
-    y += L.cardWeights.h + Sf(8.0f);
+        L.innerValueBadge  = {pad + cPad + innerW - badgeW, y + Sf(105.0f), badgeW, Sf(19.0f)};
+        L.sliderInnerHit   = {pad + cPad, y + Sf(124.0f), innerW, Sf(22.0f)};
+        L.sliderInnerTrack = {pad + cPad + Sf(7.0f), y + Sf(132.0f), innerW - Sf(14.0f), Sf(6.0f)};
+        y += L.cardWeights.h + Sf(8.0f);
+    } else {
+        L.cardWeights      = {};
+        L.outerValueBadge  = {};
+        L.sliderOuterHit   = {};
+        L.sliderOuterTrack = {};
+        L.btnStyleHybrid   = {};
+        L.btnStyleDepth    = {};
+        L.btnStyleLight    = {};
+        L.btnStyleUniform  = {};
+        L.innerValueBadge  = {};
+        L.sliderInnerHit   = {};
+        L.sliderInnerTrack = {};
+    }
 
     // Card 02: Appearance & Display (STEP Color + Soft Shading)
     L.cardDisplay = {pad, y, cw, Sf(76.0f)};
@@ -4793,21 +4914,119 @@ static void ComputePanelLayout(int w, int h) {
 static UiItemId HitTestPanel(float x, float y) {
     const auto& L = g_app.layout;
     if (L.btnOpen.Contains(x, y)) return UiItemId::BtnOpen;
-    if (L.toggleLineArtMode.Contains(x, y)) return UiItemId::ToggleLineArtMode;
-    if (L.outerValueBadge.Contains(x, y)) return UiItemId::EditOuterPx;
-    if (L.sliderOuterHit.Contains(x, y)) return UiItemId::SliderOuter;
-    if (L.btnStyleHybrid.Contains(x, y)) return UiItemId::StyleHybrid;
-    if (L.btnStyleDepth.Contains(x, y)) return UiItemId::StyleDepth;
-    if (L.btnStyleLight.Contains(x, y)) return UiItemId::StyleLight;
-    if (L.btnStyleUniform.Contains(x, y)) return UiItemId::StyleUniform;
-    if (L.innerValueBadge.Contains(x, y)) return UiItemId::EditInnerPx;
-    if (L.sliderInnerHit.Contains(x, y)) return UiItemId::SliderInner;
+    if (L.btnModeLineArt.Contains(x, y)) return UiItemId::ModeLineArt;
+    if (L.btnModePureViewer.Contains(x, y)) return UiItemId::ModePureViewer;
+    if (g_app.lineArtMode) {
+        if (L.outerValueBadge.Contains(x, y)) return UiItemId::EditOuterPx;
+        if (L.sliderOuterHit.Contains(x, y)) return UiItemId::SliderOuter;
+        if (L.btnStyleHybrid.Contains(x, y)) return UiItemId::StyleHybrid;
+        if (L.btnStyleDepth.Contains(x, y)) return UiItemId::StyleDepth;
+        if (L.btnStyleLight.Contains(x, y)) return UiItemId::StyleLight;
+        if (L.btnStyleUniform.Contains(x, y)) return UiItemId::StyleUniform;
+        if (L.innerValueBadge.Contains(x, y)) return UiItemId::EditInnerPx;
+        if (L.sliderInnerHit.Contains(x, y)) return UiItemId::SliderInner;
+    }
     if (L.toggleStepColor.Contains(x, y)) return UiItemId::ToggleStepColor;
     if (L.toggleShading.Contains(x, y)) return UiItemId::ToggleShading;
     if (L.toggleTransparent.Contains(x, y)) return UiItemId::ToggleTransparent;
     if (L.togglePureLineArt.Contains(x, y)) return UiItemId::TogglePureLineArt;
     if (L.btnExport.Contains(x, y)) return UiItemId::BtnExport;
     return UiItemId::None;
+}
+
+static void DrawModeCardButton(
+    Gdiplus::Graphics& g,
+    const UiRect& rc,
+    bool isLineArtCard,
+    bool active,
+    bool hovered,
+    const std::wstring& title,
+    const std::wstring& subtitle,
+    const Gdiplus::Font& fTitle,
+    const Gdiplus::Font& fSub)
+{
+    const float rad = Sf(13.0f);
+    const Gdiplus::Color bg = active ? kColOrange : (hovered ? kColOrangeSoft : kColCardBg);
+    const Gdiplus::Color bd = active ? kColOrange : (hovered ? kColOrange : kColCardBorder);
+    const Gdiplus::Color iconCol = active ? kColWhite : (hovered ? kColOrangeText : kColDark);
+    const Gdiplus::Color titleCol = active ? kColWhite : (hovered ? kColOrangeText : kColDark);
+    const Gdiplus::Color subCol = active
+                                      ? Gdiplus::Color(225, 255, 245, 236)
+                                      : Gdiplus::Color(255, 118, 98, 82);
+
+    FillRoundRect(g, rc, rad, bg);
+    DrawRoundRectBorder(g, rc, rad, bd, active ? Sf(1.5f) : Sf(1.3f));
+
+    // Crisp 24px-class vector icon centered at top of the card
+    const float cx = rc.x + rc.w * 0.5f;
+    const float cy = rc.y + Sf(19.0f);
+
+    if (isLineArtCard) {
+        // Isometric 3D cube with BOLD outer silhouette hexagon + THIN inner Y-edges
+        const float rx = Sf(9.2f);
+        const float ry = Sf(5.2f);
+        const float hh = Sf(9.8f);
+        Gdiplus::PointF hex[6] = {
+            {cx,      cy - hh},
+            {cx + rx, cy - ry},
+            {cx + rx, cy + ry},
+            {cx,      cy + hh},
+            {cx - rx, cy + ry},
+            {cx - rx, cy - ry}
+        };
+        // Thin inner edges first
+        Gdiplus::Pen innerPen(active ? Gdiplus::Color(200, 255, 255, 255) : Gdiplus::Color(175, 78, 66, 55), Sf(1.15f));
+        innerPen.SetStartCap(Gdiplus::LineCapRound);
+        innerPen.SetEndCap(Gdiplus::LineCapRound);
+        g.DrawLine(&innerPen, cx, cy, cx, cy + hh);
+        g.DrawLine(&innerPen, cx, cy, cx - rx, cy - ry);
+        g.DrawLine(&innerPen, cx, cy, cx + rx, cy - ry);
+
+        // Thick outer contour hexagon
+        Gdiplus::Pen outerPen(iconCol, Sf(2.45f));
+        outerPen.SetLineJoin(Gdiplus::LineJoinRound);
+        g.DrawPolygon(&outerPen, hex, 6);
+    } else {
+        // Pure STEP Viewer icon: clean open 3D prism inside sleek smooth-view eye/orbit arcs
+        const float rx = Sf(6.8f);
+        const float ry = Sf(3.9f);
+        const float hh = Sf(7.2f);
+        Gdiplus::PointF hex[6] = {
+            {cx,      cy - hh},
+            {cx + rx, cy - ry},
+            {cx + rx, cy + ry},
+            {cx,      cy + hh},
+            {cx - rx, cy + ry},
+            {cx - rx, cy - ry}
+        };
+        Gdiplus::Pen cubePen(iconCol, Sf(1.55f));
+        cubePen.SetLineJoin(Gdiplus::LineJoinRound);
+        g.DrawPolygon(&cubePen, hex, 6);
+        g.DrawLine(&cubePen, cx, cy, cx, cy + hh);
+        g.DrawLine(&cubePen, cx, cy, cx - rx, cy - ry);
+        g.DrawLine(&cubePen, cx, cy, cx + rx, cy - ry);
+
+        // Sleek 360-degree fast-orbit side arcs around the cube
+        Gdiplus::Pen arcPen(active ? Gdiplus::Color(220, 255, 255, 255) : kColOrange, Sf(1.65f));
+        arcPen.SetStartCap(Gdiplus::LineCapRound);
+        arcPen.SetEndCap(Gdiplus::LineCapRound);
+        g.DrawArc(&arcPen, cx - Sf(12.8f), cy - Sf(8.6f), Sf(25.6f), Sf(17.2f), 148.0f, 64.0f);
+        g.DrawArc(&arcPen, cx - Sf(12.8f), cy - Sf(8.6f), Sf(25.6f), Sf(17.2f), -32.0f, 64.0f);
+    }
+
+    Gdiplus::StringFormat sf;
+    sf.SetAlignment(Gdiplus::StringAlignmentCenter);
+    sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+
+    Gdiplus::SolidBrush tBr(titleCol);
+    g.DrawString(title.c_str(), -1, &fTitle,
+                 Gdiplus::RectF(rc.x + Sf(4.0f), rc.y + Sf(32.5f), rc.w - Sf(8.0f), Sf(16.0f)),
+                 &sf, &tBr);
+
+    Gdiplus::SolidBrush sBr(subCol);
+    g.DrawString(subtitle.c_str(), -1, &fSub,
+                 Gdiplus::RectF(rc.x + Sf(4.0f), rc.y + Sf(47.5f), rc.w - Sf(8.0f), Sf(13.0f)),
+                 &sf, &sBr);
 }
 
 static void DrawPillButton(
@@ -5367,77 +5586,77 @@ static void PaintSidebar(HWND hwnd, HDC hdc) {
                          &sfStatus, &whiteBr);
         }
 
-        // 3. Primary Open STEP Button (View controls live in the top toolbar)
+        // 3. Primary Open STEP Button
         auto isHov = [](UiItemId id) { return g_app.hoverItem == id || g_app.pressedItem == id; };
 
         DrawPillButton(g, L.btnOpen, L"匯入 STEP / STP 檔案", fBtnPrimary,
                        isHov(UiItemId::BtnOpen) ? kColOrangeHover : kColOrange,
                        kColOrange, kColWhite, false);
 
-        // 4. Card 01: Line-Art Mode Toggle + Line Weights + 4-Mode Perspective Outer Style Selector
-        FillRoundRect(g, L.cardWeights, Sf(15.0f), kColCardBg);
-        DrawRoundRectBorder(g, L.cardWeights, Sf(15.0f), kColCardBorder, 1.2f);
-        DrawSectionHeader(g, L.cardWeights.x + cPad, L.cardWeights.y + Sf(7.0f), L"01", L"線稿粗細與透視質感", fSecNum, fSecTitle);
+        // 3.5 Equal-weight Big-Icon Mode Switcher (Line-Art Mode vs Pure STEP Viewer Mode)
+        DrawModeCardButton(
+            g, L.btnModeLineArt, true, g_app.lineArtMode, isHov(UiItemId::ModeLineArt),
+            L"線稿模式", L"外框與粗細", fBtn, fTag);
+        DrawModeCardButton(
+            g, L.btnModePureViewer, false, !g_app.lineArtMode, isHov(UiItemId::ModePureViewer),
+            L"純瀏覽模式", L"極速 3D 檢視", fBtn, fTag);
 
-        DrawToggleRow(g, L.toggleLineArtMode, L"啟用線稿輪廓運算", g_app.lineArtMode,
-                      g_app.hoverItem == UiItemId::ToggleLineArtMode, fLabel);
+        // 4. Card 01: Line Weights + 4-Mode Perspective Outer Style Selector (shown in Line-Art mode)
+        if (g_app.lineArtMode && L.cardWeights.h > 1.0f) {
+            FillRoundRect(g, L.cardWeights, Sf(15.0f), kColCardBg);
+            DrawRoundRectBorder(g, L.cardWeights, Sf(15.0f), kColCardBorder, 1.2f);
+            DrawSectionHeader(g, L.cardWeights.x + cPad, L.cardWeights.y + Sf(7.0f), L"01", L"線稿粗細與透視質感", fSecNum, fSecTitle);
 
-        const bool lineMuted = !g_app.lineArtMode;
+            DrawCustomSlider(
+                g, L.sliderOuterTrack, L.outerValueBadge,
+                L.cardWeights.x + cPad, L.cardWeights.y + Sf(27.0f), L.cardWeights.w - cPad * 2.0f,
+                L"最外圍輪廓 (Outer)", g_app.outerWidth, 0.0f, 12.0f,
+                g_app.hoverItem == UiItemId::SliderOuter || g_app.draggingSlider == UiItemId::SliderOuter,
+                g_app.hoverItem == UiItemId::EditOuterPx,
+                g_app.editingSlider == UiItemId::EditOuterPx,
+                false,
+                fLabel, fBadge);
 
-        DrawCustomSlider(
-            g, L.sliderOuterTrack, L.outerValueBadge,
-            L.cardWeights.x + cPad, L.cardWeights.y + Sf(53.0f), L.cardWeights.w - cPad * 2.0f,
-            L"最外圍輪廓 (Outer)", g_app.outerWidth, 0.0f, 12.0f,
-            g_app.hoverItem == UiItemId::SliderOuter || g_app.draggingSlider == UiItemId::SliderOuter,
-            g_app.hoverItem == UiItemId::EditOuterPx,
-            g_app.editingSlider == UiItemId::EditOuterPx,
-            lineMuted,
-            fLabel, fBadge);
+            auto drawStylePill = [&](const UiRect& r, UiItemId id, OuterLineStyle st, const std::wstring& txt) {
+                bool sel = (g_app.outerStyle == st);
+                bool hov = isHov(id);
+                Gdiplus::Color bg = sel ? kColDark : (hov ? kColOrangeSoft : kColSidebarBg);
+                Gdiplus::Color bd = sel ? kColDark : (hov ? kColOrange : kColCardBorder);
+                Gdiplus::Color tc = sel ? kColWhite : (hov ? kColOrangeText : kColDark);
+                DrawPillButton(g, r, txt, fMiniPill, bg, bd, tc, !sel);
+            };
+            drawStylePill(L.btnStyleHybrid,  UiItemId::StyleHybrid,  OuterLineStyle::Hybrid,  L"綜合");
+            drawStylePill(L.btnStyleDepth,   UiItemId::StyleDepth,   OuterLineStyle::Depth,   L"近粗遠細");
+            drawStylePill(L.btnStyleLight,   UiItemId::StyleLight,   OuterLineStyle::Light,   L"光影");
+            drawStylePill(L.btnStyleUniform, UiItemId::StyleUniform, OuterLineStyle::Uniform, L"均勻");
 
-        auto drawStylePill = [&](const UiRect& r, UiItemId id, OuterLineStyle st, const std::wstring& txt) {
-            bool sel = (g_app.outerStyle == st);
-            bool hov = isHov(id);
-            Gdiplus::Color bg, bd, tc;
-            if (lineMuted && !hov) {
-                bg = sel ? Gdiplus::Color(255, 190, 176, 162) : kColSidebarBg;
-                bd = kColCardBorder;
-                tc = sel ? kColWhite : Gdiplus::Color(255, 165, 150, 136);
-            } else {
-                bg = sel ? kColDark : (hov ? kColOrangeSoft : kColSidebarBg);
-                bd = sel ? kColDark : (hov ? kColOrange : kColCardBorder);
-                tc = sel ? kColWhite : (hov ? kColOrangeText : kColDark);
-            }
-            DrawPillButton(g, r, txt, fMiniPill, bg, bd, tc, !sel);
-        };
-        drawStylePill(L.btnStyleHybrid,  UiItemId::StyleHybrid,  OuterLineStyle::Hybrid,  L"綜合");
-        drawStylePill(L.btnStyleDepth,   UiItemId::StyleDepth,   OuterLineStyle::Depth,   L"近粗遠細");
-        drawStylePill(L.btnStyleLight,   UiItemId::StyleLight,   OuterLineStyle::Light,   L"光影");
-        drawStylePill(L.btnStyleUniform, UiItemId::StyleUniform, OuterLineStyle::Uniform, L"均勻");
+            DrawCustomSlider(
+                g, L.sliderInnerTrack, L.innerValueBadge,
+                L.cardWeights.x + cPad, L.cardWeights.y + Sf(105.0f), L.cardWeights.w - cPad * 2.0f,
+                L"內部特徵線 (Inner)", g_app.innerWidth, 0.0f, 5.0f,
+                g_app.hoverItem == UiItemId::SliderInner || g_app.draggingSlider == UiItemId::SliderInner,
+                g_app.hoverItem == UiItemId::EditInnerPx,
+                g_app.editingSlider == UiItemId::EditInnerPx,
+                false,
+                fLabel, fBadge);
+        }
 
-        DrawCustomSlider(
-            g, L.sliderInnerTrack, L.innerValueBadge,
-            L.cardWeights.x + cPad, L.cardWeights.y + Sf(131.0f), L.cardWeights.w - cPad * 2.0f,
-            L"內部特徵線 (Inner)", g_app.innerWidth, 0.0f, 5.0f,
-            g_app.hoverItem == UiItemId::SliderInner || g_app.draggingSlider == UiItemId::SliderInner,
-            g_app.hoverItem == UiItemId::EditInnerPx,
-            g_app.editingSlider == UiItemId::EditInnerPx,
-            lineMuted,
-            fLabel, fBadge);
-
-        // 5. Card 02: Appearance & Display Options
+        // 5. Card 02 (or 01 in Pure Viewer mode): Appearance & Display Options
+        const wchar_t* secDispNum = g_app.lineArtMode ? L"02" : L"01";
+        const wchar_t* secExpNum  = g_app.lineArtMode ? L"03" : L"02";
         FillRoundRect(g, L.cardDisplay, Sf(15.0f), kColCardBg);
         DrawRoundRectBorder(g, L.cardDisplay, Sf(15.0f), kColCardBorder, 1.2f);
-        DrawSectionHeader(g, L.cardDisplay.x + cPad, L.cardDisplay.y + Sf(7.0f), L"02", L"模型上色與顯示", fSecNum, fSecTitle);
+        DrawSectionHeader(g, L.cardDisplay.x + cPad, L.cardDisplay.y + Sf(7.0f), secDispNum, L"模型上色與顯示", fSecNum, fSecTitle);
 
         DrawToggleRow(g, L.toggleStepColor, L"保留原 STEP 模型上色", g_app.showStepColors,
                       g_app.hoverItem == UiItemId::ToggleStepColor, fLabel);
         DrawToggleRow(g, L.toggleShading,   L"立體柔和陰影 (Shading)", g_app.enableShading,
                       g_app.hoverItem == UiItemId::ToggleShading, fLabel);
 
-        // 6. Card 03: Always High-Res PNG Export Options
+        // 6. Card 03 (or 02 in Pure Viewer mode): Always High-Res PNG Export Options
         FillRoundRect(g, L.cardExport, Sf(15.0f), kColCardBg);
         DrawRoundRectBorder(g, L.cardExport, Sf(15.0f), kColCardBorder, 1.2f);
-        DrawSectionHeader(g, L.cardExport.x + cPad, L.cardExport.y + Sf(7.0f), L"03", L"匯出高解析 PNG", fSecNum, fSecTitle);
+        DrawSectionHeader(g, L.cardExport.x + cPad, L.cardExport.y + Sf(7.0f), secExpNum, L"匯出高解析 PNG", fSecNum, fSecTitle);
 
         DrawToggleRow(g, L.toggleTransparent, L"去背透明底匯出 PNG", g_app.transparentExport,
                       g_app.hoverItem == UiItemId::ToggleTransparent, fLabel);
@@ -5690,8 +5909,11 @@ static void ExecutePanelClick(UiItemId item) {
             case UiItemId::BtnOpen:
                 OpenStepDialog();
                 break;
-            case UiItemId::ToggleLineArtMode:
-                SetLineArtMode(!g_app.lineArtMode, true);
+            case UiItemId::ModeLineArt:
+                SetLineArtMode(true, true);
+                break;
+            case UiItemId::ModePureViewer:
+                SetLineArtMode(false, true);
                 break;
             case UiItemId::StyleHybrid:
                 applyOuterStyle(OuterLineStyle::Hybrid, L"已切換｜綜合透視質感", L"切換綜合透視");
@@ -5978,10 +6200,6 @@ static LRESULT CALLBACK ViewGLWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     return 0;
                 }
                 UpdateCompositeView();
-                if (g_app.wheelZoomDirty) {
-                    g_app.wheelZoomDirty = false;
-                    PushHistorySnapshot(L"縮放視角");
-                }
                 return 0;
             }
             break;
@@ -6143,15 +6361,14 @@ static void LayoutMainChildWindows() {
 }
 
 static void SchedulePartsVisibilityApply(bool refitCamera, const std::wstring& historyLabel = L"") {
-    if (refitCamera) g_app.pendingPartsRefit = true;
-    if (!historyLabel.empty()) g_app.pendingPartsHistoryLabel = historyLabel;
-    if (g_app.hwndMain) {
-        SetTimer(g_app.hwndMain, TIMER_PARTS_APPLY, refitCamera ? 20 : 180, nullptr);
-    }
+    // 0ms instant O(K_changed) visibility update in Pure Viewer mode;
+    // immediate live OpenGL feedback + 70ms debounced 2x silhouette in Line-Art mode!
+    const bool debounceLineArt = (!refitCamera && g_app.lineArtMode);
+    SyncPartsVisibilityFast(refitCamera, debounceLineArt, historyLabel);
 }
 
 // -----------------------------------------------------------------------------
-// Top Viewport Toolbar: View Angles + Perspective (Left) | Parts & Copy (Right)
+// Top Viewport Toolbar: Undo/Redo + View Angles + Perspective (Left) | Tree & Copy (Right)
 // -----------------------------------------------------------------------------
 
 static void ComputeTopBarLayout(int w, int h) {
@@ -6177,9 +6394,8 @@ static void ComputeTopBarLayout(int w, int h) {
     T.btnLeft  = {x, by, vw, bh}; x += vw + gap;
     T.btnTop   = {x, by, vw, bh}; x += vw + Sf(10.0f);
 
-    // Perspective projection & Pure STEP Viewer quick toggle pills
-    T.btnPerspective = {x, by, Sf(60.0f), bh}; x += T.btnPerspective.w + Sf(6.0f);
-    T.btnPureViewer  = {x, by, Sf(72.0f), bh};
+    // Perspective projection pill right beside the 6 view angles
+    T.btnPerspective = {x, by, Sf(60.0f), bh};
 
     // Right-aligned action pills at the top-right corner of the app
     const float copyW = Sf(108.0f);
@@ -6206,9 +6422,6 @@ static TopBarItemId HitTestTopBar(float x, float y) {
     if (T.btnTop.Contains(x, y) && T.btnTop.x + T.btnTop.w < rightLimit) return TopBarItemId::BtnTop;
     if (T.btnPerspective.Contains(x, y) && T.btnPerspective.x + T.btnPerspective.w < rightLimit) {
         return TopBarItemId::BtnPerspective;
-    }
-    if (T.btnPureViewer.Contains(x, y) && T.btnPureViewer.x + T.btnPureViewer.w < rightLimit) {
-        return TopBarItemId::BtnPureViewer;
     }
     return TopBarItemId::None;
 }
@@ -6355,13 +6568,12 @@ static void PaintTopBar(HWND hwnd, HDC hdc) {
                          &sfTog, &txBr);
         };
 
-        // Subtle vertical separator 2 + Perspective + Pure STEP Viewer pills
+        // Subtle vertical separator 2 + Perspective pill
         if (T.btnPerspective.x + T.btnPerspective.w < rightLimit) {
             float sep2X = T.btnTop.x + T.btnTop.w + Sf(5.0f);
             g.DrawLine(&divPen, sep2X, Sf(11.0f), sep2X, static_cast<float>(h) - Sf(11.0f));
             drawDotTogglePill(T.btnPerspective, TopBarItemId::BtnPerspective, g_app.usePerspective, L"透視");
         }
-        drawDotTogglePill(T.btnPureViewer, TopBarItemId::BtnPureViewer, !g_app.lineArtMode, L"純瀏覽");
 
         // Creo Model Tree drawer toggle pill
         const int totalP = static_cast<int>(g_app.parts.size());
@@ -6476,10 +6688,6 @@ static void ExecuteTopBarClick(TopBarItemId id) {
                 g_app.usePerspective = !g_app.usePerspective;
                 RepaintTopBarNow();
                 ApplyShapeAppearance(false, true);
-                PushHistorySnapshot(g_app.usePerspective ? L"開啟透視投影" : L"切換平行投影");
-                break;
-            case TopBarItemId::BtnPureViewer:
-                SetLineArtMode(!g_app.lineArtMode, true);
                 break;
             case TopBarItemId::BtnPartsToggle:
                 g_app.showPartsPanel = !g_app.showPartsPanel;
@@ -6708,13 +6916,11 @@ static void HandleViewportPartLeftClick(int x, int y) {
         if (wasOpen || g_app.selectedParts.empty()) {
             RecompositeFromCache();
         }
-        PushHistorySnapshot(g_app.selectedParts.empty() ? L"取消選取" : L"選取零件");
     } else if (!ctrlDown && !g_app.selectedParts.empty()) {
         // Clicked empty canvas without Ctrl -> clear selection highlight cleanly
         ClearSelectedParts();
         RepaintPartsPanelNow();
         RecompositeFromCache(L"已取消選取零件");
-        PushHistorySnapshot(L"取消選取");
     }
 }
 
@@ -6793,7 +6999,6 @@ static void HandleViewportPartRightClick(int x, int y) {
         ScrollPartsListToPart(hit);
         RepaintTopBarNow();
         RepaintPartsPanelNow();
-        PushHistorySnapshot(L"選取零件");
     } else if (cmd == CMD_HIDE && !g_app.selectedParts.empty()) {
         for (int idx : g_app.selectedParts) {
             if (idx >= 0 && idx < static_cast<int>(g_app.parts.size())) {
@@ -6820,7 +7025,6 @@ static void HandleViewportPartRightClick(int x, int y) {
         ClearSelectedParts();
         RepaintPartsPanelNow();
         RecompositeFromCache(L"已取消選取零件");
-        PushHistorySnapshot(L"取消選取");
     } else if (cmd == CMD_SHOW_ALL) {
         for (auto& p : g_app.parts) p.visible = true;
         RepaintTopBarNow();
@@ -7403,7 +7607,6 @@ static LRESULT CALLBACK PartsPanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
                 ClearSelectedParts();
                 InvalidateRect(hwnd, nullptr, FALSE);
                 RecompositeFromCache(L"已取消選取零件");
-                PushHistorySnapshot(L"取消選取");
             } else if (act == PartsActionId::SelToggleVis && !g_app.selectedParts.empty()) {
                 const bool targetVis = (CountVisibleSelectedParts() == 0);
                 const int n = static_cast<int>(g_app.parts.size());
@@ -7532,7 +7735,6 @@ static LRESULT CALLBACK PartsPanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
                     }
                     SetStatusBadge(false, oss.str(), true);
                     RecompositeFromCache();
-                    PushHistorySnapshot(nd.isAssembly ? L"選取組件" : L"選取零件");
                 }
             }
             return 0;
@@ -7576,18 +7778,6 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                     << std::fixed << std::setprecision(1) << sec << L"s)";
                 SetStatusBadge(true, oss.str(), false);
                 if (g_app.hwndPanel) InvalidateRect(g_app.hwndPanel, nullptr, FALSE);
-                return 0;
-            }
-            if (wParam == TIMER_PARTS_APPLY) {
-                KillTimer(hwnd, TIMER_PARTS_APPLY);
-                bool doRefit = g_app.pendingPartsRefit;
-                g_app.pendingPartsRefit = false;
-                std::wstring histLbl = std::move(g_app.pendingPartsHistoryLabel);
-                g_app.pendingPartsHistoryLabel.clear();
-                RebuildVisiblePartsDisplay(doRefit);
-                if (!histLbl.empty()) {
-                    PushHistorySnapshot(histLbl);
-                }
                 return 0;
             }
             if (wParam == TIMER_COPY_FEEDBACK) {
@@ -7816,9 +8006,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         std::vector<TreeNode> demoTree;
         TopoDS_Shape demo = BuildDefaultDemoShape(demoCenter, demoColors, demoParts, demoTree);
         DisplayShape(demo, demoColors, demoParts, demoTree, demoCenter,
-                     L"模型：範例組件（支援拖放 STEP 與 Creo 模型樹）\n"
-                     L"Ctrl+Z 上一步｜Ctrl+Y 下一步｜純瀏覽極速 3D 檢視\n"
-                     L"中鍵旋轉｜Shift+中鍵平移｜滾輪縮放｜點擊 px 手動輸入");
+                     L"模型：貓咪頭範例（支援拖放 STEP 與 Creo 模型樹）\n"
+                     L"Ctrl+Z / Ctrl+Y 復原參數與隱藏顯示｜不影響視角\n"
+                     L"中鍵旋轉｜Shift+中鍵平移｜滾輪縮放｜點擊 px 輸入");
 
         // Auto-open STEP file if dropped onto ID_LineViewer.exe or passed via command line
         int argc = 0;
@@ -7842,7 +8032,6 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
                 ClearSelectedParts();
                 RepaintPartsPanelNow();
                 RecompositeFromCache(L"已取消選取零件");
-                PushHistorySnapshot(L"取消選取");
             }
             continue;
         }
