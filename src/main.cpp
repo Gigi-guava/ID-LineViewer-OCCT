@@ -960,10 +960,48 @@ static void ComputeOuterSilhouetteData(
         if (y + 1 < h) pushIfBg(x, y + 1);
     }
 
+    // Also include genuine enclosed through-holes (background regions with area >= 24 px,
+    // immune to 1px mesh cracks) so hollow curved shells, handles, and bezels keep crisp silhouettes!
+    std::vector<uint8_t> visitedHole(total, 0);
+    std::vector<int> holeComp;
+    holeComp.reserve(256);
+    for (int y = 1; y < h - 1; ++y) {
+        const size_t row = static_cast<size_t>(y) * static_cast<size_t>(w);
+        for (int x = 1; x < w - 1; ++x) {
+            const size_t startIdx = row + static_cast<size_t>(x);
+            if (objMask[startIdx] != 0 || exteriorBg[startIdx] != 0 || visitedHole[startIdx] != 0) continue;
+
+            holeComp.clear();
+            visitedHole[startIdx] = 1;
+            holeComp.push_back(static_cast<int>(startIdx));
+            for (size_t qh = 0; qh < holeComp.size(); ++qh) {
+                int c = holeComp[qh];
+                int cx = c % w;
+                int cy = c / w;
+                auto tryPush = [&](int nx, int ny) {
+                    size_t ni = static_cast<size_t>(ny) * static_cast<size_t>(w) + static_cast<size_t>(nx);
+                    if (objMask[ni] == 0 && exteriorBg[ni] == 0 && visitedHole[ni] == 0) {
+                        visitedHole[ni] = 1;
+                        holeComp.push_back(static_cast<int>(ni));
+                    }
+                };
+                if (cx > 0) tryPush(cx - 1, cy);
+                if (cx + 1 < w) tryPush(cx + 1, cy);
+                if (cy > 0) tryPush(cx, cy - 1);
+                if (cy + 1 < h) tryPush(cx, cy + 1);
+            }
+            if (holeComp.size() >= 24) {
+                for (int p : holeComp) {
+                    exteriorBg[static_cast<size_t>(p)] = 1;
+                }
+            }
+        }
+    }
+
     for (int y = 0; y < h; ++y) {
-        const size_t row = static_cast<size_t>(y) * w;
+        const size_t row = static_cast<size_t>(y) * static_cast<size_t>(w);
         for (int x = 0; x < w; ++x) {
-            const size_t idx = row + x;
+            const size_t idx = row + static_cast<size_t>(x);
             if (objMask[idx] == 0) continue;
 
             bool touchesBg = false;
@@ -1007,7 +1045,7 @@ static void ComputeOuterStyleWeights(
             if (z > zMax) zMax = z;
         }
     }
-    const float zRange = std::max(zMax - zMin, 1e-4f);
+    const float zRange = std::max(zMax - zMin, 1e-6f);
 
     std::vector<uint8_t> isSeed(total, 0);
     for (int idx : outerSeeds) {
@@ -1017,7 +1055,7 @@ static void ComputeOuterStyleWeights(
 
         // 1. 3D Depth Proximity factor (1.0 = closest foreground, 0.0 = farthest background)
         float depthNear = 0.5f;
-        if (hasValidDepth && depth01.size() == total && (zMax - zMin) > 1e-4f) {
+        if (hasValidDepth && depth01.size() == total && (zMax - zMin) > 1e-6f) {
             depthNear = std::clamp(1.0f - (depth01[static_cast<size_t>(idx)] - zMin) / zRange, 0.0f, 1.0f);
         } else {
             // Fallback diagonal perspective if depth unavailable
@@ -1584,6 +1622,8 @@ static bool CaptureBeautyAndDepthNormal(
 
     // CRITICAL: Disable immediate screen redraws so ZERO intermediate frames ever flash on screen!
     bool prevImm = g_app.view->SetImmediateUpdate(Standard_False);
+    // Ensure generous ZNear/ZFar margins so rotated curved models NEVER clip or exceed depth threshold!
+    g_app.view->ZFitAll(2.0);
     auto& rParams = g_app.view->ChangeRenderingParams();
     int prevMsaa = rParams.NbMsaaSamples;
     float prevFeather = rParams.LineFeather;
@@ -1664,7 +1704,9 @@ static bool CaptureBeautyAndDepthNormal(
             const size_t base = static_cast<size_t>(y) * static_cast<size_t>(w);
             for (int x = 0; x < w; ++x) {
                 float z = row[x];
-                if (z >= 0.0f && z < 0.99999f) {
+                // OpenGL clears depth to exact 1.0f; max non-bg 24-bit depth is 0.99999994f.
+                // Using 0.9999995f keeps far curved rims intact even in strong Perspective projection!
+                if (z >= 0.0f && z < 0.9999995f) {
                     outObjMask[base + static_cast<size_t>(x)] = 1;
                     outDepth01[base + static_cast<size_t>(x)] = z;
                     ++nonBg;
@@ -1697,8 +1739,10 @@ static bool CaptureBeautyAndDepthNormal(
                         const size_t base = static_cast<size_t>(y) * static_cast<size_t>(w);
                         for (int x = 0; x < w; ++x) {
                             int r = row[x * 3 + 0];
+                            int g = row[x * 3 + 1];
                             int b = row[x * 3 + 2];
-                            outObjMask[base + static_cast<size_t>(x)] = ((b - r) >= 5) ? 0 : 1;
+                            bool isBg = (std::abs(r - 244) <= 2 && std::abs(g - 249) <= 2 && std::abs(b - 255) <= 2);
+                            outObjMask[base + static_cast<size_t>(x)] = isBg ? 0 : 1;
                         }
                     }
                 }
@@ -1760,9 +1804,12 @@ static bool EnsurePickIdBuffer(int w, int h) {
             pDrawer->SetupOwnShadingAspect();
             if (!pDrawer->ShadingAspect().IsNull() && !pDrawer->ShadingAspect()->Aspect().IsNull()) {
                 auto baseAsp = pDrawer->ShadingAspect()->Aspect();
+                Quantity_Color blackId(0.0, 0.0, 0.0, Quantity_TOC_sRGB);
                 baseAsp->SetShadingModel(Graphic3d_TypeOfShadingModel_Unlit);
-                baseAsp->SetFaceCulling(Graphic3d_TypeOfBackfacingModel_Auto);
-                baseAsp->SetInteriorColor(Quantity_Color(0.0, 0.0, 0.0, Quantity_TOC_sRGB));
+                baseAsp->SetFaceCulling(Graphic3d_TypeOfBackfacingModel_DoubleSided);
+                baseAsp->SetDistinguishOff();
+                baseAsp->SetInteriorColor(blackId);
+                baseAsp->SetBackInteriorColor(blackId);
             }
 
             for (int i = 0; i < nParts && i < 4094; ++i) {
@@ -1778,9 +1825,12 @@ static bool EnsurePickIdBuffer(int w, int h) {
                     subD->SetupOwnShadingAspect(pDrawer);
                     if (!subD->ShadingAspect().IsNull() && !subD->ShadingAspect()->Aspect().IsNull()) {
                         auto asp = subD->ShadingAspect()->Aspect();
+                        Quantity_Color idCol(r, g, bl, Quantity_TOC_sRGB);
                         asp->SetShadingModel(Graphic3d_TypeOfShadingModel_Unlit);
-                        asp->SetFaceCulling(Graphic3d_TypeOfBackfacingModel_Auto);
-                        asp->SetInteriorColor(Quantity_Color(r, g, bl, Quantity_TOC_sRGB));
+                        asp->SetFaceCulling(Graphic3d_TypeOfBackfacingModel_DoubleSided);
+                        asp->SetDistinguishOff();
+                        asp->SetInteriorColor(idCol);
+                        asp->SetBackInteriorColor(idCol);
                     }
                 }
             }
@@ -2144,24 +2194,29 @@ static void SetupSoftStudioLights() {
 static void ConfigureAspectSurface(const Handle(Graphic3d_AspectFillArea3d)& asp, const Quantity_Color& col, bool shaded) {
     if (asp.IsNull()) return;
     asp->SetShadingModel(shaded ? Graphic3d_TypeOfShadingModel_Phong : Graphic3d_TypeOfShadingModel_Unlit);
-    // Auto back-face culling: culls interior backfaces on closed solids to stop thin-wall bleed-through,
-    // while keeping open surface sheets double-sided automatically!
-    asp->SetFaceCulling(Graphic3d_TypeOfBackfacingModel_Auto);
+    // Double-sided rendering guarantees curved surface quilts, thin shells, and STEP solids
+    // with inverted face orientations are NEVER backface-culled when rotated!
+    asp->SetFaceCulling(Graphic3d_TypeOfBackfacingModel_DoubleSided);
     // Goldilocks CAD polygon offset (1.6, 4.0): units=4.0 (~0.0002mm) completely eliminates dashed
     // edge z-fighting on zoomed-in flat/curved faces, while factor=1.6 keeps thin walls from bleeding!
     asp->SetPolygonOffsets(Aspect_POM_Fill, 1.6f, 4.0f);
-    if (shaded) {
-        Graphic3d_MaterialAspect mat(Graphic3d_NameOfMaterial_Plastered);
-        mat.SetColor(col);
-        mat.SetAmbientColor(col);
-        mat.SetDiffuseColor(col);
-        mat.SetSpecularColor(Quantity_Color(0.14, 0.14, 0.14, Quantity_TOC_RGB));
-        mat.SetShininess(0.18f);
-        asp->SetFrontMaterial(mat);
-        asp->SetBackMaterial(mat);
-    } else {
-        asp->SetInteriorColor(col);
-    }
+    // CRITICAL: Prs3d_ShadingAspect initializes InteriorColor & BackInteriorColor to Brass.AmbientColor()
+    // (coffee brown RGB 84,57,7)! And Graphic3d_MATERIAL_ASPECT multiplies material ambient/diffuse by
+    // InteriorColor. Always set BOTH InteriorColor/BackInteriorColor AND clean neutral Plastered materials
+    // in ALL modes so Brass brown can NEVER leak through when toggling STEP colors or soft shading!
+    asp->SetDistinguishOff();
+    asp->SetInteriorColor(col);
+    asp->SetBackInteriorColor(col);
+
+    Graphic3d_MaterialAspect mat(Graphic3d_NameOfMaterial_Plastered);
+    mat.SetMaterialType(Graphic3d_MATERIAL_ASPECT);
+    mat.SetAmbientColor(Quantity_Color(1.0, 1.0, 1.0, Quantity_TOC_RGB));
+    mat.SetDiffuseColor(Quantity_Color(1.0, 1.0, 1.0, Quantity_TOC_RGB));
+    mat.SetSpecularColor(Quantity_Color(0.14, 0.14, 0.14, Quantity_TOC_RGB));
+    mat.SetEmissiveColor(Quantity_Color(0.0, 0.0, 0.0, Quantity_TOC_RGB));
+    mat.SetShininess(0.18f);
+    asp->SetFrontMaterial(mat);
+    asp->SetBackMaterial(mat);
 }
 
 static void ApplyShapeAppearance(bool recomputeGeometry, bool updateComposite) {
@@ -2215,7 +2270,7 @@ static void ApplyShapeAppearance(bool recomputeGeometry, bool updateComposite) {
                 g_app.usePerspective
                     ? Graphic3d_Camera::Projection_Perspective
                     : Graphic3d_Camera::Projection_Orthographic);
-            g_app.view->ZFitAll(1.05);
+            g_app.view->ZFitAll(2.0);
         }
 
         if (recomputeGeometry) {
@@ -2316,7 +2371,7 @@ static void SetDisplayedShapeGeometry(const TopoDS_Shape& shape, bool resetCamer
     if (resetCamera || fitCamera) {
         g_app.view->FitAll(0.08, Standard_False);
     }
-    g_app.view->ZFitAll(1.05);
+    g_app.view->ZFitAll(2.0);
     g_app.view->Redraw();
     UpdateCompositeView();
 }
@@ -3030,6 +3085,7 @@ static void RunStepImportWorker(const std::wstring& wpath) {
     // Compute bounding box and adaptive deflection: tight enough to prevent thin-wall curved shell
     // chordal sag ("碎面") while MinSize keeps tiny screws fast and memory-safe on 400MB+ assemblies
     double x1 = 0, y1 = 0, z1 = 0, x2 = 0, y2 = 0, z2 = 0;
+    double diag = 100.0;
     double linDefl = 0.20;
     double angDefl = (fileMB > 100.0) ? 0.25 : ((fileMB > 20.0) ? 0.22 : 0.18);
     gp_Pnt center(0.0, 0.0, 0.0);
@@ -3041,18 +3097,21 @@ static void RunStepImportWorker(const std::wstring& wpath) {
             bbox.Get(x1, y1, z1, x2, y2, z2);
             center = gp_Pnt((x1 + x2) * 0.5, (y1 + y2) * 0.5, (z1 + z2) * 0.5);
             double dx = x2 - x1, dy = y2 - y1, dz = z2 - z1;
-            double diag = std::sqrt(dx * dx + dy * dy + dz * dz);
-            if (diag > 1e-6) {
+            double d = std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (d > 1e-6) {
+                diag = d;
                 if (fileMB > 100.0) {
-                    linDefl = std::clamp(diag * 0.00045, 0.04, 0.95);
+                    linDefl = std::clamp(diag * 0.00045, 0.0002, 0.95);
                 } else if (fileMB > 20.0) {
-                    linDefl = std::clamp(diag * 0.00038, 0.03, 0.70);
+                    linDefl = std::clamp(diag * 0.00038, 0.00015, 0.70);
                 } else {
-                    linDefl = std::clamp(diag * 0.00030, 0.015, 0.45);
+                    linDefl = std::clamp(diag * 0.00030, 0.0001, 0.45);
                 }
             }
         }
     });
+
+    const double meshMinSize = std::clamp(linDefl * 0.45, diag * 0.00015, 0.10);
 
     // Stage 3 (72% -> 98%): Adaptive multi-threaded meshing with safe single-threaded fallback
     g_app.loadProgress.store(0.72, std::memory_order_relaxed);
@@ -3066,7 +3125,7 @@ static void RunStepImportWorker(const std::wstring& wpath) {
         mesher.ChangeParameters().Deflection = linDefl;
         mesher.ChangeParameters().Relative = Standard_False;
         mesher.ChangeParameters().Angle = angDefl;
-        mesher.ChangeParameters().MinSize = std::max(linDefl * 0.45, 0.10);
+        mesher.ChangeParameters().MinSize = meshMinSize;
         mesher.ChangeParameters().InParallel = Standard_True;
         mesher.Perform(piMesh->Start());
     }, &meshErr);
@@ -3082,7 +3141,7 @@ static void RunStepImportWorker(const std::wstring& wpath) {
             mesher.ChangeParameters().Deflection = linDefl * 2.0;
             mesher.ChangeParameters().Relative = Standard_False;
             mesher.ChangeParameters().Angle = 0.40;
-            mesher.ChangeParameters().MinSize = std::max(linDefl * 0.8, 0.20);
+            mesher.ChangeParameters().MinSize = std::clamp(linDefl * 0.8, diag * 0.0003, 0.20);
             mesher.ChangeParameters().InParallel = Standard_False;
             mesher.Perform(piMesh->Start());
         }, &meshErr);
@@ -3460,7 +3519,7 @@ static void ResetAndFitView() {
     if (g_app.view.IsNull()) return;
     HideCompositeOverlay();
     g_app.view->FitAll(0.08, Standard_False);
-    g_app.view->ZFitAll(1.05);
+    g_app.view->ZFitAll(2.0);
     g_app.view->Redraw();
     UpdateCompositeView();
 }
@@ -3470,21 +3529,58 @@ static void SetCreoView(CreoView orient) {
     HideCompositeOverlay();
     ApplyCreoCameraOrientation(orient);
     g_app.view->FitAll(0.08, Standard_False);
-    g_app.view->ZFitAll(1.05);
+    g_app.view->ZFitAll(2.0);
     g_app.view->Redraw();
     UpdateCompositeView();
 }
 
 static void HandleViewMouseWheel(WPARAM wParam, int clientX, int clientY) {
     if (g_app.view.IsNull()) return;
+    if (g_app.hwndViewGL) {
+        KillTimer(g_app.hwndViewGL, TIMER_RECOMPOSITE);
+    }
+
+    // Coalesce any back-to-back queued WM_MOUSEWHEEL events over the 3D viewport
+    // so rapid scrolling performs ONE crisp camera update + ONE fast frame instead of piling up!
+    int totalDelta = GET_WHEEL_DELTA_WPARAM(wParam);
+    if (g_app.hwndViewGL) {
+        RECT viewRc;
+        if (GetWindowRect(g_app.hwndViewGL, &viewRc)) {
+            MSG nextMsg;
+            while (PeekMessageW(&nextMsg, nullptr, WM_MOUSEWHEEL, WM_MOUSEWHEEL, PM_NOREMOVE)) {
+                POINT pt = {GET_X_LPARAM(nextMsg.lParam), GET_Y_LPARAM(nextMsg.lParam)};
+                if (!PtInRect(&viewRc, pt)) break;
+                PeekMessageW(&nextMsg, nullptr, WM_MOUSEWHEEL, WM_MOUSEWHEEL, PM_REMOVE);
+                totalDelta += GET_WHEEL_DELTA_WPARAM(nextMsg.wParam);
+                ScreenToClient(g_app.hwndViewGL, &pt);
+                clientX = pt.x;
+                clientY = pt.y;
+            }
+        }
+    }
+    if (totalDelta == 0) return;
+
+    const bool enteringLive = g_app.hasComposite;
     HideCompositeOverlay();
-    int delta = GET_WHEEL_DELTA_WPARAM(wParam);
-    int step = (delta > 0) ? 18 : -18;
+
+    // Fast interactive frame rate (0x MSAA while actively zooming; high-res 4x MSAA + 2x2 SSAA
+    // automatically kicks back in as soon as scrolling settles!)
+    auto& rParams = g_app.view->ChangeRenderingParams();
+    if (rParams.NbMsaaSamples != 0) {
+        rParams.NbMsaaSamples = 0;
+    }
+
+    int step = static_cast<int>(std::lround(static_cast<double>(totalDelta) * 20.0 / 120.0));
+    if (step == 0) step = (totalDelta > 0) ? 4 : -4;
+    step = std::clamp(step, -160, 160);
+
     g_app.view->StartZoomAtPoint(clientX, clientY);
     g_app.view->ZoomAtPoint(0, 0, 0, step);
-    g_app.view->ZFitAll(1.05);
+    if (enteringLive) {
+        g_app.view->ZFitAll(2.0);
+    }
     g_app.view->Redraw();
-    ScheduleRecomposite(150);
+    ScheduleRecomposite(320);
 }
 
 static void StartNavInteraction(NavMode mode, int x, int y) {
@@ -3496,6 +3592,12 @@ static void StartNavInteraction(NavMode mode, int x, int y) {
     g_app.navMode = mode;
     g_app.lastX = x;
     g_app.lastY = y;
+
+    // Fast 0x MSAA during live interactive orbit/pan/zoom (high-res 16x AA composite runs on release)
+    auto& rParams = g_app.view->ChangeRenderingParams();
+    if (rParams.NbMsaaSamples != 0) {
+        rParams.NbMsaaSamples = 0;
+    }
 
     if (mode == NavMode::Rotate) {
         g_app.rotPivot = PickRotationPivot(x, y);
@@ -3522,7 +3624,7 @@ static void FinishNavInteraction() {
     g_app.navMode = NavMode::None;
     ReleaseCapture();
     if (!g_app.view.IsNull()) {
-        g_app.view->ZFitAll(1.05);
+        g_app.view->ZFitAll(2.0);
     }
     UpdateCompositeView();
 }
@@ -4400,6 +4502,14 @@ static LRESULT CALLBACK ViewGLWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         case WM_TIMER: {
             if (wParam == TIMER_RECOMPOSITE) {
                 KillTimer(hwnd, TIMER_RECOMPOSITE);
+                if (g_app.navMode != NavMode::None) {
+                    return 0;
+                }
+                MSG peek;
+                if (PeekMessageW(&peek, nullptr, WM_MOUSEWHEEL, WM_MOUSEWHEEL, PM_NOREMOVE)) {
+                    ScheduleRecomposite(220);
+                    return 0;
+                }
                 UpdateCompositeView();
                 return 0;
             }
@@ -5721,6 +5831,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         SetupSoftStudioLights();
 
         g_app.context = new AIS_InteractiveContext(g_app.viewer);
+        if (!g_app.context->DefaultDrawer().IsNull() && !g_app.context->DefaultDrawer()->ShadingAspect().IsNull()) {
+            Quantity_Color whiteSurf(kCanvasR / 255.0, kCanvasG / 255.0, kCanvasB / 255.0, Quantity_TOC_RGB);
+            ConfigureAspectSurface(g_app.context->DefaultDrawer()->ShadingAspect()->Aspect(), whiteSurf, false);
+        }
         g_app.view = g_app.viewer->CreateView();
         g_app.depthNormalShader = CreateDepthNormalShader();
 
