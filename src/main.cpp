@@ -69,6 +69,7 @@ using std::min;
 #include <Message_ProgressIndicator.hxx>
 #include <Message_ProgressRange.hxx>
 #include <OpenGl_GraphicDriver.hxx>
+#include <OpenGl_Caps.hxx>
 #include <Prs3d_Drawer.hxx>
 #include <Prs3d_LineAspect.hxx>
 #include <Prs3d_ShadingAspect.hxx>
@@ -1600,9 +1601,13 @@ static bool CopyBGRAtoClipboardForPPT(HWND owner, int width, int height, const u
 }
 
 // -----------------------------------------------------------------------------
-// Zero-Flash Offscreen Capture:
-//   Pass 1: Beauty RGB (4x MSAA, pure white or STEP color + optional studio shading + native GPU wide B-Rep edges)
-//   Pass 2: Exact Hardware 32-bit Float Depth Buffer + Object Mask (0x MSAA, SetImmediateUpdate=false!)
+// Zero-Flash Offscreen Capture (3-Layer Bulletproof Mask + Depth Pipeline):
+//   Pass 1: Beauty RGBA (4x MSAA + buffersOpaqueAlpha=false) -> exact hardware alpha
+//           object mask for ALL models (pure-white curved surfaces, STEP colors, shading)
+//           in ONE GPU pass with ZERO color-diff guesswork and ZERO linear/sRGB mismatch!
+//   Pass 2: Single-batch Hardware Depth (GrayF -> Gray16 fallback) for perspective
+//           outer line taper & internal overlap silhouettes (zero sRGB distortion!)
+//   Pass 3: Self-calibrating explicit sRGB magenta fallback ONLY if both Alpha & Depth failed
 // -----------------------------------------------------------------------------
 
 static bool CaptureBeautyAndDepthNormal(
@@ -1615,47 +1620,54 @@ static bool CaptureBeautyAndDepthNormal(
     std::vector<float>& outNormalZ,
     bool& outHasValidDepth)
 {
-    if (g_app.view.IsNull() || g_app.context.IsNull() || w <= 2 || h <= 2) return false;
+    if (g_app.view.IsNull() || g_app.context.IsNull() || g_app.graphicDriver.IsNull() || w <= 2 || h <= 2) {
+        return false;
+    }
 
     const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
-    Quantity_Color whiteBg(kCanvasR / 255.0, kCanvasG / 255.0, kCanvasB / 255.0, Quantity_TOC_RGB);
+    Quantity_Color whiteBg(kCanvasR / 255.0, kCanvasG / 255.0, kCanvasB / 255.0, Quantity_TOC_sRGB);
 
     // CRITICAL: Disable immediate screen redraws so ZERO intermediate frames ever flash on screen!
     bool prevImm = g_app.view->SetImmediateUpdate(Standard_False);
-    // Ensure generous ZNear/ZFar margins so rotated curved models NEVER clip or exceed depth threshold!
+    // Ensure generous ZNear/ZFar margins so rotated curved models NEVER clip!
     g_app.view->ZFitAll(2.0);
     auto& rParams = g_app.view->ChangeRenderingParams();
     int prevMsaa = rParams.NbMsaaSamples;
     float prevFeather = rParams.LineFeather;
     unsigned int prevRes = rParams.Resolution;
+    bool prevOpaqueAlpha = g_app.graphicDriver->ChangeOptions().buffersOpaqueAlpha;
 
     const float scaledScale = std::max(1.0f, renderScale);
 
-    // Pass 1: Beauty Pass (4x MSAA + OCCT native GPU anti-aliased wide-line shader in ALL modes!)
-    // Scaling Resolution proportionally scales LineWidthScale inside OCCT's wide-line geometry shader,
-    // producing 100% solid, continuous, zero-dashed lines at any innerWidth (0.0..5.0 px)!
+    // Pass 1: Beauty RGBA Pass (4x MSAA + OCCT native GPU anti-aliased wide-line shader in ALL modes!)
+    // Setting buffersOpaqueAlpha=false clears background to alpha=0 while every rendered model pixel
+    // (even pure-white curved faces on pure-white background!) writes alpha=255.
+    g_app.graphicDriver->ChangeOptions().buffersOpaqueAlpha = false;
     g_app.view->SetBackgroundColor(whiteBg);
     rParams.NbMsaaSamples = 4;
     rParams.Resolution = std::max(72u, static_cast<unsigned int>(std::lround(static_cast<float>(prevRes) * scaledScale)));
     rParams.LineFeather = 1.25f * scaledScale;
 
     Image_PixMap colorImg;
-    if (!colorImg.InitZero(Image_Format_RGB, static_cast<size_t>(w), static_cast<size_t>(h))) {
+    if (!colorImg.InitZero(Image_Format_RGBA, static_cast<size_t>(w), static_cast<size_t>(h))) {
+        g_app.graphicDriver->ChangeOptions().buffersOpaqueAlpha = prevOpaqueAlpha;
         rParams.Resolution = prevRes;
         rParams.LineFeather = prevFeather;
         rParams.NbMsaaSamples = prevMsaa;
         g_app.view->SetImmediateUpdate(prevImm);
         return false;
     }
-    colorImg.SetTopDown(true);
+    // SetTopDown(false) uses ONE fast batch glReadPixels; Image_PixMap::Row(y) still indexes top-down!
+    colorImg.SetTopDown(false);
 
     V3d_ImageDumpOptions optsColor;
     optsColor.Width = w;
     optsColor.Height = h;
-    optsColor.BufferType = Graphic3d_BT_RGB;
+    optsColor.BufferType = Graphic3d_BT_RGBA;
     optsColor.ToAdjustAspect = true;
 
     bool okBeauty = g_app.view->ToPixMap(colorImg, optsColor);
+    g_app.graphicDriver->ChangeOptions().buffersOpaqueAlpha = prevOpaqueAlpha;
     rParams.Resolution = prevRes;
     rParams.LineFeather = prevFeather;
 
@@ -1667,73 +1679,133 @@ static bool CaptureBeautyAndDepthNormal(
 
     outBeautyRGB.resize(total * 3);
     outInnerInk.clear();
+    outObjMask.assign(total, 0);
+    size_t alphaMaskCount = 0;
+
     for (int y = 0; y < h; ++y) {
         const uint8_t* row = colorImg.Row(static_cast<size_t>(y));
         const size_t base = static_cast<size_t>(y) * static_cast<size_t>(w);
-        std::copy(row, row + static_cast<size_t>(w) * 3, outBeautyRGB.data() + base * 3);
+        for (int x = 0; x < w; ++x) {
+            const size_t idx = base + static_cast<size_t>(x);
+            outBeautyRGB[idx * 3 + 0] = row[x * 4 + 0];
+            outBeautyRGB[idx * 3 + 1] = row[x * 4 + 1];
+            outBeautyRGB[idx * 3 + 2] = row[x * 4 + 2];
+            if (row[x * 4 + 3] >= 128) {
+                outObjMask[idx] = 1;
+                ++alphaMaskCount;
+            }
+        }
     }
+    const bool hasValidAlphaMask = (alphaMaskCount > 16 && alphaMaskCount + 16 < total);
 
-    // Pass 2: Exact Hardware 32-bit IEEE Float Depth Buffer (Graphic3d_BT_Depth + Image_Format_GrayF)
+    // Pass 2: Single-batch Hardware Depth Buffer (GrayF 32-bit float, with Gray16 16-bit fallback)
     // ZERO sRGB gamma distortion, ZERO 1/255 bit-carry diagonal contour artifacts, ZERO shape swapping!
-    // Temporarily shrink Resolution to 10 so wide B-Rep lines clamp to hairline 1px and never inflate the silhouette mask.
-    outObjMask.assign(total, 0);
     outDepth01.assign(total, 1.0f);
     outNormalZ.assign(total, 1.0f);
     outHasValidDepth = false;
 
-    bool okDepth = false;
-    Image_PixMap depthImg;
-    SafeInvoke([&]() {
-        rParams.NbMsaaSamples = 0;
-        rParams.Resolution = 10u;
-        if (depthImg.InitZero(Image_Format_GrayF, static_cast<size_t>(w), static_cast<size_t>(h))) {
-            depthImg.SetTopDown(true);
-            V3d_ImageDumpOptions optsD;
-            optsD.Width = w;
-            optsD.Height = h;
-            optsD.BufferType = Graphic3d_BT_Depth;
-            optsD.ToAdjustAspect = true;
-            okDepth = g_app.view->ToPixMap(depthImg, optsD);
-        }
-    });
+    auto tryReadHardwareDepth = [&](Image_Format fmt) -> bool {
+        Image_PixMap depthImg;
+        bool okD = false;
+        SafeInvoke([&]() {
+            rParams.NbMsaaSamples = 0;
+            rParams.Resolution = 10u;
+            if (depthImg.InitZero(fmt, static_cast<size_t>(w), static_cast<size_t>(h))) {
+                depthImg.SetTopDown(false); // Single fast batch glReadPixels; Row(y) indexes top-down!
+                V3d_ImageDumpOptions optsD;
+                optsD.Width = w;
+                optsD.Height = h;
+                optsD.BufferType = Graphic3d_BT_Depth;
+                optsD.TargetZLayerId = Graphic3d_ZLayerId_Default;
+                optsD.IsSingleLayer = Standard_True;
+                optsD.ToAdjustAspect = true;
+                okD = g_app.view->ToPixMap(depthImg, optsD);
+            }
+        });
+        if (!okD) return false;
 
-    if (okDepth) {
         size_t nonBg = 0;
+        float zMin = 1.0f, zMax = 0.0f;
+        std::vector<float> tmpDepth(total, 1.0f);
+        std::vector<uint8_t> tmpMask(total, 0);
+
         for (int y = 0; y < h; ++y) {
-            const float* row = reinterpret_cast<const float*>(depthImg.Row(static_cast<size_t>(y)));
             const size_t base = static_cast<size_t>(y) * static_cast<size_t>(w);
-            for (int x = 0; x < w; ++x) {
-                float z = row[x];
-                // OpenGL clears depth to exact 1.0f; max non-bg 24-bit depth is 0.99999994f.
-                // Using 0.9999995f keeps far curved rims intact even in strong Perspective projection!
-                if (z >= 0.0f && z < 0.9999995f) {
-                    outObjMask[base + static_cast<size_t>(x)] = 1;
-                    outDepth01[base + static_cast<size_t>(x)] = z;
-                    ++nonBg;
+            if (fmt == Image_Format_GrayF) {
+                const float* row = reinterpret_cast<const float*>(depthImg.Row(static_cast<size_t>(y)));
+                for (int x = 0; x < w; ++x) {
+                    float z = row[x];
+                    if (z >= 0.0f && z < 0.9999995f) {
+                        tmpMask[base + static_cast<size_t>(x)] = 1;
+                        tmpDepth[base + static_cast<size_t>(x)] = z;
+                        if (z < zMin) zMin = z;
+                        if (z > zMax) zMax = z;
+                        ++nonBg;
+                    }
+                }
+            } else {
+                const uint16_t* row = reinterpret_cast<const uint16_t*>(depthImg.Row(static_cast<size_t>(y)));
+                for (int x = 0; x < w; ++x) {
+                    uint16_t raw = row[x];
+                    if (raw < 65535u) {
+                        float z = static_cast<float>(raw) / 65535.0f;
+                        tmpMask[base + static_cast<size_t>(x)] = 1;
+                        tmpDepth[base + static_cast<size_t>(x)] = z;
+                        if (z < zMin) zMin = z;
+                        if (z > zMax) zMax = z;
+                        ++nonBg;
+                    }
                 }
             }
         }
-        if (nonBg > 16) {
-            outHasValidDepth = true;
+
+        if (nonBg > 16 && nonBg + 16 < total && (zMax - zMin) > 1e-6f) {
+            outDepth01 = std::move(tmpDepth);
+            if (!hasValidAlphaMask) {
+                outObjMask = std::move(tmpMask);
+            }
+            return true;
         }
+        return false;
+    };
+
+    if (tryReadHardwareDepth(Image_Format_GrayF) || tryReadHardwareDepth(Image_Format_Gray16)) {
+        outHasValidDepth = true;
     }
 
-    // Fallback object mask if an exotic GPU driver ever declines GL_DEPTH_COMPONENT readback
-    if (!outHasValidDepth) {
+    // Pass 3: Self-calibrating explicit sRGB chroma-key fallback ONLY if both Alpha AND Depth failed
+    if (!hasValidAlphaMask && !outHasValidDepth) {
+        outObjMask.assign(total, 0);
         SafeInvoke([&]() {
-            Quantity_Color subtleBg(244.0 / 255.0, 249.0 / 255.0, 255.0 / 255.0, Quantity_TOC_RGB);
-            g_app.view->SetBackgroundColor(subtleBg);
+            // Explicit Quantity_TOC_sRGB vivid magenta (sRGB ~242, 20, 242): ZERO linear/sRGB mismatch!
+            Quantity_Color keyBg(0.95, 0.08, 0.95, Quantity_TOC_sRGB);
+            g_app.view->SetBackgroundColor(keyBg);
             rParams.NbMsaaSamples = 0;
             rParams.Resolution = 10u;
             Image_PixMap maskImg;
             if (maskImg.InitZero(Image_Format_RGB, static_cast<size_t>(w), static_cast<size_t>(h))) {
-                maskImg.SetTopDown(true);
+                maskImg.SetTopDown(false);
                 V3d_ImageDumpOptions optsM;
                 optsM.Width = w;
                 optsM.Height = h;
                 optsM.BufferType = Graphic3d_BT_RGB;
                 optsM.ToAdjustAspect = true;
                 if (g_app.view->ToPixMap(maskImg, optsM)) {
+                    // Self-calibrate exact rendered background RGB from magenta corner pixels
+                    int bgR = 242, bgG = 20, bgB = 242;
+                    const int corners[4][2] = {{0, 0}, {w - 1, 0}, {0, h - 1}, {w - 1, h - 1}};
+                    for (const auto& c : corners) {
+                        const uint8_t* crow = maskImg.Row(static_cast<size_t>(c[1]));
+                        int cr = crow[c[0] * 3 + 0];
+                        int cg = crow[c[0] * 3 + 1];
+                        int cb = crow[c[0] * 3 + 2];
+                        if (cr >= 190 && cg <= 70 && cb >= 190) {
+                            bgR = cr;
+                            bgG = cg;
+                            bgB = cb;
+                            break;
+                        }
+                    }
                     for (int y = 0; y < h; ++y) {
                         const uint8_t* row = maskImg.Row(static_cast<size_t>(y));
                         const size_t base = static_cast<size_t>(y) * static_cast<size_t>(w);
@@ -1741,7 +1813,7 @@ static bool CaptureBeautyAndDepthNormal(
                             int r = row[x * 3 + 0];
                             int g = row[x * 3 + 1];
                             int b = row[x * 3 + 2];
-                            bool isBg = (std::abs(r - 244) <= 2 && std::abs(g - 249) <= 2 && std::abs(b - 255) <= 2);
+                            bool isBg = (std::abs(r - bgR) <= 12 && std::abs(g - bgG) <= 12 && std::abs(b - bgB) <= 12);
                             outObjMask[base + static_cast<size_t>(x)] = isBg ? 0 : 1;
                         }
                     }
@@ -1750,8 +1822,9 @@ static bool CaptureBeautyAndDepthNormal(
         });
     }
 
-    // Restore clean white background, resolution, MSAA, and immediate-update state
+    // Restore clean white background, resolution, MSAA, alpha flag, and immediate-update state
     g_app.view->SetBackgroundColor(whiteBg);
+    g_app.graphicDriver->ChangeOptions().buffersOpaqueAlpha = prevOpaqueAlpha;
     rParams.Resolution = prevRes;
     rParams.LineFeather = prevFeather;
     rParams.NbMsaaSamples = prevMsaa;
