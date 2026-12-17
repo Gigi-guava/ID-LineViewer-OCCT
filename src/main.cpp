@@ -170,9 +170,9 @@ enum class UiItemId {
     ToggleStepColor,
     ToggleShading,
     ToggleInternalSil,
-    ToggleHideTangent,
+    ToggleCreoShaded,
     ToggleTransparent,
-    ToggleHighRes,
+    TogglePureLineArt,
     BtnExport
 };
 
@@ -248,11 +248,11 @@ struct PanelLayout {
     UiRect toggleStepColor;
     UiRect toggleShading;
     UiRect toggleInternalSil;
-    UiRect toggleHideTangent;
+    UiRect toggleCreoShaded;
 
     UiRect cardExport;
     UiRect toggleTransparent;
-    UiRect toggleHighRes;
+    UiRect togglePureLineArt;
     UiRect btnExport;
 
     UiRect cardInfo;
@@ -388,10 +388,10 @@ struct AppState {
     bool showStepColors = false;                    // Preserve original STEP colors
     bool enableShading = false;                     // Soft studio shading / clay look
     bool enableInternalSil = true;                  // Internal overlap silhouettes
-    bool hideTangentEdges = false;                  // false = GeomAbs_CN (keep all edges)
+    bool creoShadedMode = false;                    // Creo-style pure shaded mode (no internal/fillet edges)
     bool usePerspective = false;
-    bool transparentExport = false;
-    bool highResExport = true;
+    bool transparentExport = false;                 // Transparent canvas background (model body opaque)
+    bool pureLineArtExport = false;                 // Pure transparent line-art (no background AND no model fill)
 
     // Creo-style camera navigation & click-vs-drag detection state
     NavMode navMode = NavMode::None;
@@ -719,6 +719,13 @@ static void FreeEmbeddedCatSprite() {
         g_app.catSpriteStream = nullptr;
     }
 }
+
+static void ShowThemedNoticeDialog(
+    HWND owner,
+    const std::wstring& title,
+    const std::wstring& headline,
+    const std::wstring& body,
+    bool isError = false);
 
 static float QuerySystemDpiScale() {
     HDC hdc = GetDC(nullptr);
@@ -1316,7 +1323,8 @@ static void CompositeLineArtBGRA(
     float innerWidthPx,
     float capturedInnerWidthPx,
     bool transparentBg,
-    std::vector<uint8_t>& outBGRA)
+    std::vector<uint8_t>& outBGRA,
+    bool pureLineArtTransparent = false)
 {
     const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
     outBGRA.resize(total * 4);
@@ -1384,6 +1392,20 @@ static void CompositeLineArtBGRA(
                 inVal = std::max(innerInk[i], dilIn);
             }
             lineInk = std::max(lineInk, inVal);
+        }
+
+        if (pureLineArtTransparent) {
+            // Pure transparent line-art: BOTH canvas background AND model interior faces are 100% transparent,
+            // preserving ONLY crisp anti-aliased charcoal-black lines (outer + internal overlap + B-Rep edges)!
+            float lum = (0.299f * baseR + 0.587f * baseG + 0.114f * baseB) / 255.0f;
+            float beautyInk = std::clamp(1.0f - lum, 0.0f, 1.0f);
+            float totalInk = std::max(lineInk, beautyInk);
+            uint8_t a = static_cast<uint8_t>(std::lround(255.0f * totalInk));
+            outBGRA[i * 4 + 0] = 16;
+            outBGRA[i * 4 + 1] = 14;
+            outBGRA[i * 4 + 2] = 14;
+            outBGRA[i * 4 + 3] = a;
+            continue;
         }
 
         // Blend dark ink (charcoal-black 14,14,16 looks richer & less harsh than flat 0,0,0)
@@ -2229,7 +2251,8 @@ static void RecompositeFromCache(const std::wstring& doneLabel = L"") {
         g_app.cachedOuterWeightValid = true;
     }
 
-    if (g_app.enableInternalSil && !g_app.cachedIntSilComputed) {
+    const bool effectiveIntSil = g_app.enableInternalSil && !g_app.creoShadedMode;
+    if (effectiveIntSil && !g_app.cachedIntSilComputed) {
         ComputeInternalSilhouettesEDT(
             rw, rh,
             g_app.cachedObjMask, g_app.cachedDepth01, g_app.cachedNormalZ, g_app.cachedHasValidDepth,
@@ -2247,7 +2270,7 @@ static void RecompositeFromCache(const std::wstring& doneLabel = L"") {
             g_app.cachedInnerInk, g_app.cachedInnerDist,
             g_app.cachedObjMask,
             g_app.cachedOuterDist, g_app.cachedOuterNearest, g_app.cachedOuterWeight,
-            g_app.enableInternalSil, g_app.cachedIntSilDist,
+            effectiveIntSil, g_app.cachedIntSilDist,
             g_app.outerWidth * ssF, g_app.innerWidth * ssF,
             1.0f,
             false, hiBGRA);
@@ -2260,7 +2283,7 @@ static void RecompositeFromCache(const std::wstring& doneLabel = L"") {
             g_app.cachedInnerInk, g_app.cachedInnerDist,
             g_app.cachedObjMask,
             g_app.cachedOuterDist, g_app.cachedOuterNearest, g_app.cachedOuterWeight,
-            g_app.enableInternalSil, g_app.cachedIntSilDist,
+            effectiveIntSil, g_app.cachedIntSilDist,
             g_app.outerWidth, g_app.innerWidth,
             1.0f,
             false, g_app.compBGRA);
@@ -2422,22 +2445,24 @@ static void ApplyShapeAppearance(bool recomputeGeometry, bool updateComposite) {
     SafeInvoke([&]() {
         Quantity_Color whiteCol(kCanvasR / 255.0, kCanvasG / 255.0, kCanvasB / 255.0, Quantity_TOC_RGB);
         Quantity_Color clayWhite(0.95, 0.94, 0.92, Quantity_TOC_RGB);
-        const Quantity_Color& baseSurfCol = g_app.enableShading ? clayWhite : whiteCol;
+        const bool effectiveShading = g_app.enableShading || g_app.creoShadedMode;
+        const Quantity_Color& baseSurfCol = effectiveShading ? clayWhite : whiteCol;
 
         // Always use OCCT's native GPU wide-line shader in ALL modes (Pure-White, Color, & Shading)
         // so inner feature lines are 100% solid, continuous, and zero-dashed at any thickness!
+        // In Creo Pure Shaded mode, all internal B-Rep edges and R-fillet tangent lines are hidden cleanly.
         const float glLineW = std::max(0.5f, g_app.innerWidth);
-        const bool drawBRepEdges = (g_app.innerWidth > 0.05f);
+        const bool drawBRepEdges = (!g_app.creoShadedMode) && (g_app.innerWidth > 0.05f);
 
         Handle(Prs3d_Drawer) drawer = g_app.coloredShape->Attributes();
         drawer->SetAutoTriangulation(Standard_False);
         drawer->SetupOwnShadingAspect();
         if (!drawer->ShadingAspect().IsNull()) {
-            ConfigureAspectSurface(drawer->ShadingAspect()->Aspect(), baseSurfCol, g_app.enableShading);
+            ConfigureAspectSurface(drawer->ShadingAspect()->Aspect(), baseSurfCol, effectiveShading);
         }
 
         drawer->SetFaceBoundaryDraw(drawBRepEdges ? Standard_True : Standard_False);
-        drawer->SetFaceBoundaryUpperContinuity(g_app.hideTangentEdges ? GeomAbs_C0 : GeomAbs_CN);
+        drawer->SetFaceBoundaryUpperContinuity(GeomAbs_CN);
         drawer->SetupOwnFaceBoundaryAspect();
         drawer->SetFaceBoundaryAspect(new Prs3d_LineAspect(Quantity_NOC_BLACK, Aspect_TOL_SOLID, glLineW));
         drawer->SetWireAspect(new Prs3d_LineAspect(Quantity_NOC_BLACK, Aspect_TOL_SOLID, glLineW));
@@ -2453,7 +2478,7 @@ static void ApplyShapeAppearance(bool recomputeGeometry, bool updateComposite) {
                 if (!subD.IsNull()) {
                     subD->SetupOwnShadingAspect(drawer);
                     if (!subD->ShadingAspect().IsNull()) {
-                        ConfigureAspectSurface(subD->ShadingAspect()->Aspect(), kv.second, g_app.enableShading);
+                        ConfigureAspectSurface(subD->ShadingAspect()->Aspect(), kv.second, effectiveShading);
                     }
                 }
             }
@@ -2461,7 +2486,7 @@ static void ApplyShapeAppearance(bool recomputeGeometry, bool updateComposite) {
 
         if (!g_app.view.IsNull()) {
             g_app.view->SetShadingModel(
-                g_app.enableShading ? Graphic3d_TypeOfShadingModel_Phong : Graphic3d_TypeOfShadingModel_Unlit);
+                effectiveShading ? Graphic3d_TypeOfShadingModel_Phong : Graphic3d_TypeOfShadingModel_Unlit);
             g_app.view->SetComputedMode(Standard_False);
             g_app.view->Camera()->SetProjectionType(
                 g_app.usePerspective
@@ -3452,7 +3477,8 @@ static void SaveScreenshotDialog() {
     int baseW = std::max(100, static_cast<int>(rc.right - rc.left));
     int baseH = std::max(100, static_cast<int>(rc.bottom - rc.top));
 
-    float scale = g_app.highResExport ? 2.0f : 1.0f;
+    // Always export at 2x high resolution (clamped safely to 4096px max dimension)
+    float scale = 2.0f;
     if (baseW * scale > 4096.0f) scale = 4096.0f / static_cast<float>(baseW);
     if (baseH * scale > 4096.0f) scale = std::min(scale, 4096.0f / static_cast<float>(baseH));
     scale = std::max(1.0f, scale);
@@ -3460,8 +3486,15 @@ static void SaveScreenshotDialog() {
     int expW = static_cast<int>(std::lround(baseW * scale));
     int expH = static_cast<int>(std::lround(baseH * scale));
 
-    SetStatusBadge(true, L"正在算圖並匯出高畫質 PNG...", true);
+    SetStatusBadge(true, L"正在算圖並匯出高解析 PNG...", true);
     HCURSOR prevCur = SetCursor(LoadCursor(nullptr, IDC_WAIT));
+
+    const bool doPureLineArt = g_app.pureLineArtExport;
+    const bool needTempPureWhite = doPureLineArt && (g_app.showStepColors || g_app.enableShading || g_app.creoShadedMode);
+    const bool savedStepColors = g_app.showStepColors;
+    const bool savedShading = g_app.enableShading;
+    const bool savedCreoShaded = g_app.creoShadedMode;
+    const bool effectiveIntSil = doPureLineArt ? g_app.enableInternalSil : (g_app.enableInternalSil && !g_app.creoShadedMode);
 
     std::vector<uint8_t> expBeauty;
     std::vector<float> expInnerInk;
@@ -3474,8 +3507,23 @@ static void SaveScreenshotDialog() {
     bool okSave = false;
     std::wstring expErr;
     bool safeOk = SafeInvoke([&]() {
+        if (needTempPureWhite) {
+            g_app.showStepColors = false;
+            g_app.enableShading = false;
+            g_app.creoShadedMode = false;
+            ApplyShapeAppearance(true, false);
+        }
+
         okCap = CaptureBeautyAndDepthNormal(
             expW, expH, scale, expBeauty, expInnerInk, expObjMask, expDepth, expNormZ, expHasDepth);
+
+        if (needTempPureWhite) {
+            g_app.showStepColors = savedStepColors;
+            g_app.enableShading = savedShading;
+            g_app.creoShadedMode = savedCreoShaded;
+            ApplyShapeAppearance(true, false);
+        }
+
         if (!okCap) return;
 
         std::vector<float> expOuterDist, expOuterWeight, expIntSilDist, expInnerDist;
@@ -3483,7 +3531,7 @@ static void SaveScreenshotDialog() {
 
         ComputeOuterSilhouetteData(expW, expH, expObjMask, expOuterDist, expOuterNearest, expOuterSeeds);
         ComputeOuterStyleWeights(expW, expH, expObjMask, expDepth, expHasDepth, expOuterSeeds, g_app.outerStyle, expOuterWeight);
-        if (g_app.enableInternalSil) {
+        if (effectiveIntSil) {
             ComputeInternalSilhouettesEDT(expW, expH, expObjMask, expDepth, expNormZ, expHasDepth, expIntSilDist, expIntSilNearest);
         }
 
@@ -3494,21 +3542,34 @@ static void SaveScreenshotDialog() {
             expInnerInk, expInnerDist,
             expObjMask,
             expOuterDist, expOuterNearest, expOuterWeight,
-            g_app.enableInternalSil, expIntSilDist,
+            effectiveIntSil, expIntSilDist,
             g_app.outerWidth * scale, g_app.innerWidth * scale,
             1.0f,
-            g_app.transparentExport, expBGRA);
+            g_app.transparentExport || doPureLineArt,
+            expBGRA,
+            doPureLineArt);
 
         okSave = SaveBGRAtoPNG(filename, expW, expH, expBGRA.data());
     }, &expErr);
+
+    // Ensure original display flags are always restored even if an exception occurred
+    if (needTempPureWhite &&
+        (g_app.showStepColors != savedStepColors ||
+         g_app.enableShading != savedShading ||
+         g_app.creoShadedMode != savedCreoShaded)) {
+        g_app.showStepColors = savedStepColors;
+        g_app.enableShading = savedShading;
+        g_app.creoShadedMode = savedCreoShaded;
+        ApplyShapeAppearance(true, false);
+    }
 
     SetCursor(prevCur);
 
     if (!safeOk || !okCap) {
         SetStatusBadge(false, L"匯出失敗", true);
-        std::wstring msg = L"無法擷取 3D 畫面（請嘗試關閉 2x 高解析度後再試）。";
+        std::wstring msg = L"無法擷取高解析 3D 畫面，請稍微縮小視窗後再試。";
         if (!expErr.empty()) msg += L"\n詳細資訊：" + expErr;
-        MessageBoxW(g_app.hwndMain, msg.c_str(), L"匯出失敗", MB_OK | MB_ICONERROR);
+        ShowThemedNoticeDialog(g_app.hwndMain, L"ID LineViewer OCCT", L"匯出失敗", msg, true);
         return;
     }
 
@@ -3517,14 +3578,18 @@ static void SaveScreenshotDialog() {
         oss << L"已匯出 (" << expW << L"×" << expH << L")";
         SetStatusBadge(false, oss.str(), true);
 
+        const wchar_t* modeDesc = doPureLineArt
+                                      ? L"純線稿無底色（僅保留黑線）"
+                                      : (g_app.transparentExport ? L"去背透明底" : L"純白底");
         std::wostringstream msg;
-        msg << L"PNG 線稿已儲存完成！\n解析度：" << expW << L" × " << expH
+        msg << L"解析度：" << expW << L" × " << expH << L"（高解析）"
+            << L"\n格式：" << modeDesc
             << L"\n檔名：" << std::filesystem::path(filename).filename().wstring();
-        MessageBoxW(g_app.hwndMain, msg.str().c_str(), L"ID LineViewer OCCT", MB_OK | MB_ICONINFORMATION);
+        ShowThemedNoticeDialog(g_app.hwndMain, L"ID LineViewer OCCT", L"PNG 線稿已儲存完成！", msg.str(), false);
     } else {
         SetStatusBadge(false, L"寫入 PNG 失敗", true);
-        MessageBoxW(g_app.hwndMain, L"寫入 PNG 檔案失敗，請確認目標資料夾有寫入權限。",
-                    L"匯出失敗", MB_OK | MB_ICONERROR);
+        ShowThemedNoticeDialog(g_app.hwndMain, L"ID LineViewer OCCT", L"寫入 PNG 檔案失敗",
+                               L"請確認目標資料夾具有寫入權限，或檔案未被其他程式鎖定。", true);
     }
 }
 
@@ -3543,48 +3608,17 @@ static void CopyCurrentViewToClipboard() {
     SetStatusBadge(true, L"正在複製高畫質圖片到剪貼簿...", true);
     HCURSOR prevCur = SetCursor(LoadCursor(nullptr, IDC_WAIT));
 
+    const bool doPureLineArt = g_app.pureLineArtExport && !g_app.showStepColors && !g_app.enableShading && !g_app.creoShadedMode;
+    const bool effectiveIntSil = g_app.enableInternalSil && !g_app.creoShadedMode;
+
     bool okCopy = false;
     int copyW = baseW;
     int copyH = baseH;
     std::wstring err;
 
     bool safeOk = SafeInvoke([&]() {
-        // Fast path 1: 1x copy reuses our already-supersampled 2x2 SSAA buffers (clean, no selection tint!)
-        if (!g_app.highResExport && g_app.hasComposite &&
-            !g_app.cachedBeautyRGB.empty() && !g_app.cachedObjMask.empty() &&
-            g_app.compWidth > 0 && g_app.compHeight > 0 &&
-            g_app.cachedRenderW > 0 && g_app.cachedRenderH > 0)
-        {
-            copyW = g_app.compWidth;
-            copyH = g_app.compHeight;
-            if (!g_app.transparentExport && g_app.selectedParts.empty() && !g_app.compBGRA.empty()) {
-                okCopy = CopyBGRAtoClipboardForPPT(g_app.hwndMain, copyW, copyH, g_app.compBGRA.data());
-                return;
-            }
-            const float ssF = static_cast<float>(std::max(1, g_app.cachedSS));
-            std::vector<uint8_t> hiBGRA, cleanBGRA;
-            CompositeLineArtBGRA(
-                g_app.cachedRenderW, g_app.cachedRenderH,
-                true,
-                g_app.cachedBeautyRGB,
-                g_app.cachedInnerInk, g_app.cachedInnerDist,
-                g_app.cachedObjMask,
-                g_app.cachedOuterDist, g_app.cachedOuterNearest, g_app.cachedOuterWeight,
-                g_app.enableInternalSil, g_app.cachedIntSilDist,
-                g_app.outerWidth * ssF, g_app.innerWidth * ssF,
-                1.0f,
-                g_app.transparentExport, hiBGRA);
-            if (g_app.cachedSS == 2 && g_app.cachedRenderW == copyW * 2 && g_app.cachedRenderH == copyH * 2) {
-                DownsampleBGRA2x(copyW, copyH, hiBGRA, cleanBGRA);
-                okCopy = CopyBGRAtoClipboardForPPT(g_app.hwndMain, copyW, copyH, cleanBGRA.data());
-            } else {
-                okCopy = CopyBGRAtoClipboardForPPT(g_app.hwndMain, copyW, copyH, hiBGRA.data());
-            }
-            return;
-        }
-
-        // Fast path 2: 2x high-res copy directly reuses the cached 2x buffers!
-        if (g_app.highResExport && g_app.hasComposite && g_app.cachedSS == 2 &&
+        // Fast path: always copy at 2x high-res directly reusing cached 2x2 SSAA buffers (clean, no selection tint!)
+        if (g_app.hasComposite && g_app.cachedSS == 2 &&
             !g_app.cachedBeautyRGB.empty() && !g_app.cachedObjMask.empty() &&
             g_app.cachedRenderW > 0 && g_app.cachedRenderH > 0)
         {
@@ -3598,16 +3632,18 @@ static void CopyCurrentViewToClipboard() {
                 g_app.cachedInnerInk, g_app.cachedInnerDist,
                 g_app.cachedObjMask,
                 g_app.cachedOuterDist, g_app.cachedOuterNearest, g_app.cachedOuterWeight,
-                g_app.enableInternalSil, g_app.cachedIntSilDist,
+                effectiveIntSil, g_app.cachedIntSilDist,
                 g_app.outerWidth * 2.0f, g_app.innerWidth * 2.0f,
                 1.0f,
-                g_app.transparentExport, hiBGRA);
+                g_app.transparentExport || doPureLineArt,
+                hiBGRA,
+                doPureLineArt);
             okCopy = CopyBGRAtoClipboardForPPT(g_app.hwndMain, copyW, copyH, hiBGRA.data());
             return;
         }
 
-        // High-res native GPU render path (up to 3200px for razor-sharp pasting!)
-        float scale = g_app.highResExport ? 2.0f : 1.0f;
+        // High-res native GPU render path (2x up to 3200px for razor-sharp pasting!)
+        float scale = 2.0f;
         if (baseW * scale > 3200.0f) scale = 3200.0f / static_cast<float>(baseW);
         if (baseH * scale > 3200.0f) scale = std::min(scale, 3200.0f / static_cast<float>(baseH));
         scale = std::max(1.0f, scale);
@@ -3628,7 +3664,7 @@ static void CopyCurrentViewToClipboard() {
 
         ComputeOuterSilhouetteData(copyW, copyH, expObjMask, expOuterDist, expOuterNearest, expOuterSeeds);
         ComputeOuterStyleWeights(copyW, copyH, expObjMask, expDepth, expHasDepth, expOuterSeeds, g_app.outerStyle, expOuterWeight);
-        if (g_app.enableInternalSil) {
+        if (effectiveIntSil) {
             ComputeInternalSilhouettesEDT(copyW, copyH, expObjMask, expDepth, expNormZ, expHasDepth, expIntSilDist, expIntSilNearest);
         }
 
@@ -3638,10 +3674,12 @@ static void CopyCurrentViewToClipboard() {
             expInnerInk, expInnerDist,
             expObjMask,
             expOuterDist, expOuterNearest, expOuterWeight,
-            g_app.enableInternalSil, expIntSilDist,
+            effectiveIntSil, expIntSilDist,
             g_app.outerWidth * scale, g_app.innerWidth * scale,
             1.0f,
-            g_app.transparentExport, expBGRA);
+            g_app.transparentExport || doPureLineArt,
+            expBGRA,
+            doPureLineArt);
 
         okCopy = CopyBGRAtoClipboardForPPT(g_app.hwndMain, copyW, copyH, expBGRA.data());
     }, &err);
@@ -3990,18 +4028,18 @@ static void ComputePanelLayout(int w, int h) {
     L.sliderInnerTrack = {pad + cPad + Sf(7.0f), y + Sf(132.0f), innerW - Sf(14.0f), Sf(6.0f)};
     y += L.cardWeights.h + Sf(8.0f);
 
-    // Card 02: Appearance & Display (STEP Color, Soft Shading, Internal Silhouettes, Tangent)
+    // Card 02: Appearance & Display (STEP Color, Soft Shading, Internal Silhouettes, Creo Shaded)
     L.cardDisplay = {pad, y, cw, Sf(124.0f)};
     L.toggleStepColor   = {pad + cPad, y + Sf(26.0f), innerW, Sf(22.0f)};
     L.toggleShading     = {pad + cPad, y + Sf(50.0f), innerW, Sf(22.0f)};
     L.toggleInternalSil = {pad + cPad, y + Sf(74.0f), innerW, Sf(22.0f)};
-    L.toggleHideTangent = {pad + cPad, y + Sf(98.0f), innerW, Sf(22.0f)};
+    L.toggleCreoShaded  = {pad + cPad, y + Sf(98.0f), innerW, Sf(22.0f)};
     y += L.cardDisplay.h + Sf(8.0f);
 
-    // Card 03: Export Options & CTA
+    // Card 03: Always High-Res Export Options & CTA
     L.cardExport = {pad, y, cw, Sf(116.0f)};
     L.toggleTransparent = {pad + cPad, y + Sf(26.0f), innerW, Sf(22.0f)};
-    L.toggleHighRes     = {pad + cPad, y + Sf(50.0f), innerW, Sf(22.0f)};
+    L.togglePureLineArt = {pad + cPad, y + Sf(50.0f), innerW, Sf(22.0f)};
     L.btnExport         = {pad + cPad, y + Sf(75.0f), innerW, Sf(34.0f)};
     y += L.cardExport.h + Sf(8.0f);
 
@@ -4022,9 +4060,9 @@ static UiItemId HitTestPanel(float x, float y) {
     if (L.toggleStepColor.Contains(x, y)) return UiItemId::ToggleStepColor;
     if (L.toggleShading.Contains(x, y)) return UiItemId::ToggleShading;
     if (L.toggleInternalSil.Contains(x, y)) return UiItemId::ToggleInternalSil;
-    if (L.toggleHideTangent.Contains(x, y)) return UiItemId::ToggleHideTangent;
+    if (L.toggleCreoShaded.Contains(x, y)) return UiItemId::ToggleCreoShaded;
     if (L.toggleTransparent.Contains(x, y)) return UiItemId::ToggleTransparent;
-    if (L.toggleHighRes.Contains(x, y)) return UiItemId::ToggleHighRes;
+    if (L.togglePureLineArt.Contains(x, y)) return UiItemId::TogglePureLineArt;
     if (L.btnExport.Contains(x, y)) return UiItemId::BtnExport;
     return UiItemId::None;
 }
@@ -4061,6 +4099,280 @@ static void DrawPillButton(
         Gdiplus::SolidBrush dotBr(kColOrange);
         g.FillEllipse(&dotBr, dx, dy, dotD, dotD);
     }
+}
+
+struct ThemedNoticeState {
+    std::wstring headline;
+    std::wstring body;
+    bool isError = false;
+    bool hoverOk = false;
+    bool trackingMouse = false;
+    bool done = false;
+    UiRect okBtn;
+};
+
+static LRESULT CALLBACK ThemedNoticeWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto* st = reinterpret_cast<ThemedNoticeState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hwnd, &ps);
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            const int w = std::max(1, static_cast<int>(rc.right - rc.left));
+            const int h = std::max(1, static_cast<int>(rc.bottom - rc.top));
+
+            HDC memDC = CreateCompatibleDC(hdc);
+            HBITMAP memBmp = CreateCompatibleBitmap(hdc, w, h);
+            HGDIOBJ oldBmp = SelectObject(memDC, memBmp);
+
+            {
+                Gdiplus::Graphics g(memDC);
+                g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+                g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+                g.Clear(kColSidebarBg);
+
+                const float pad = Sf(14.0f);
+                const float btnH = Sf(34.0f);
+                const float btnW = Sf(104.0f);
+                const float cardH = std::max(Sf(72.0f), static_cast<float>(h) - pad * 2.0f - btnH - Sf(12.0f));
+                UiRect cardRc = {pad, pad, static_cast<float>(w) - pad * 2.0f, cardH};
+
+                FillRoundRect(g, cardRc, Sf(15.0f), kColCardBg);
+                DrawRoundRectBorder(g, cardRc, Sf(15.0f), kColCardBorder, Sf(1.2f));
+
+                if (st) {
+                    st->okBtn = {static_cast<float>(w) - pad - btnW,
+                                 static_cast<float>(h) - pad - btnH,
+                                 btnW, btnH};
+
+                    // Cute pixel cat badge on left (exact same catSprite as app header!)
+                    const float catBox = Sf(62.0f);
+                    UiRect catBg = {cardRc.x + Sf(14.0f),
+                                    cardRc.y + (cardRc.h - catBox) * 0.5f,
+                                    catBox, catBox};
+                    Gdiplus::Color badgeBg = st->isError ? Gdiplus::Color(255, 214, 72, 56) : kColOrange;
+                    FillRoundRect(g, catBg, Sf(15.0f), badgeBg);
+                    if (g_app.catSprite) {
+                        g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+                        const float inset = Sf(6.0f);
+                        g.DrawImage(g_app.catSprite,
+                                    catBg.x + inset, catBg.y + inset,
+                                    catBg.w - inset * 2.0f, catBg.h - inset * 2.0f);
+                    }
+
+                    // Small status checkmark / exclamation dot on bottom-right corner of cat badge
+                    const float dotD = Sf(20.0f);
+                    Gdiplus::RectF dotRc(catBg.x + catBg.w - dotD + Sf(4.0f),
+                                         catBg.y + catBg.h - dotD + Sf(4.0f),
+                                         dotD, dotD);
+                    Gdiplus::SolidBrush ringBr(kColCardBg);
+                    g.FillEllipse(&ringBr, dotRc.X - Sf(2.0f), dotRc.Y - Sf(2.0f),
+                                  dotRc.Width + Sf(4.0f), dotRc.Height + Sf(4.0f));
+                    Gdiplus::SolidBrush stBr(st->isError ? Gdiplus::Color(255, 196, 48, 36) : kColSuccess);
+                    g.FillEllipse(&stBr, dotRc);
+                    if (!st->isError) {
+                        Gdiplus::Pen chkPen(kColWhite, Sf(2.2f));
+                        chkPen.SetStartCap(Gdiplus::LineCapRound);
+                        chkPen.SetEndCap(Gdiplus::LineCapRound);
+                        chkPen.SetLineJoin(Gdiplus::LineJoinRound);
+                        g.DrawLine(&chkPen, dotRc.X + Sf(5.2f), dotRc.Y + Sf(10.3f),
+                                   dotRc.X + Sf(8.6f), dotRc.Y + Sf(13.6f));
+                        g.DrawLine(&chkPen, dotRc.X + Sf(8.6f), dotRc.Y + Sf(13.6f),
+                                   dotRc.X + Sf(14.8f), dotRc.Y + Sf(6.8f));
+                    } else {
+                        Gdiplus::Font fExcl(L"Microsoft JhengHei", 10.5f, Gdiplus::FontStyleBold, Gdiplus::UnitPoint);
+                        Gdiplus::StringFormat sfC;
+                        sfC.SetAlignment(Gdiplus::StringAlignmentCenter);
+                        sfC.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+                        Gdiplus::SolidBrush wBr(kColWhite);
+                        g.DrawString(L"!", -1, &fExcl, dotRc, &sfC, &wBr);
+                    }
+
+                    // Headline + Body text on right
+                    const float textX = catBg.x + catBg.w + Sf(16.0f);
+                    const float textW = std::max(Sf(100.0f), (cardRc.x + cardRc.w) - textX - Sf(14.0f));
+
+                    Gdiplus::Font fHead(L"Microsoft JhengHei", 11.5f, Gdiplus::FontStyleBold, Gdiplus::UnitPoint);
+                    Gdiplus::Font fBody(L"Microsoft JhengHei", 9.6f, Gdiplus::FontStyleRegular, Gdiplus::UnitPoint);
+                    Gdiplus::Font fBtn(L"Microsoft JhengHei", 10.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPoint);
+
+                    Gdiplus::StringFormat sfNear;
+                    sfNear.SetAlignment(Gdiplus::StringAlignmentNear);
+                    sfNear.SetLineAlignment(Gdiplus::StringAlignmentNear);
+                    sfNear.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+
+                    Gdiplus::SolidBrush headBr(st->isError ? Gdiplus::Color(255, 196, 48, 36) : kColDark);
+                    Gdiplus::SolidBrush bodyBr(kColMuted);
+
+                    Gdiplus::RectF headRc(textX, cardRc.y + Sf(14.0f), textW, Sf(24.0f));
+                    g.DrawString(st->headline.c_str(), -1, &fHead, headRc, &sfNear, &headBr);
+
+                    Gdiplus::RectF bodyRc(textX, cardRc.y + Sf(41.0f), textW, std::max(Sf(20.0f), cardRc.h - Sf(50.0f)));
+                    g.DrawString(st->body.c_str(), -1, &fBody, bodyRc, &sfNear, &bodyBr);
+
+                    // Signature orange pill OK button
+                    Gdiplus::Color okBg = st->hoverOk ? kColOrangeHover : kColOrange;
+                    DrawPillButton(g, st->okBtn, L"確定", fBtn, okBg, kColOrange, kColWhite, false);
+                }
+            }
+
+            BitBlt(hdc, 0, 0, w, h, memDC, 0, 0, SRCCOPY);
+            SelectObject(memDC, oldBmp);
+            DeleteObject(memBmp);
+            DeleteDC(memDC);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_SETCURSOR: {
+            if (st && LOWORD(lParam) == HTCLIENT) {
+                SetCursor(LoadCursor(nullptr, st->hoverOk ? IDC_HAND : IDC_ARROW));
+                return TRUE;
+            }
+            break;
+        }
+        case WM_MOUSEMOVE: {
+            if (st) {
+                if (!st->trackingMouse) {
+                    TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hwnd, 0};
+                    TrackMouseEvent(&tme);
+                    st->trackingMouse = true;
+                }
+                bool hov = st->okBtn.Contains(static_cast<float>(GET_X_LPARAM(lParam)),
+                                              static_cast<float>(GET_Y_LPARAM(lParam)));
+                if (hov != st->hoverOk) {
+                    st->hoverOk = hov;
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+            }
+            return 0;
+        }
+        case WM_MOUSELEAVE: {
+            if (st) {
+                st->trackingMouse = false;
+                if (st->hoverOk) {
+                    st->hoverOk = false;
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+            }
+            return 0;
+        }
+        case WM_LBUTTONUP: {
+            if (st && st->okBtn.Contains(static_cast<float>(GET_X_LPARAM(lParam)),
+                                         static_cast<float>(GET_Y_LPARAM(lParam)))) {
+                st->done = true;
+            }
+            return 0;
+        }
+        case WM_KEYDOWN: {
+            if (st && (wParam == VK_RETURN || wParam == VK_ESCAPE || wParam == VK_SPACE)) {
+                st->done = true;
+                return 0;
+            }
+            break;
+        }
+        case WM_CLOSE: {
+            if (st) st->done = true;
+            return 0;
+        }
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+static void ShowThemedNoticeDialog(
+    HWND owner,
+    const std::wstring& title,
+    const std::wstring& headline,
+    const std::wstring& body,
+    bool isError)
+{
+    static bool sRegistered = false;
+    HINSTANCE hInst = GetModuleHandleW(nullptr);
+    if (!sRegistered) {
+        WNDCLASSEXW wc = {};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = ThemedNoticeWndProc;
+        wc.hInstance = hInst;
+        wc.hIcon = LoadIconW(hInst, MAKEINTRESOURCEW(IDI_APP_ICON));
+        wc.hIconSm = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(IDI_APP_ICON),
+                                                   IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR));
+        wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+        wc.lpszClassName = L"IDLineViewerNoticeDialog";
+        RegisterClassExW(&wc);
+        sRegistered = true;
+    }
+
+    // Count lines in body so dialog grows gracefully for longer messages
+    int lineCount = 1;
+    for (wchar_t ch : body) {
+        if (ch == L'\n') ++lineCount;
+    }
+    const int clientW = Si(400.0f);
+    const int clientH = Si(std::clamp(158.0f + std::max(0, lineCount - 2) * 20.0f, 158.0f, 260.0f));
+
+    DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    DWORD exStyle = WS_EX_DLGMODALFRAME;
+    RECT wr = {0, 0, clientW, clientH};
+    AdjustWindowRectEx(&wr, style, FALSE, exStyle);
+    const int winW = wr.right - wr.left;
+    const int winH = wr.bottom - wr.top;
+
+    int posX = 120, posY = 120;
+    RECT refRc;
+    if (owner && GetWindowRect(owner, &refRc)) {
+        posX = refRc.left + ((refRc.right - refRc.left) - winW) / 2;
+        posY = refRc.top + ((refRc.bottom - refRc.top) - winH) / 2;
+    } else {
+        posX = (GetSystemMetrics(SM_CXSCREEN) - winW) / 2;
+        posY = (GetSystemMetrics(SM_CYSCREEN) - winH) / 2;
+    }
+    HMONITOR hMon = MonitorFromWindow(owner ? owner : GetDesktopWindow(), MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi = {sizeof(mi)};
+    if (GetMonitorInfoW(hMon, &mi)) {
+        posX = std::clamp(posX, static_cast<int>(mi.rcWork.left + 12),
+                          static_cast<int>(std::max(mi.rcWork.left + 12L, mi.rcWork.right - winW - 12)));
+        posY = std::clamp(posY, static_cast<int>(mi.rcWork.top + 12),
+                          static_cast<int>(std::max(mi.rcWork.top + 12L, mi.rcWork.bottom - winH - 12)));
+    }
+
+    ThemedNoticeState state;
+    state.headline = headline;
+    state.body = body;
+    state.isError = isError;
+
+    HWND dlg = CreateWindowExW(
+        exStyle, L"IDLineViewerNoticeDialog", title.c_str(), style,
+        posX, posY, winW, winH, owner, nullptr, hInst, nullptr);
+    if (!dlg) {
+        MessageBoxW(owner, (headline + L"\n" + body).c_str(), title.c_str(),
+                    MB_OK | (isError ? MB_ICONERROR : MB_ICONINFORMATION));
+        return;
+    }
+
+    SetWindowLongPtrW(dlg, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&state));
+    ApplyThemedTitleBar(dlg);
+
+    if (owner) EnableWindow(owner, FALSE);
+    ShowWindow(dlg, SW_SHOW);
+    UpdateWindow(dlg);
+    SetForegroundWindow(dlg);
+    SetFocus(dlg);
+    MessageBeep(isError ? MB_ICONHAND : MB_OK);
+
+    MSG msg;
+    while (!state.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    if (owner) {
+        EnableWindow(owner, TRUE);
+        SetForegroundWindow(owner);
+        SetActiveWindow(owner);
+    }
+    DestroyWindow(dlg);
 }
 
 static void DrawToggleRow(
@@ -4342,20 +4654,20 @@ static void PaintSidebar(HWND hwnd, HDC hdc) {
                       g_app.hoverItem == UiItemId::ToggleShading, fLabel);
         DrawToggleRow(g, L.toggleInternalSil, L"補齊內部遮擋輪廓線", g_app.enableInternalSil,
                       g_app.hoverItem == UiItemId::ToggleInternalSil, fLabel);
-        DrawToggleRow(g, L.toggleHideTangent, L"隱藏平滑圓角相切邊", g_app.hideTangentEdges,
-                      g_app.hoverItem == UiItemId::ToggleHideTangent, fLabel);
+        DrawToggleRow(g, L.toggleCreoShaded,  L"純著色模式 (無內部線)", g_app.creoShadedMode,
+                      g_app.hoverItem == UiItemId::ToggleCreoShaded, fLabel);
 
-        // 6. Card 03: Export Options
+        // 6. Card 03: Always High-Res PNG Export Options
         FillRoundRect(g, L.cardExport, Sf(15.0f), kColCardBg);
         DrawRoundRectBorder(g, L.cardExport, Sf(15.0f), kColCardBorder, 1.2f);
-        DrawSectionHeader(g, L.cardExport.x + cPad, L.cardExport.y + Sf(7.0f), L"03", L"匯出 PNG", fSecNum, fSecTitle);
+        DrawSectionHeader(g, L.cardExport.x + cPad, L.cardExport.y + Sf(7.0f), L"03", L"匯出高解析 PNG", fSecNum, fSecTitle);
 
         DrawToggleRow(g, L.toggleTransparent, L"去背透明底匯出 PNG", g_app.transparentExport,
                       g_app.hoverItem == UiItemId::ToggleTransparent, fLabel);
-        DrawToggleRow(g, L.toggleHighRes,     L"2x 高解析度匯出 PNG", g_app.highResExport,
-                      g_app.hoverItem == UiItemId::ToggleHighRes, fLabel);
+        DrawToggleRow(g, L.togglePureLineArt, L"純線稿無底色 (僅留黑線)", g_app.pureLineArtExport,
+                      g_app.hoverItem == UiItemId::TogglePureLineArt, fLabel);
 
-        DrawPillButton(g, L.btnExport, L"匯出 PNG 線稿圖", fBtnPrimary,
+        DrawPillButton(g, L.btnExport, L"匯出高解析 PNG", fBtnPrimary,
                        isHov(UiItemId::BtnExport) ? kColDarkHover : kColDark,
                        kColDark, kColWhite, false, true);
 
@@ -4477,18 +4789,25 @@ static void ExecutePanelClick(UiItemId item) {
                 RecompositeFromCache(g_app.enableInternalSil ? L"已開啟｜補齊內部遮擋線" : L"已關閉｜內部遮擋線");
                 RepaintPanelNow();
                 break;
-            case UiItemId::ToggleHideTangent:
-                g_app.hideTangentEdges = !g_app.hideTangentEdges;
+            case UiItemId::ToggleCreoShaded:
+                g_app.creoShadedMode = !g_app.creoShadedMode;
                 RepaintPanelNow();
                 ApplyShapeAppearance(true, true);
+                SetStatusBadge(false,
+                               g_app.creoShadedMode ? L"已開啟｜純著色模式（無內部線）"
+                                                    : L"已關閉｜恢復內部特徵線",
+                               true);
                 break;
             case UiItemId::ToggleTransparent:
                 g_app.transparentExport = !g_app.transparentExport;
                 SetStatusBadge(false, g_app.transparentExport ? L"匯出設定｜去背透明底" : L"匯出設定｜純白底", true);
                 break;
-            case UiItemId::ToggleHighRes:
-                g_app.highResExport = !g_app.highResExport;
-                SetStatusBadge(false, g_app.highResExport ? L"匯出設定｜2x 高解析" : L"匯出設定｜1x 原始解析", true);
+            case UiItemId::TogglePureLineArt:
+                g_app.pureLineArtExport = !g_app.pureLineArtExport;
+                SetStatusBadge(false,
+                               g_app.pureLineArtExport ? L"匯出設定｜純線稿無底色（僅留黑線）"
+                                                       : L"匯出設定｜保留模型底色／陰影",
+                               true);
                 break;
             case UiItemId::BtnExport:
                 SaveScreenshotDialog();
@@ -5890,7 +6209,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             std::wstring errMsg = errPtr ? *errPtr : L"無法讀取此 STEP 檔案。";
             delete errPtr;
             SetStatusBadge(false, L"載入失敗", true);
-            MessageBoxW(hwnd, errMsg.c_str(), L"STEP 載入錯誤", MB_OK | MB_ICONERROR);
+            ShowThemedNoticeDialog(hwnd, L"ID LineViewer OCCT", L"STEP 檔案載入失敗", errMsg, true);
             return 0;
         }
         case WM_SIZE: {
