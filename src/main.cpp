@@ -44,12 +44,14 @@ using std::min;
 #include <AIS_ColoredDrawer.hxx>
 #include <AIS_ColoredShape.hxx>
 #include <AIS_InteractiveContext.hxx>
+#include <AIS_Point.hxx>
 #include <AIS_Shape.hxx>
 #include <AIS_TextLabel.hxx>
 #include <Aspect_DisplayConnection.hxx>
 #include <Aspect_GradientFillMethod.hxx>
 #include <Aspect_PolygonOffsetMode.hxx>
 #include <Aspect_TypeOfDisplayText.hxx>
+#include <Aspect_TypeOfMarker.hxx>
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepAdaptor_Surface.hxx>
 #include <BRepAlgoAPI_Cut.hxx>
@@ -61,6 +63,7 @@ using std::min;
 #include <BRepExtrema_DistShapeShape.hxx>
 #include <BRepFilletAPI_MakeFillet.hxx>
 #include <BRepGProp.hxx>
+#include <BRepLib_FindSurface.hxx>
 #include <BRepMesh_IncrementalMesh.hxx>
 #include <BRepPrimAPI_MakeBox.hxx>
 #include <BRepPrimAPI_MakeCylinder.hxx>
@@ -69,10 +72,13 @@ using std::min;
 #include <BRep_Builder.hxx>
 #include <BRep_Tool.hxx>
 #include <Bnd_Box.hxx>
+#include <Font_FontAspect.hxx>
 #include <GProp_GProps.hxx>
 #include <GeomAbs_CurveType.hxx>
 #include <GeomAbs_Shape.hxx>
 #include <GeomAbs_SurfaceType.hxx>
+#include <Geom_CartesianPoint.hxx>
+#include <Geom_Plane.hxx>
 #include <Graphic3d_AspectFillArea3d.hxx>
 #include <Graphic3d_BufferType.hxx>
 #include <Graphic3d_Camera.hxx>
@@ -91,6 +97,7 @@ using std::min;
 #include <OpenGl_Caps.hxx>
 #include <Prs3d_Drawer.hxx>
 #include <Prs3d_LineAspect.hxx>
+#include <Prs3d_PointAspect.hxx>
 #include <Prs3d_ShadingAspect.hxx>
 #include <Quantity_Color.hxx>
 #include <Interface_InterfaceModel.hxx>
@@ -518,7 +525,7 @@ struct AppState {
     // Creo-style 3D Measure Mode state
     bool measureMode = false;
     MeasureTool measureTool = MeasureTool::Distance;
-    bool measureShowBBox = true;
+    bool measureShowBBox = false;
     std::vector<int> measureTargetParts;
     std::wstring measurePartTitle;
     std::vector<uint8_t> measureSavedVis;
@@ -548,7 +555,7 @@ struct AppState {
     bool measureCardTracking = false;
     bool measureCardCopiedFlash = false;
     std::vector<Handle(AIS_InteractiveObject)> measurePickAis;
-    Handle(AIS_Shape) measureHoverAis;
+    Handle(AIS_InteractiveObject) measureHoverAis;
     std::vector<Handle(AIS_InteractiveObject)> measureAnnotAis;
     std::vector<Handle(AIS_InteractiveObject)> measureBBoxAis;
 
@@ -3369,12 +3376,15 @@ static Handle(AIS_TextLabel) CreateMeasureTextLabel(
     const gp_Pnt& pos,
     const std::string& text,
     const Quantity_Color& bgCol = Quantity_Color(0.11, 0.10, 0.09, Quantity_TOC_sRGB),
-    double heightPx = 13.0)
+    double heightPx = 16.0)
 {
     Handle(AIS_TextLabel) lbl = new AIS_TextLabel();
     lbl->SetText(TCollection_ExtendedString(text.c_str()));
     lbl->SetPosition(pos);
-    lbl->SetHeight(heightPx);
+    lbl->SetFont("Microsoft JhengHei");
+    lbl->SetFontAspect(Font_FA_Bold);
+    const double scaledH = heightPx * std::clamp(static_cast<double>(g_app.dpiScale), 1.0, 1.5);
+    lbl->SetHeight(scaledH);
     lbl->SetColor(Quantity_Color(1.0, 1.0, 1.0, Quantity_TOC_sRGB));
     lbl->SetDisplayType(Aspect_TODT_SUBTITLE);
     lbl->SetColorSubTitle(bgCol);
@@ -3382,22 +3392,16 @@ static Handle(AIS_TextLabel) CreateMeasureTextLabel(
     return lbl;
 }
 
-static Handle(AIS_Shape) CreateMeasurePointSphere(
+static Handle(AIS_Point) CreateMeasurePointMarker(
     const gp_Pnt& p,
-    double radius,
-    const Quantity_Color& col)
+    const Quantity_Color& col,
+    bool isHover = false)
 {
-    TopoDS_Shape sp = BRepPrimAPI_MakeSphere(p, std::max(0.1, radius)).Shape();
-    BRepMesh_IncrementalMesh mesher(sp, std::max(0.05, radius * 0.15), Standard_False, 0.4, Standard_True);
-    mesher.Perform();
-    Handle(AIS_Shape) ais = new AIS_Shape(sp);
-    Handle(Prs3d_Drawer) d = ais->Attributes();
-    d->SetAutoTriangulation(Standard_False);
-    d->SetFaceBoundaryDraw(Standard_False);
-    d->SetupOwnShadingAspect();
-    if (!d->ShadingAspect().IsNull() && !d->ShadingAspect()->Aspect().IsNull()) {
-        ConfigureAspectSurface(d->ShadingAspect()->Aspect(), col, false);
-    }
+    // Constant screen-space hollow ring + center dot (like Creo snap marker): stays crisp & tiny at any zoom!
+    Handle(Geom_CartesianPoint) gpPt = new Geom_CartesianPoint(p);
+    Handle(AIS_Point) ais = new AIS_Point(gpPt);
+    const float markerScale = isHover ? 1.15f : 1.45f;
+    ais->Attributes()->SetPointAspect(new Prs3d_PointAspect(Aspect_TOM_O_POINT, col, markerScale));
     ais->SetZLayer(Graphic3d_ZLayerId_Topmost);
     return ais;
 }
@@ -3423,20 +3427,26 @@ static Handle(AIS_Shape) CreateMeasureLineSegment(
     return ais;
 }
 
-static Handle(AIS_Shape) CreateMeasureEntityHighlight(const TopoDS_Shape& s, bool isHover) {
-    if (s.IsNull()) return Handle(AIS_Shape)();
+static int GetMeasureDisplayMode(const TopoDS_Shape& s) {
+    if (s.IsNull()) return 0;
+    if (s.ShapeType() == TopAbs_VERTEX) return 0;
+    if (s.ShapeType() == TopAbs_EDGE) return AIS_WireFrame;
+    return AIS_Shaded;
+}
+
+static Handle(AIS_InteractiveObject) CreateMeasureEntityHighlight(const TopoDS_Shape& s, bool isHover) {
+    if (s.IsNull()) return Handle(AIS_InteractiveObject)();
     const Quantity_Color col = isHover
                                    ? Quantity_Color(1.0, 0.68, 0.18, Quantity_TOC_sRGB)  // Warm amber hover
                                    : Quantity_Color(0.95, 0.36, 0.10, Quantity_TOC_sRGB); // Vivid brand orange picked
     if (s.ShapeType() == TopAbs_VERTEX) {
         gp_Pnt pt = BRep_Tool::Pnt(TopoDS::Vertex(s));
-        double rad = std::clamp(GetMeasurePartDiag() * (isHover ? 0.011 : 0.014), 0.35, 16.0);
-        return CreateMeasurePointSphere(pt, rad, col);
+        return CreateMeasurePointMarker(pt, col, isHover);
     }
     if (s.ShapeType() == TopAbs_EDGE) {
         Handle(AIS_Shape) ais = new AIS_Shape(s);
         Handle(Prs3d_Drawer) d = ais->Attributes();
-        const float w = isHover ? 3.2f : 4.2f;
+        const float w = isHover ? 3.0f : 4.0f;
         d->SetWireAspect(new Prs3d_LineAspect(col, Aspect_TOL_SOLID, w));
         d->SetFreeBoundaryAspect(new Prs3d_LineAspect(col, Aspect_TOL_SOLID, w));
         d->SetUnFreeBoundaryAspect(new Prs3d_LineAspect(col, Aspect_TOL_SOLID, w));
@@ -3467,7 +3477,7 @@ static Handle(AIS_Shape) CreateMeasureEntityHighlight(const TopoDS_Shape& s, boo
         }
         return ais;
     }
-    return Handle(AIS_Shape)();
+    return Handle(AIS_InteractiveObject)();
 }
 
 static void RebuildMeasureBBoxVisual() {
@@ -3531,7 +3541,7 @@ static void RebuildMeasureBBoxVisual() {
         g_app.context->Display(cageAis, AIS_WireFrame, -1, Standard_False);
         g_app.measureBBoxAis.push_back(cageAis);
 
-        // Highlight the 3 primary X / Y / Z outer dimension edges & place clean 3D mm labels!
+        // Highlight the 3 primary X / Y / Z outer dimension edges & place crisp Microsoft JhengHei mm labels!
         const Quantity_Color colX(0.95, 0.32, 0.14, Quantity_TOC_sRGB);
         const Quantity_Color colY(0.16, 0.68, 0.42, Quantity_TOC_sRGB);
         const Quantity_Color colZ(0.20, 0.54, 0.92, Quantity_TOC_sRGB);
@@ -3540,13 +3550,13 @@ static void RebuildMeasureBBoxVisual() {
         auto addAxisEdgeAndLabel = [&](const gp_Pnt& a, const gp_Pnt& bPt,
                                        const Quantity_Color& col, const std::string& tag, double val) {
             if (a.Distance(bPt) <= 1e-5) return;
-            Handle(AIS_Shape) seg = CreateMeasureLineSegment(a, bPt, col, 2.4f, Aspect_TOL_SOLID, false);
+            Handle(AIS_Shape) seg = CreateMeasureLineSegment(a, bPt, col, 2.5f, Aspect_TOL_SOLID, false);
             if (!seg.IsNull()) {
                 g_app.context->Display(seg, AIS_WireFrame, -1, Standard_False);
                 g_app.measureBBoxAis.push_back(seg);
             }
             gp_Pnt mid((a.X() + bPt.X()) * 0.5, (a.Y() + bPt.Y()) * 0.5, (a.Z() + bPt.Z()) * 0.5);
-            Handle(AIS_TextLabel) lbl = CreateMeasureTextLabel(mid, tag + " " + FormatMmAscii(val) + " mm", col, 12.0);
+            Handle(AIS_TextLabel) lbl = CreateMeasureTextLabel(mid, tag + " " + FormatMmAscii(val) + " mm", col, 16.0);
             g_app.context->Display(lbl, 0, -1, Standard_False);
             g_app.measureBBoxAis.push_back(lbl);
         };
@@ -3561,10 +3571,13 @@ static void SetMeasureDefaultPrompt() {
     g_app.measureCopyText.clear();
     switch (g_app.measureTool) {
         case MeasureTool::Distance:
-            g_app.measureResultPrimary = g_app.measurePick1.IsNull()
-                                             ? L"請點選第 1 個「點 / 線 / 面」"
-                                             : L"已選第 1 項，請點選第 2 個「點 / 線 / 面」";
-            g_app.measureResultDetail = L"支援點對點、點對線／面、面與面之精準最小距離 (mm)";
+            if (g_app.measurePick1.IsNull()) {
+                g_app.measureResultPrimary = L"請點選第 1 個「點 / 線 / 面」";
+                g_app.measureResultDetail = L"選取第 1 項後，按住 Ctrl 再點第 2 項即可量測距離 (mm)";
+            } else {
+                g_app.measureResultPrimary = L"已選第 1 項｜請按住 Ctrl 點選第 2 個位置";
+                g_app.measureResultDetail = L"未按 Ctrl 直接點擊將重新指定第 1 個位置（與 Creo 一致）";
+            }
             break;
         case MeasureTool::Radius:
             g_app.measureResultPrimary = L"請點選圓弧邊線、圓孔或圓角曲面";
@@ -3575,13 +3588,16 @@ static void SetMeasureDefaultPrompt() {
             g_app.measureResultDetail = L"計算實際 3D 曲線長度 (mm)";
             break;
         case MeasureTool::Angle:
-            g_app.measureResultPrimary = g_app.measurePick1.IsNull()
-                                             ? L"請點選第 1 個「平面 / 軸面 / 直線邊」"
-                                             : L"已選第 1 項，請點選第 2 個「平面 / 軸面 / 直線邊」";
-            g_app.measureResultDetail = L"計算兩平面或邊線間的夾角 (°)";
+            if (g_app.measurePick1.IsNull()) {
+                g_app.measureResultPrimary = L"請點選第 1 個「平面 / 圓柱面 / 直線邊」";
+                g_app.measureResultDetail = L"選取第 1 項後，按住 Ctrl 再點第 2 項（兩面不須相鄰）";
+            } else {
+                g_app.measureResultPrimary = L"已選第 1 項｜請按住 Ctrl 點選第 2 個平面或邊線";
+                g_app.measureResultDetail = L"任兩平面皆可量測夾角（不須相鄰），未按 Ctrl 將重選第 1 項";
+            }
             break;
     }
-    if (g_app.measureHasBBox && g_app.measureCopyText.empty()) {
+    if (g_app.measureShowBBox && g_app.measureHasBBox && g_app.measureCopyText.empty()) {
         std::wostringstream cp;
         cp << L"X " << FormatMm(g_app.measureBBoxDX)
            << L" x Y " << FormatMm(g_app.measureBBoxDY)
@@ -3726,35 +3742,114 @@ static bool TryGetShapeCenter(const TopoDS_Shape& s, gp_Pnt& outCenter) {
     return false;
 }
 
-static bool TryExtractDirectionAndAnchor(const TopoDS_Shape& s, gp_Dir& outDir, gp_Pnt& outAnchor) {
+static bool TryExtractDirectionAndAnchor(
+    const TopoDS_Shape& s,
+    gp_Dir& outDir,
+    gp_Pnt& outAnchor,
+    bool& outIsPlaneNormal)
+{
+    outIsPlaneNormal = false;
     if (s.IsNull()) return false;
+
     if (s.ShapeType() == TopAbs_FACE) {
-        BRepAdaptor_Surface sf(TopoDS::Face(s));
-        double uMid = (sf.FirstUParameter() + sf.LastUParameter()) * 0.5;
-        double vMid = (sf.FirstVParameter() + sf.LastVParameter()) * 0.5;
+        const TopoDS_Face f = TopoDS::Face(s);
+        BRepAdaptor_Surface sf(f);
+        const double u1 = sf.FirstUParameter(), u2 = sf.LastUParameter();
+        const double v1 = sf.FirstVParameter(), v2 = sf.LastVParameter();
+        const double uMid = (u1 + u2) * 0.5;
+        const double vMid = (v1 + v2) * 0.5;
         outAnchor = sf.Value(uMid, vMid);
-        if (sf.GetType() == GeomAbs_Plane) {
+
+        // Use actual trimmed face center of mass for clean 3D label anchoring (works on U-shaped/cutout faces!)
+        GProp_GProps sp;
+        BRepGProp::SurfaceProperties(f, sp);
+        if (sp.Mass() > 1e-6) {
+            outAnchor = sp.CentreOfMass();
+        }
+
+        const GeomAbs_SurfaceType st = sf.GetType();
+        if (st == GeomAbs_Plane) {
             outDir = sf.Plane().Axis().Direction();
+            outIsPlaneNormal = true;
             return true;
         }
-        if (sf.GetType() == GeomAbs_Cylinder) {
+        if (st == GeomAbs_Cylinder) {
             outDir = sf.Cylinder().Axis().Direction();
+            outIsPlaneNormal = false;
             return true;
         }
-        if (sf.GetType() == GeomAbs_Cone) {
+        if (st == GeomAbs_Cone) {
             outDir = sf.Cone().Axis().Direction();
+            outIsPlaneNormal = false;
             return true;
+        }
+
+        // Creo / CAD STEP exports frequently convert drafted, offset, or extruded flat faces into
+        // B-Spline / Extrusion / Offset surfaces. Recognize planar faces robustly using BRepLib_FindSurface!
+        BRepLib_FindSurface finder(f, 0.05, Standard_True);
+        if (finder.Found()) {
+            Handle(Geom_Plane) pln = Handle(Geom_Plane)::DownCast(finder.Surface());
+            if (!pln.IsNull()) {
+                outDir = pln->Pln().Axis().Direction();
+                outIsPlaneNormal = true;
+                return true;
+            }
+        }
+
+        // Secondary fallback: sample a 5x5 grid of surface normals inside the trimmed UV range.
+        // If all valid normals agree within ~2 deg, the face is effectively planar (e.g. slightly tolerant STEP B-Spline).
+        if (std::isfinite(u1) && std::isfinite(u2) && std::isfinite(v1) && std::isfinite(v2) &&
+            (u2 - u1) > 1e-9 && (v2 - v1) > 1e-9) {
+            gp_Vec sumN(0.0, 0.0, 0.0);
+            gp_Vec refN(0.0, 0.0, 0.0);
+            bool hasRef = false;
+            double minDot = 1.0;
+            int validCnt = 0;
+
+            for (int iu = 0; iu < 5; ++iu) {
+                const double u = u1 + (u2 - u1) * (0.15 + 0.70 * (static_cast<double>(iu) / 4.0));
+                for (int iv = 0; iv < 5; ++iv) {
+                    const double v = v1 + (v2 - v1) * (0.15 + 0.70 * (static_cast<double>(iv) / 4.0));
+                    gp_Pnt p;
+                    gp_Vec dU, dV;
+                    sf.D1(u, v, p, dU, dV);
+                    gp_Vec n = dU.Crossed(dV);
+                    const double mag = n.Magnitude();
+                    if (mag < 1e-9) continue;
+                    n.Divide(mag);
+                    if (!hasRef) {
+                        refN = n;
+                        hasRef = true;
+                    } else {
+                        double dt = n.Dot(refN);
+                        if (dt < 0.0) {
+                            n.Reverse();
+                            dt = -dt;
+                        }
+                        if (dt < minDot) minDot = dt;
+                    }
+                    sumN.Add(n);
+                    ++validCnt;
+                }
+            }
+            if (validCnt >= 3 && minDot >= 0.99939 && sumN.Magnitude() > 1e-6) {
+                outDir = gp_Dir(sumN);
+                outIsPlaneNormal = true;
+                return true;
+            }
         }
     } else if (s.ShapeType() == TopAbs_EDGE) {
         BRepAdaptor_Curve c(TopoDS::Edge(s));
-        double u0 = c.FirstParameter(), u1 = c.LastParameter();
+        const double u0 = c.FirstParameter(), u1 = c.LastParameter();
         outAnchor = c.Value((u0 + u1) * 0.5);
+        outIsPlaneNormal = false;
         if (c.GetType() == GeomAbs_Line) {
             outDir = c.Line().Direction();
             return true;
         }
-        gp_Pnt p0 = c.Value(u0), p1 = c.Value(u1);
-        if (p0.Distance(p1) > 1e-5) {
+        const gp_Pnt p0 = c.Value(u0), p1 = c.Value(u1);
+        const double chord = p0.Distance(p1);
+        if (chord > 1e-5) {
             outDir = gp_Dir(gp_Vec(p0, p1));
             return true;
         }
@@ -3768,7 +3863,6 @@ static void ExecuteActiveMeasurement() {
 
     const Quantity_Color dimCol(0.95, 0.36, 0.10, Quantity_TOC_sRGB);
     const Quantity_Color pillBg(0.11, 0.10, 0.09, Quantity_TOC_sRGB);
-    const double ptRad = std::clamp(GetMeasurePartDiag() * 0.011, 0.30, 12.0);
 
     SafeInvoke([&]() {
         if (g_app.measureTool == MeasureTool::Distance && !g_app.measurePick2.IsNull()) {
@@ -3782,10 +3876,10 @@ static void ExecuteActiveMeasurement() {
                 const double dy = std::fabs(p2.Y() - p1.Y());
                 const double dz = std::fabs(p2.Z() - p1.Z());
 
-                auto sp1 = CreateMeasurePointSphere(p1, ptRad, dimCol);
-                auto sp2 = CreateMeasurePointSphere(p2, ptRad, dimCol);
-                g_app.context->Display(sp1, AIS_Shaded, -1, Standard_False);
-                g_app.context->Display(sp2, AIS_Shaded, -1, Standard_False);
+                auto sp1 = CreateMeasurePointMarker(p1, dimCol, false);
+                auto sp2 = CreateMeasurePointMarker(p2, dimCol, false);
+                g_app.context->Display(sp1, 0, -1, Standard_False);
+                g_app.context->Display(sp2, 0, -1, Standard_False);
                 g_app.measureAnnotAis.push_back(sp1);
                 g_app.measureAnnotAis.push_back(sp2);
 
@@ -3797,7 +3891,7 @@ static void ExecuteActiveMeasurement() {
                     }
                 }
                 gp_Pnt mid((p1.X() + p2.X()) * 0.5, (p1.Y() + p2.Y()) * 0.5, (p1.Z() + p2.Z()) * 0.5);
-                auto lbl = CreateMeasureTextLabel(mid, "D = " + FormatMmAscii(dist) + " mm", pillBg, 14.0);
+                auto lbl = CreateMeasureTextLabel(mid, "D = " + FormatMmAscii(dist) + " mm", pillBg, 16.0);
                 g_app.context->Display(lbl, 0, -1, Standard_False);
                 g_app.measureAnnotAis.push_back(lbl);
 
@@ -3826,12 +3920,12 @@ static void ExecuteActiveMeasurement() {
                 if (c.GetType() == GeomAbs_Circle) {
                     const double R = c.Circle().Radius();
                     const gp_Pnt cen = c.Circle().Location();
-                    auto spC = CreateMeasurePointSphere(cen, ptRad, dimCol);
+                    auto spC = CreateMeasurePointMarker(cen, dimCol, false);
                     auto radLine = CreateMeasureLineSegment(cen, mid, dimCol, 2.5f, Aspect_TOL_SOLID, true);
                     auto lbl = CreateMeasureTextLabel(
                         gp_Pnt((cen.X() + mid.X()) * 0.5, (cen.Y() + mid.Y()) * 0.5, (cen.Z() + mid.Z()) * 0.5),
-                        "R " + FormatMmAscii(R) + " / D " + FormatMmAscii(R * 2.0) + " mm", pillBg, 14.0);
-                    g_app.context->Display(spC, AIS_Shaded, -1, Standard_False);
+                        "R " + FormatMmAscii(R) + " / D " + FormatMmAscii(R * 2.0) + " mm", pillBg, 16.0);
+                    g_app.context->Display(spC, 0, -1, Standard_False);
                     g_app.measureAnnotAis.push_back(spC);
                     if (!radLine.IsNull()) {
                         g_app.context->Display(radLine, AIS_WireFrame, -1, Standard_False);
@@ -3848,7 +3942,7 @@ static void ExecuteActiveMeasurement() {
                     GProp_GProps lp;
                     BRepGProp::LinearProperties(g_app.measurePick1, lp);
                     double len = lp.Mass();
-                    auto lbl = CreateMeasureTextLabel(mid, "L = " + FormatMmAscii(len) + " mm", pillBg, 13.5);
+                    auto lbl = CreateMeasureTextLabel(mid, "L = " + FormatMmAscii(len) + " mm", pillBg, 15.5);
                     g_app.context->Display(lbl, 0, -1, Standard_False);
                     g_app.measureAnnotAis.push_back(lbl);
                     g_app.measureResultPrimary = L"此邊線為直線｜長度 L = " + FormatMm(len) + L" mm";
@@ -3866,7 +3960,7 @@ static void ExecuteActiveMeasurement() {
                     if (denom > 1e-6) {
                         double estR = (ab.Magnitude() * bc.Magnitude() * ca.Magnitude()) / denom;
                         if (estR > 0.01 && estR < 50000.0) {
-                            auto lbl = CreateMeasureTextLabel(mid, "R ~ " + FormatMmAscii(estR) + " mm", pillBg, 13.5);
+                            auto lbl = CreateMeasureTextLabel(mid, "R ~ " + FormatMmAscii(estR) + " mm", pillBg, 15.5);
                             g_app.context->Display(lbl, 0, -1, Standard_False);
                             g_app.measureAnnotAis.push_back(lbl);
                             g_app.measureResultPrimary = L"曲線近似半徑 R ≈ " + FormatMm(estR) + L" mm";
@@ -3886,10 +3980,10 @@ static void ExecuteActiveMeasurement() {
                     const gp_Ax1 ax = sf.Cylinder().Axis();
                     const double tProj = gp_Vec(ax.Location(), mid).Dot(gp_Vec(ax.Direction()));
                     const gp_Pnt axisPt = ax.Location().Translated(gp_Vec(ax.Direction()) * tProj);
-                    auto spC = CreateMeasurePointSphere(axisPt, ptRad, dimCol);
+                    auto spC = CreateMeasurePointMarker(axisPt, dimCol, false);
                     auto radLine = CreateMeasureLineSegment(axisPt, mid, dimCol, 2.5f, Aspect_TOL_SOLID, true);
-                    auto lbl = CreateMeasureTextLabel(mid, "R " + FormatMmAscii(R) + " / D " + FormatMmAscii(R * 2.0) + " mm", pillBg, 14.0);
-                    g_app.context->Display(spC, AIS_Shaded, -1, Standard_False);
+                    auto lbl = CreateMeasureTextLabel(mid, "R " + FormatMmAscii(R) + " / D " + FormatMmAscii(R * 2.0) + " mm", pillBg, 16.0);
+                    g_app.context->Display(spC, 0, -1, Standard_False);
                     g_app.measureAnnotAis.push_back(spC);
                     if (!radLine.IsNull()) {
                         g_app.context->Display(radLine, AIS_WireFrame, -1, Standard_False);
@@ -3903,7 +3997,7 @@ static void ExecuteActiveMeasurement() {
                     measured = true;
                 } else if (sf.GetType() == GeomAbs_Sphere) {
                     const double R = sf.Sphere().Radius();
-                    auto lbl = CreateMeasureTextLabel(mid, "SR " + FormatMmAscii(R) + " mm", pillBg, 14.0);
+                    auto lbl = CreateMeasureTextLabel(mid, "SR " + FormatMmAscii(R) + " mm", pillBg, 16.0);
                     g_app.context->Display(lbl, 0, -1, Standard_False);
                     g_app.measureAnnotAis.push_back(lbl);
                     g_app.measureResultPrimary = L"球面｜半徑 SR = " + FormatMm(R) + L" mm  |  直徑 Ø = " + FormatMm(R * 2.0) + L" mm";
@@ -3915,7 +4009,7 @@ static void ExecuteActiveMeasurement() {
                 } else if (sf.GetType() == GeomAbs_Torus) {
                     const double rMin = sf.Torus().MinorRadius();
                     const double rMaj = sf.Torus().MajorRadius();
-                    auto lbl = CreateMeasureTextLabel(mid, "R " + FormatMmAscii(rMin) + " mm", pillBg, 14.0);
+                    auto lbl = CreateMeasureTextLabel(mid, "R " + FormatMmAscii(rMin) + " mm", pillBg, 16.0);
                     g_app.context->Display(lbl, 0, -1, Standard_False);
                     g_app.measureAnnotAis.push_back(lbl);
                     g_app.measureResultPrimary = L"圓環圓角｜小半徑 R = " + FormatMm(rMin) + L" mm";
@@ -3945,7 +4039,7 @@ static void ExecuteActiveMeasurement() {
             const gp_Pnt p0 = c.Value(c.FirstParameter());
             const gp_Pnt p1 = c.Value(c.LastParameter());
             const gp_Pnt mid = c.Value((c.FirstParameter() + c.LastParameter()) * 0.5);
-            auto lbl = CreateMeasureTextLabel(mid, "L = " + FormatMmAscii(len) + " mm", pillBg, 14.0);
+            auto lbl = CreateMeasureTextLabel(mid, "L = " + FormatMmAscii(len) + " mm", pillBg, 16.0);
             g_app.context->Display(lbl, 0, -1, Standard_False);
             g_app.measureAnnotAis.push_back(lbl);
 
@@ -3957,22 +4051,43 @@ static void ExecuteActiveMeasurement() {
         } else if (g_app.measureTool == MeasureTool::Angle && !g_app.measurePick2.IsNull()) {
             gp_Dir d1, d2;
             gp_Pnt a1, a2;
-            if (TryExtractDirectionAndAnchor(g_app.measurePick1, d1, a1) &&
-                TryExtractDirectionAndAnchor(g_app.measurePick2, d2, a2)) {
-                double deg = d1.Angle(d2) * (180.0 / 3.14159265358979323846);
-                double acute = (deg > 90.0) ? (180.0 - deg) : deg;
-                double obtuse = 180.0 - acute;
+            bool isPlane1 = false, isPlane2 = false;
+            if (TryExtractDirectionAndAnchor(g_app.measurePick1, d1, a1, isPlane1) &&
+                TryExtractDirectionAndAnchor(g_app.measurePick2, d2, a2, isPlane2)) {
+                const double rawDeg = d1.Angle(d2) * (180.0 / 3.14159265358979323846);
+                double acute = 0.0;
+                if (isPlane1 == isPlane2) {
+                    // Plane-to-Plane OR Line/Axis-to-Line/Axis (works for both adjacent & non-adjacent!)
+                    acute = (rawDeg > 90.0) ? (180.0 - rawDeg) : rawDeg;
+                } else {
+                    // Plane-to-Line or Plane-to-Axis: complementary angle to the plane normal
+                    acute = std::fabs(90.0 - rawDeg);
+                }
+                const double obtuse = 180.0 - acute;
+
+                if (a1.Distance(a2) > 1e-3) {
+                    auto conn = CreateMeasureLineSegment(a1, a2, dimCol, 2.0f, Aspect_TOL_DASH, true);
+                    if (!conn.IsNull()) {
+                        g_app.context->Display(conn, AIS_WireFrame, -1, Standard_False);
+                        g_app.measureAnnotAis.push_back(conn);
+                    }
+                }
                 gp_Pnt mid((a1.X() + a2.X()) * 0.5, (a1.Y() + a2.Y()) * 0.5, (a1.Z() + a2.Z()) * 0.5);
-                auto lbl = CreateMeasureTextLabel(mid, FormatMmAscii(acute) + " deg", pillBg, 14.0);
+                auto lbl = CreateMeasureTextLabel(mid, FormatMmAscii(acute) + " deg", pillBg, 16.0);
                 g_app.context->Display(lbl, 0, -1, Standard_False);
                 g_app.measureAnnotAis.push_back(lbl);
 
-                g_app.measureResultPrimary = L"夾角 ∠ = " + FormatMm(acute) + L"°";
-                g_app.measureResultDetail = L"補角 = " + FormatMm(obtuse) + L"°";
+                if (acute < 0.005) {
+                    g_app.measureResultPrimary = L"夾角 ∠ = 0.00°（兩參考互相平行）";
+                    g_app.measureResultDetail = L"補角 = 180.00°｜可繼續按住 Ctrl 點選其他面";
+                } else {
+                    g_app.measureResultPrimary = L"夾角 ∠ = " + FormatMm(acute) + L"°";
+                    g_app.measureResultDetail = L"補角 = " + FormatMm(obtuse) + L"°｜按住 Ctrl 可繼續量測其他面";
+                }
                 g_app.measureCopyText = FormatMm(acute) + L"°";
             } else {
-                g_app.measureResultPrimary = L"所選曲面非平面／圓柱，無法計算固定夾角";
-                g_app.measureResultDetail = L"請點選兩個平面、圓柱軸面或直線邊";
+                g_app.measureResultPrimary = L"所選曲面為自由曲面，無固定夾角";
+                g_app.measureResultDetail = L"請改選兩個平面、圓柱軸面或直線邊（不須相鄰）";
             }
         }
     });
@@ -3998,8 +4113,7 @@ static void HandleMeasureViewportHover(int x, int y) {
         g_app.measureHoverShape = hit;
         g_app.measureHoverAis = CreateMeasureEntityHighlight(hit, true);
         if (!g_app.measureHoverAis.IsNull()) {
-            const int mode = (hit.ShapeType() == TopAbs_EDGE) ? AIS_WireFrame : AIS_Shaded;
-            g_app.context->Display(g_app.measureHoverAis, mode, -1, Standard_False);
+            g_app.context->Display(g_app.measureHoverAis, GetMeasureDisplayMode(hit), -1, Standard_False);
         }
         if (!g_app.view.IsNull()) {
             g_app.view->Redraw();
@@ -4016,31 +4130,55 @@ static void HandleMeasureViewportClick(int x, int y) {
     }
 
     const bool twoPickTool = (g_app.measureTool == MeasureTool::Distance || g_app.measureTool == MeasureTool::Angle);
+    const bool ctrlDown = (GetKeyState(VK_CONTROL) < 0);
 
     SafeInvoke([&]() {
         ClearMeasureHoverVisual(false);
-        if (!twoPickTool || g_app.measurePick1.IsNull() || !g_app.measurePick2.IsNull()) {
-            // Start a fresh measurement
+        g_app.measureCardCopiedFlash = false;
+
+        if (!twoPickTool) {
+            // 1-entity tools (Radius / Length): single click immediately measures
             RemoveAisVector(g_app.measurePickAis);
             RemoveAisVector(g_app.measureAnnotAis);
             g_app.measurePick1 = hit;
             g_app.measurePick2.Nullify();
-        } else {
-            // Second pick completes the Distance / Angle measurement
-            g_app.measurePick2 = hit;
-        }
 
-        auto hl = CreateMeasureEntityHighlight(hit, false);
-        if (!hl.IsNull()) {
-            const int mode = (hit.ShapeType() == TopAbs_EDGE) ? AIS_WireFrame : AIS_Shaded;
-            g_app.context->Display(hl, mode, -1, Standard_False);
-            g_app.measurePickAis.push_back(hl);
-        }
-
-        if (!twoPickTool || !g_app.measurePick2.IsNull()) {
+            auto hl = CreateMeasureEntityHighlight(hit, false);
+            if (!hl.IsNull()) {
+                g_app.context->Display(hl, GetMeasureDisplayMode(hit), -1, Standard_False);
+                g_app.measurePickAis.push_back(hl);
+            }
             ExecuteActiveMeasurement();
-        } else {
+        } else if (!ctrlDown || g_app.measurePick1.IsNull()) {
+            // Creo workflow: Left-click WITHOUT Ctrl always selects/replaces Entity #1!
+            RemoveAisVector(g_app.measurePickAis);
+            RemoveAisVector(g_app.measureAnnotAis);
+            g_app.measurePick1 = hit;
+            g_app.measurePick2.Nullify();
+
+            auto hl1 = CreateMeasureEntityHighlight(g_app.measurePick1, false);
+            if (!hl1.IsNull()) {
+                g_app.context->Display(hl1, GetMeasureDisplayMode(g_app.measurePick1), -1, Standard_False);
+                g_app.measurePickAis.push_back(hl1);
+            }
             SetMeasureDefaultPrompt();
+        } else {
+            // Creo workflow: Hold Ctrl + Left-click selects/updates Entity #2 and measures immediately!
+            g_app.measurePick2 = hit;
+            RemoveAisVector(g_app.measurePickAis);
+            RemoveAisVector(g_app.measureAnnotAis);
+
+            auto hl1 = CreateMeasureEntityHighlight(g_app.measurePick1, false);
+            if (!hl1.IsNull()) {
+                g_app.context->Display(hl1, GetMeasureDisplayMode(g_app.measurePick1), -1, Standard_False);
+                g_app.measurePickAis.push_back(hl1);
+            }
+            auto hl2 = CreateMeasureEntityHighlight(g_app.measurePick2, false);
+            if (!hl2.IsNull()) {
+                g_app.context->Display(hl2, GetMeasureDisplayMode(g_app.measurePick2), -1, Standard_False);
+                g_app.measurePickAis.push_back(hl2);
+            }
+            ExecuteActiveMeasurement();
         }
 
         if (!g_app.view.IsNull()) {
@@ -4062,6 +4200,11 @@ static void ToggleMeasureBBox() {
     if (!g_app.measureMode) return;
     g_app.measureShowBBox = !g_app.measureShowBBox;
     RebuildMeasureBBoxVisual();
+    const bool twoPick = (g_app.measureTool == MeasureTool::Distance || g_app.measureTool == MeasureTool::Angle);
+    if (g_app.measurePick1.IsNull() || (twoPick && g_app.measurePick2.IsNull())) {
+        SetMeasureDefaultPrompt();
+    }
+    LayoutMainChildWindows();
     if (!g_app.view.IsNull()) {
         g_app.view->Redraw();
     }
@@ -4171,7 +4314,7 @@ static void EnterMeasureMode(const std::vector<int>& partIds) {
 
     g_app.measureMode = true;
     g_app.measureTool = MeasureTool::Distance;
-    g_app.measureShowBBox = true;
+    g_app.measureShowBBox = false;
     g_app.measureCardCopiedFlash = false;
 
     // Isolate target part(s) and switch to crisp live 3D hardware OpenGL for direct Vertex/Edge/Face picking
@@ -8285,14 +8428,14 @@ static void ComputeMeasureBarLayout(int w, int h) {
     float x = Sf(12.0f);
 
     M.badgeTitle  = {x, by, Sf(82.0f), bh}; x += M.badgeTitle.w + Sf(10.0f);
-    M.btnDistance = {x, by, Sf(68.0f), bh}; x += M.btnDistance.w + gap;
-    M.btnRadius   = {x, by, Sf(76.0f), bh}; x += M.btnRadius.w + gap;
-    M.btnLength   = {x, by, Sf(68.0f), bh}; x += M.btnLength.w + gap;
-    M.btnAngle    = {x, by, Sf(68.0f), bh}; x += M.btnAngle.w + Sf(12.0f);
-    M.btnBBox     = {x, by, Sf(130.0f), bh}; x += M.btnBBox.w + Sf(10.0f);
+    M.btnDistance = {x, by, Sf(64.0f), bh}; x += M.btnDistance.w + gap;
+    M.btnRadius   = {x, by, Sf(78.0f), bh}; x += M.btnRadius.w + gap;
+    M.btnLength   = {x, by, Sf(64.0f), bh}; x += M.btnLength.w + gap;
+    M.btnAngle    = {x, by, Sf(64.0f), bh}; x += M.btnAngle.w + Sf(14.0f);
+    M.btnBBox     = {x, by, Sf(96.0f), bh}; x += M.btnBBox.w + Sf(10.0f);
     M.btnClear    = {x, by, Sf(56.0f), bh};
 
-    const float exitW = Sf(118.0f);
+    const float exitW = Sf(114.0f);
     M.btnExit = {static_cast<float>(w) - Sf(12.0f) - exitW, by, exitW, bh};
 }
 
@@ -8346,6 +8489,7 @@ static void PaintMeasureBar(HWND hwnd, HDC hdc) {
         Gdiplus::StringFormat sfC;
         sfC.SetAlignment(Gdiplus::StringAlignmentCenter);
         sfC.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        sfC.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
         Gdiplus::SolidBrush whiteBr(kColWhite);
         g.DrawString(L"尺寸模式", -1, &fBadge,
                      Gdiplus::RectF(M.badgeTitle.x + Sf(20.0f), M.badgeTitle.y, M.badgeTitle.w - Sf(24.0f), M.badgeTitle.h),
@@ -8365,10 +8509,10 @@ static void PaintMeasureBar(HWND hwnd, HDC hdc) {
         drawToolPill(M.btnLength,   MeasureBarBtnId::ToolLength,   g_app.measureTool == MeasureTool::Length,   L"長度");
         drawToolPill(M.btnAngle,    MeasureBarBtnId::ToolAngle,    g_app.measureTool == MeasureTool::Angle,    L"角度");
 
-        // Divider + Bounding Box (Max Envelope LxWxH) toggle pill
+        // Divider + Bounding Envelope (外包尺寸) toggle pill
         Gdiplus::Pen divPen(kColDivider, 1.0f);
         if (M.btnBBox.x + M.btnBBox.w < rightLimit) {
-            float sepX = M.btnAngle.x + M.btnAngle.w + Sf(6.0f);
+            float sepX = M.btnAngle.x + M.btnAngle.w + Sf(7.0f);
             g.DrawLine(&divPen, sepX, Sf(9.0f), sepX, static_cast<float>(h) - Sf(9.0f));
 
             const bool on = g_app.measureShowBBox;
@@ -8380,10 +8524,10 @@ static void PaintMeasureBar(HWND hwnd, HDC hdc) {
             if (!on) DrawRoundRectBorder(g, M.btnBBox, M.btnBBox.h * 0.5f, bd, Sf(1.2f));
             const float dotD = Sf(6.5f);
             Gdiplus::SolidBrush dotBr(on ? kColWhite : kColToggleOff);
-            g.FillEllipse(&dotBr, M.btnBBox.x + Sf(10.0f), M.btnBBox.y + (M.btnBBox.h - dotD) * 0.5f, dotD, dotD);
+            g.FillEllipse(&dotBr, M.btnBBox.x + Sf(11.0f), M.btnBBox.y + (M.btnBBox.h - dotD) * 0.5f, dotD, dotD);
             Gdiplus::SolidBrush txBr(tc);
-            g.DrawString(L"外觀立方體 L×W×H", -1, &fBtn,
-                         Gdiplus::RectF(M.btnBBox.x + Sf(17.0f), M.btnBBox.y, M.btnBBox.w - Sf(22.0f), M.btnBBox.h),
+            g.DrawString(L"外包尺寸", -1, &fBtn,
+                         Gdiplus::RectF(M.btnBBox.x + Sf(20.0f), M.btnBBox.y, M.btnBBox.w - Sf(26.0f), M.btnBBox.h),
                          &sfC, &txBr);
         }
 
@@ -8513,7 +8657,9 @@ static void PaintMeasureCard(HWND hwnd, HDC hdc) {
         sfL.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
 
         const UiRect copyRc = GetMeasureCardCopyRect(w, h);
-        const float textW = copyRc.x - Sf(26.0f);
+        const float textW = g_app.measureCopyText.empty()
+                                ? (static_cast<float>(w) - Sf(30.0f))
+                                : (copyRc.x - Sf(26.0f));
 
         Gdiplus::SolidBrush mainBr(kColOrangeText);
         g.DrawString(g_app.measureResultPrimary.c_str(), -1, &fMain,
@@ -8525,21 +8671,19 @@ static void PaintMeasureCard(HWND hwnd, HDC hdc) {
                      Gdiplus::RectF(Sf(19.0f), Sf(29.0f), static_cast<float>(w) - Sf(30.0f), Sf(18.0f)),
                      &sfL, &subBr);
 
-        // Max Outer Bounding Box Envelope bar (L x W x H mm)
-        UiRect envRc = {Sf(19.0f), Sf(50.0f), static_cast<float>(w) - Sf(30.0f), Sf(22.0f)};
-        FillRoundRect(g, envRc, Sf(6.0f), kColFooterBg);
-        std::wostringstream envText;
-        if (g_app.measureHasBBox) {
-            envText << L"最大外觀 (L×W×H)：X " << FormatMm(g_app.measureBBoxDX)
+        // Outer Bounding Envelope bar (L x W x H mm): shown ONLY when user enables 外包尺寸!
+        if (g_app.measureShowBBox && g_app.measureHasBBox) {
+            UiRect envRc = {Sf(19.0f), Sf(51.0f), static_cast<float>(w) - Sf(30.0f), Sf(22.0f)};
+            FillRoundRect(g, envRc, Sf(6.0f), kColFooterBg);
+            std::wostringstream envText;
+            envText << L"外包尺寸 (L×W×H)：X " << FormatMm(g_app.measureBBoxDX)
                     << L"  ×  Y " << FormatMm(g_app.measureBBoxDY)
                     << L"  ×  Z " << FormatMm(g_app.measureBBoxDZ) << L" mm";
-        } else {
-            envText << L"零件：" << g_app.measurePartTitle;
+            Gdiplus::SolidBrush darkBr(kColDark);
+            g.DrawString(envText.str().c_str(), -1, &fSub,
+                         Gdiplus::RectF(envRc.x + Sf(8.0f), envRc.y, envRc.w - Sf(16.0f), envRc.h),
+                         &sfL, &darkBr);
         }
-        Gdiplus::SolidBrush darkBr(kColDark);
-        g.DrawString(envText.str().c_str(), -1, &fSub,
-                     Gdiplus::RectF(envRc.x + Sf(8.0f), envRc.y, envRc.w - Sf(16.0f), envRc.h),
-                     &sfL, &darkBr);
 
         // Copy measurement value button
         if (!g_app.measureCopyText.empty()) {
@@ -8705,11 +8849,12 @@ static void LayoutMainChildWindows() {
         }
     }
     if (g_app.hwndMeasureCard) {
-        const int mcW = std::min(Si(460.0f), std::max(Si(280.0f), viewW - Si(24.0f)));
-        const int mcH = Si(80.0f);
+        const bool showEnvRow = (g_app.measureShowBBox && g_app.measureHasBBox);
+        const int mcW = std::min(Si(470.0f), std::max(Si(280.0f), viewW - Si(24.0f)));
+        const int mcH = showEnvRow ? Si(82.0f) : Si(56.0f);
         if (g_app.measureMode && viewW >= Si(300.0f) && viewH >= mcH + Si(72.0f)) {
             MoveWindow(g_app.hwndMeasureCard, leftW + Si(12.0f), viewTop + viewH - mcH - Si(12.0f), mcW, mcH, TRUE);
-            const int rPx = Si(28.0f);
+            const int rPx = Si(26.0f);
             HRGN rgn = CreateRoundRectRgn(0, 0, mcW + 1, mcH + 1, rPx, rPx);
             SetWindowRgn(g_app.hwndMeasureCard, rgn, TRUE);
             SetWindowPos(g_app.hwndMeasureCard, HWND_TOP, 0, 0, 0, 0,
@@ -9317,7 +9462,7 @@ static void HandleViewportPartRightClick(int x, int y) {
         constexpr UINT CMD_M_EXIT  = 203;
         std::vector<ThemedMenuItem> items = {
             {CMD_M_CLEAR, L"清除目前量測標註", ThemedMenuIcon::ClearSel, false},
-            {CMD_M_BBOX,  g_app.measureShowBBox ? L"隱藏外觀立方體 (L×W×H)" : L"顯示外觀立方體 (L×W×H)",
+            {CMD_M_BBOX,  g_app.measureShowBBox ? L"隱藏外包尺寸 (L×W×H)" : L"顯示外包尺寸 (L×W×H)",
              ThemedMenuIcon::Measure, false},
             {0, L"", ThemedMenuIcon::None, false},
             {CMD_M_EXIT,  L"退出尺寸量測模式 (Esc)", ThemedMenuIcon::ShowAll, true}
