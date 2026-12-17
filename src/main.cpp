@@ -45,22 +45,34 @@ using std::min;
 #include <AIS_ColoredShape.hxx>
 #include <AIS_InteractiveContext.hxx>
 #include <AIS_Shape.hxx>
+#include <AIS_TextLabel.hxx>
 #include <Aspect_DisplayConnection.hxx>
 #include <Aspect_GradientFillMethod.hxx>
 #include <Aspect_PolygonOffsetMode.hxx>
+#include <Aspect_TypeOfDisplayText.hxx>
+#include <BRepAdaptor_Curve.hxx>
+#include <BRepAdaptor_Surface.hxx>
 #include <BRepAlgoAPI_Cut.hxx>
 #include <BRepAlgoAPI_Fuse.hxx>
 #include <BRepBndLib.hxx>
+#include <BRepBuilderAPI_MakeEdge.hxx>
 #include <BRepBuilderAPI_MakeFace.hxx>
 #include <BRepBuilderAPI_MakePolygon.hxx>
+#include <BRepExtrema_DistShapeShape.hxx>
 #include <BRepFilletAPI_MakeFillet.hxx>
+#include <BRepGProp.hxx>
 #include <BRepMesh_IncrementalMesh.hxx>
 #include <BRepPrimAPI_MakeBox.hxx>
 #include <BRepPrimAPI_MakeCylinder.hxx>
 #include <BRepPrimAPI_MakePrism.hxx>
+#include <BRepPrimAPI_MakeSphere.hxx>
 #include <BRep_Builder.hxx>
+#include <BRep_Tool.hxx>
 #include <Bnd_Box.hxx>
+#include <GProp_GProps.hxx>
+#include <GeomAbs_CurveType.hxx>
 #include <GeomAbs_Shape.hxx>
+#include <GeomAbs_SurfaceType.hxx>
 #include <Graphic3d_AspectFillArea3d.hxx>
 #include <Graphic3d_BufferType.hxx>
 #include <Graphic3d_Camera.hxx>
@@ -90,6 +102,7 @@ using std::min;
 #include <SelectMgr_EntityOwner.hxx>
 #include <SelectMgr_SelectableObject.hxx>
 #include <SelectMgr_ViewerSelector.hxx>
+#include <StdSelect_BRepOwner.hxx>
 #include <StdSelect_ViewerSelector3d.hxx>
 #include <Standard_Failure.hxx>
 #include <StepBasic_Product.hxx>
@@ -114,7 +127,9 @@ using std::min;
 #include <TopoDS.hxx>
 #include <TopoDS_Compound.hxx>
 #include <TopoDS_Edge.hxx>
+#include <TopoDS_Face.hxx>
 #include <TopoDS_Iterator.hxx>
+#include <TopoDS_Vertex.hxx>
 #include <TransferBRep.hxx>
 #include <Transfer_TransientProcess.hxx>
 #include <V3d_AmbientLight.hxx>
@@ -130,11 +145,17 @@ using std::min;
 #include <XCAFDoc_ShapeTool.hxx>
 #include <XSControl_TransferReader.hxx>
 #include <XSControl_WorkSession.hxx>
-#include <unordered_map>
 #include <gp_Ax1.hxx>
 #include <gp_Ax2.hxx>
+#include <gp_Circ.hxx>
+#include <gp_Cone.hxx>
+#include <gp_Cylinder.hxx>
 #include <gp_Dir.hxx>
+#include <gp_Lin.hxx>
+#include <gp_Pln.hxx>
 #include <gp_Pnt.hxx>
+#include <gp_Sphere.hxx>
+#include <gp_Torus.hxx>
 #include <gp_Trsf.hxx>
 #include <gp_Vec.hxx>
 
@@ -278,11 +299,73 @@ enum class NavMode {
     Zoom
 };
 
+enum class MeasureTool {
+    Distance = 0, // Point / Edge / Face to Point / Edge / Face minimum distance (mm) + ΔX/ΔY/ΔZ
+    Radius,       // Circular / Cylindrical / Spherical / Fillet Edge or Face radius R & diameter Ø (mm)
+    Length,       // Any Edge arc/curve length (mm)
+    Angle         // Angle between 2 Faces or straight Edges (deg)
+};
+
+enum class QuickBarBtnId {
+    None = 0,
+    Hide,
+    Isolate,
+    Measure
+};
+
+enum class MeasureBarBtnId {
+    None = 0,
+    ToolDistance,
+    ToolRadius,
+    ToolLength,
+    ToolAngle,
+    ToggleBBox,
+    ClearMeasure,
+    ExitMeasure
+};
+
+enum class ThemedMenuIcon {
+    None = 0,
+    Locate,
+    Hide,
+    Isolate,
+    Measure,
+    ShowAll,
+    ClearSel,
+    CopyImg,
+    CopyPng,
+    CopyLine
+};
+
+struct ThemedMenuItem {
+    UINT id = 0;               // 0 = separator
+    std::wstring label;
+    ThemedMenuIcon icon = ThemedMenuIcon::None;
+    bool accent = false;       // subtle warm highlight accent
+};
+
 struct UiRect {
     float x = 0, y = 0, w = 0, h = 0;
     bool Contains(float px, float py) const {
         return px >= x && px <= x + w && py >= y && py <= y + h;
     }
+};
+
+struct QuickBarLayout {
+    UiRect btnHide;
+    UiRect btnIsolate;
+    UiRect btnMeasure;
+};
+
+struct MeasureBarLayout {
+    UiRect badgeTitle;
+    UiRect btnDistance;
+    UiRect btnRadius;
+    UiRect btnLength;
+    UiRect btnAngle;
+    UiRect btnBBox;
+    UiRect btnClear;
+    UiRect btnExit;
 };
 
 struct PanelLayout {
@@ -402,10 +485,13 @@ struct AppState {
     HWND hwndMain = nullptr;
     HWND hwndPanel = nullptr;
     HWND hwndTopBar = nullptr;
+    HWND hwndMeasureBar = nullptr;
     HWND hwndPartsPanel = nullptr;
     HWND hwndViewGL = nullptr;
     HWND hwndViewComp = nullptr;
     HWND hwndBgBar = nullptr;
+    HWND hwndQuickBar = nullptr;
+    HWND hwndMeasureCard = nullptr;
 
     ULONG_PTR gdiplusToken = 0;
     Gdiplus::Bitmap* catSprite = nullptr;
@@ -414,11 +500,57 @@ struct AppState {
     float dpiScale = 1.0f;
     int panelWidth = 328;
     int topBarHeight = 46;
+    int measureBarHeight = 42;
     int partsPanelWidth = 292;
 
     // Floating top-left viewport background color switcher state
     int bgBarHoverIdx = -1;
     bool bgBarTracking = false;
+
+    // Floating near-part quick-action mini-toolbar state (Hide / Isolate / Measure)
+    bool quickBarVisible = false;
+    int quickBarAnchorX = 0;
+    int quickBarAnchorY = 0;
+    QuickBarLayout quickLayout;
+    QuickBarBtnId quickHover = QuickBarBtnId::None;
+    bool quickTracking = false;
+
+    // Creo-style 3D Measure Mode state
+    bool measureMode = false;
+    MeasureTool measureTool = MeasureTool::Distance;
+    bool measureShowBBox = true;
+    std::vector<int> measureTargetParts;
+    std::wstring measurePartTitle;
+    std::vector<uint8_t> measureSavedVis;
+    bool measureSavedLineArtMode = true;
+    bool measureSavedHasCamera = false;
+    gp_Pnt measureSavedEye = gp_Pnt(0.0, 0.0, 100.0);
+    gp_Pnt measureSavedCenter = gp_Pnt(0.0, 0.0, 0.0);
+    gp_Dir measureSavedUp = gp_Dir(0.0, 1.0, 0.0);
+    double measureSavedScale = 100.0;
+    MeasureBarLayout measureLayout;
+    MeasureBarBtnId measureHover = MeasureBarBtnId::None;
+    bool measureTracking = false;
+
+    // Active measurement picked entities, bounding box metrics, and 3D AIS annotations
+    TopoDS_Shape measurePick1;
+    TopoDS_Shape measurePick2;
+    TopoDS_Shape measureHoverShape;
+    ULONGLONG measureLastHoverTick = 0;
+    bool measureHasBBox = false;
+    double measureBBoxDX = 0.0;
+    double measureBBoxDY = 0.0;
+    double measureBBoxDZ = 0.0;
+    std::wstring measureResultPrimary;
+    std::wstring measureResultDetail;
+    std::wstring measureCopyText;
+    bool measureCardHoverCopy = false;
+    bool measureCardTracking = false;
+    bool measureCardCopiedFlash = false;
+    std::vector<Handle(AIS_InteractiveObject)> measurePickAis;
+    Handle(AIS_Shape) measureHoverAis;
+    std::vector<Handle(AIS_InteractiveObject)> measureAnnotAis;
+    std::vector<Handle(AIS_InteractiveObject)> measureBBoxAis;
 
     // Left sidebar UI state + inline numeric px editor
     PanelLayout layout;
@@ -2400,6 +2532,10 @@ static void RecompositeFromCache(const std::wstring& doneLabel = L"") {
             SetWindowPos(g_app.hwndBgBar, HWND_TOP, 0, 0, 0, 0,
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
+        if (g_app.hwndQuickBar && IsWindowVisible(g_app.hwndQuickBar)) {
+            SetWindowPos(g_app.hwndQuickBar, HWND_TOP, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
         InvalidateRect(g_app.hwndViewComp, nullptr, FALSE);
         UpdateWindow(g_app.hwndViewComp);
     }
@@ -3064,8 +3200,15 @@ static void RestoreHistorySnapshot(const AppSnapshot& target, const std::wstring
     g_app.restoringHistory = false;
 }
 
+static void HideQuickBar();
+static void ExitMeasureMode(bool restoreScene = true);
+
 static void UndoHistory() {
     if (g_app.isLoading.load()) return;
+    HideQuickBar();
+    if (g_app.measureMode) {
+        ExitMeasureMode(true);
+    }
     if (!CanUndo()) {
         SetStatusBadge(false, L"已經是最初步驟", true);
         return;
@@ -3079,6 +3222,10 @@ static void UndoHistory() {
 
 static void RedoHistory() {
     if (g_app.isLoading.load()) return;
+    HideQuickBar();
+    if (g_app.measureMode) {
+        ExitMeasureMode(true);
+    }
     if (!CanRedo()) {
         SetStatusBadge(false, L"已經是最新步驟", true);
         return;
@@ -3091,6 +3238,15 @@ static void RedoHistory() {
 }
 
 static void SetLineArtMode(bool enableLineArt, bool recordHistory = true) {
+    HideQuickBar();
+    if (g_app.measureMode) {
+        g_app.measureSavedLineArtMode = enableLineArt;
+        ExitMeasureMode(true);
+        if (recordHistory) {
+            PushHistorySnapshot(enableLineArt ? L"切換線稿模式" : L"切換純瀏覽模式");
+        }
+        return;
+    }
     if (g_app.lineArtMode == enableLineArt) return;
     g_app.lineArtMode = enableLineArt;
     RepaintPanelNow();
@@ -3121,6 +3277,932 @@ static void SetViewportBgPreset(ViewportBgPreset preset, bool recordHistory = tr
     if (recordHistory) {
         PushHistorySnapshot(std::wstring(L"切換背景：") + sp.label);
     }
+}
+
+// -----------------------------------------------------------------------------
+// Creo-Style 3D Measurement Engine (Vertex / Edge / Face + Max Envelope LxWxH)
+// -----------------------------------------------------------------------------
+
+static void LayoutMainChildWindows();
+static void HideQuickBar();
+
+static void RepaintMeasureBarNow() {
+    if (g_app.hwndMeasureBar && IsWindowVisible(g_app.hwndMeasureBar)) {
+        InvalidateRect(g_app.hwndMeasureBar, nullptr, FALSE);
+        UpdateWindow(g_app.hwndMeasureBar);
+    }
+}
+
+static void RepaintMeasureCardNow() {
+    if (g_app.hwndMeasureCard && IsWindowVisible(g_app.hwndMeasureCard)) {
+        InvalidateRect(g_app.hwndMeasureCard, nullptr, FALSE);
+        UpdateWindow(g_app.hwndMeasureCard);
+    }
+}
+
+static bool CopyTextToClipboard(HWND owner, const std::wstring& txt) {
+    if (txt.empty()) return false;
+    if (!OpenClipboard(owner)) return false;
+    EmptyClipboard();
+    const size_t bytes = (txt.size() + 1) * sizeof(wchar_t);
+    HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (!hMem) {
+        CloseClipboard();
+        return false;
+    }
+    void* dst = GlobalLock(hMem);
+    if (dst) {
+        memcpy(dst, txt.c_str(), bytes);
+        GlobalUnlock(hMem);
+        SetClipboardData(CF_UNICODETEXT, hMem);
+    } else {
+        GlobalFree(hMem);
+    }
+    CloseClipboard();
+    return true;
+}
+
+static std::wstring FormatMm(double v, int prec = 2) {
+    std::wostringstream oss;
+    oss << std::fixed << std::setprecision(prec) << v;
+    return oss.str();
+}
+
+static std::string FormatMmAscii(double v, int prec = 2) {
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(prec) << v;
+    return oss.str();
+}
+
+static void RemoveAisVector(std::vector<Handle(AIS_InteractiveObject)>& objs) {
+    if (!g_app.context.IsNull()) {
+        for (auto& o : objs) {
+            if (!o.IsNull()) {
+                g_app.context->Remove(o, Standard_False);
+            }
+        }
+    }
+    objs.clear();
+}
+
+static void ClearMeasureHoverVisual(bool redraw = false) {
+    g_app.measureHoverShape.Nullify();
+    if (!g_app.measureHoverAis.IsNull()) {
+        if (!g_app.context.IsNull()) {
+            g_app.context->Remove(g_app.measureHoverAis, Standard_False);
+        }
+        g_app.measureHoverAis.Nullify();
+        if (redraw && !g_app.view.IsNull()) {
+            g_app.view->Redraw();
+        }
+    }
+}
+
+static double GetMeasurePartDiag() {
+    double d = std::sqrt(g_app.measureBBoxDX * g_app.measureBBoxDX +
+                         g_app.measureBBoxDY * g_app.measureBBoxDY +
+                         g_app.measureBBoxDZ * g_app.measureBBoxDZ);
+    return (d > 1e-3) ? d : 100.0;
+}
+
+static Handle(AIS_TextLabel) CreateMeasureTextLabel(
+    const gp_Pnt& pos,
+    const std::string& text,
+    const Quantity_Color& bgCol = Quantity_Color(0.11, 0.10, 0.09, Quantity_TOC_sRGB),
+    double heightPx = 13.0)
+{
+    Handle(AIS_TextLabel) lbl = new AIS_TextLabel();
+    lbl->SetText(TCollection_ExtendedString(text.c_str()));
+    lbl->SetPosition(pos);
+    lbl->SetHeight(heightPx);
+    lbl->SetColor(Quantity_Color(1.0, 1.0, 1.0, Quantity_TOC_sRGB));
+    lbl->SetDisplayType(Aspect_TODT_SUBTITLE);
+    lbl->SetColorSubTitle(bgCol);
+    lbl->SetZLayer(Graphic3d_ZLayerId_Topmost);
+    return lbl;
+}
+
+static Handle(AIS_Shape) CreateMeasurePointSphere(
+    const gp_Pnt& p,
+    double radius,
+    const Quantity_Color& col)
+{
+    TopoDS_Shape sp = BRepPrimAPI_MakeSphere(p, std::max(0.1, radius)).Shape();
+    BRepMesh_IncrementalMesh mesher(sp, std::max(0.05, radius * 0.15), Standard_False, 0.4, Standard_True);
+    mesher.Perform();
+    Handle(AIS_Shape) ais = new AIS_Shape(sp);
+    Handle(Prs3d_Drawer) d = ais->Attributes();
+    d->SetAutoTriangulation(Standard_False);
+    d->SetFaceBoundaryDraw(Standard_False);
+    d->SetupOwnShadingAspect();
+    if (!d->ShadingAspect().IsNull() && !d->ShadingAspect()->Aspect().IsNull()) {
+        ConfigureAspectSurface(d->ShadingAspect()->Aspect(), col, false);
+    }
+    ais->SetZLayer(Graphic3d_ZLayerId_Topmost);
+    return ais;
+}
+
+static Handle(AIS_Shape) CreateMeasureLineSegment(
+    const gp_Pnt& p1,
+    const gp_Pnt& p2,
+    const Quantity_Color& col,
+    float widthPx,
+    Aspect_TypeOfLine lineStyle = Aspect_TOL_SOLID,
+    bool topmost = true)
+{
+    if (p1.Distance(p2) < 1e-5) return Handle(AIS_Shape)();
+    TopoDS_Edge edge = BRepBuilderAPI_MakeEdge(p1, p2).Edge();
+    Handle(AIS_Shape) ais = new AIS_Shape(edge);
+    Handle(Prs3d_Drawer) d = ais->Attributes();
+    d->SetWireAspect(new Prs3d_LineAspect(col, lineStyle, widthPx));
+    d->SetFreeBoundaryAspect(new Prs3d_LineAspect(col, lineStyle, widthPx));
+    d->SetUnFreeBoundaryAspect(new Prs3d_LineAspect(col, lineStyle, widthPx));
+    if (topmost) {
+        ais->SetZLayer(Graphic3d_ZLayerId_Topmost);
+    }
+    return ais;
+}
+
+static Handle(AIS_Shape) CreateMeasureEntityHighlight(const TopoDS_Shape& s, bool isHover) {
+    if (s.IsNull()) return Handle(AIS_Shape)();
+    const Quantity_Color col = isHover
+                                   ? Quantity_Color(1.0, 0.68, 0.18, Quantity_TOC_sRGB)  // Warm amber hover
+                                   : Quantity_Color(0.95, 0.36, 0.10, Quantity_TOC_sRGB); // Vivid brand orange picked
+    if (s.ShapeType() == TopAbs_VERTEX) {
+        gp_Pnt pt = BRep_Tool::Pnt(TopoDS::Vertex(s));
+        double rad = std::clamp(GetMeasurePartDiag() * (isHover ? 0.011 : 0.014), 0.35, 16.0);
+        return CreateMeasurePointSphere(pt, rad, col);
+    }
+    if (s.ShapeType() == TopAbs_EDGE) {
+        Handle(AIS_Shape) ais = new AIS_Shape(s);
+        Handle(Prs3d_Drawer) d = ais->Attributes();
+        const float w = isHover ? 3.2f : 4.2f;
+        d->SetWireAspect(new Prs3d_LineAspect(col, Aspect_TOL_SOLID, w));
+        d->SetFreeBoundaryAspect(new Prs3d_LineAspect(col, Aspect_TOL_SOLID, w));
+        d->SetUnFreeBoundaryAspect(new Prs3d_LineAspect(col, Aspect_TOL_SOLID, w));
+        ais->SetZLayer(Graphic3d_ZLayerId_Topmost);
+        return ais;
+    }
+    if (s.ShapeType() == TopAbs_FACE) {
+        Handle(AIS_Shape) ais = new AIS_Shape(s);
+        Handle(Prs3d_Drawer) d = ais->Attributes();
+        d->SetAutoTriangulation(Standard_False);
+        d->SetFaceBoundaryDraw(Standard_False);
+        d->SetupOwnShadingAspect();
+        if (!d->ShadingAspect().IsNull() && !d->ShadingAspect()->Aspect().IsNull()) {
+            auto asp = d->ShadingAspect()->Aspect();
+            asp->SetShadingModel(Graphic3d_TypeOfShadingModel_Unlit);
+            asp->SetFaceCulling(Graphic3d_TypeOfBackfacingModel_DoubleSided);
+            asp->SetPolygonOffsets(Aspect_POM_Fill, -1.8f, -3.5f);
+            asp->SetDistinguishOff();
+            asp->SetInteriorColor(col);
+            asp->SetBackInteriorColor(col);
+            Graphic3d_MaterialAspect mat(Graphic3d_NameOfMaterial_Plastered);
+            mat.SetMaterialType(Graphic3d_MATERIAL_ASPECT);
+            mat.SetAmbientColor(Quantity_Color(1.0, 1.0, 1.0, Quantity_TOC_RGB));
+            mat.SetDiffuseColor(Quantity_Color(1.0, 1.0, 1.0, Quantity_TOC_RGB));
+            mat.SetTransparency(isHover ? 0.68f : 0.50f);
+            asp->SetFrontMaterial(mat);
+            asp->SetBackMaterial(mat);
+        }
+        return ais;
+    }
+    return Handle(AIS_Shape)();
+}
+
+static void RebuildMeasureBBoxVisual() {
+    RemoveAisVector(g_app.measureBBoxAis);
+    g_app.measureHasBBox = false;
+    g_app.measureBBoxDX = g_app.measureBBoxDY = g_app.measureBBoxDZ = 0.0;
+    if (!g_app.measureMode || g_app.context.IsNull() || g_app.measureTargetParts.empty()) return;
+
+    SafeInvoke([&]() {
+        BRep_Builder b;
+        TopoDS_Compound comp;
+        b.MakeCompound(comp);
+        int cnt = 0;
+        const int nParts = static_cast<int>(g_app.parts.size());
+        for (int idx : g_app.measureTargetParts) {
+            if (idx >= 0 && idx < nParts && !g_app.parts[static_cast<size_t>(idx)].shape.IsNull()) {
+                b.Add(comp, g_app.parts[static_cast<size_t>(idx)].shape);
+                ++cnt;
+            }
+        }
+        if (cnt == 0) return;
+
+        Bnd_Box bb;
+        BRepBndLib::AddOptimal(comp, bb, Standard_True, Standard_False);
+        if (bb.IsVoid()) {
+            BRepBndLib::Add(comp, bb);
+        }
+        if (bb.IsVoid()) return;
+
+        double x1, y1, z1, x2, y2, z2;
+        bb.Get(x1, y1, z1, x2, y2, z2);
+        g_app.measureHasBBox = true;
+        g_app.measureBBoxDX = std::max(0.0, x2 - x1);
+        g_app.measureBBoxDY = std::max(0.0, y2 - y1);
+        g_app.measureBBoxDZ = std::max(0.0, z2 - z1);
+
+        if (!g_app.measureShowBBox) return;
+
+        const gp_Pnt c[8] = {
+            gp_Pnt(x1, y1, z1), gp_Pnt(x2, y1, z1), gp_Pnt(x2, y2, z1), gp_Pnt(x1, y2, z1),
+            gp_Pnt(x1, y1, z2), gp_Pnt(x2, y1, z2), gp_Pnt(x2, y2, z2), gp_Pnt(x1, y2, z2)
+        };
+        const int wirePairs[9][2] = {
+            {0, 1}, {1, 2}, {2, 3}, {3, 0},
+            {5, 6}, {6, 7},
+            {0, 4}, {2, 6}, {3, 7}
+        };
+        // Dashed warm-orange cage for the 9 secondary edges
+        BRep_Builder wb;
+        TopoDS_Compound cage;
+        wb.MakeCompound(cage);
+        for (const auto& ep : wirePairs) {
+            if (c[ep[0]].Distance(c[ep[1]]) > 1e-5) {
+                wb.Add(cage, BRepBuilderAPI_MakeEdge(c[ep[0]], c[ep[1]]).Edge());
+            }
+        }
+        Handle(AIS_Shape) cageAis = new AIS_Shape(cage);
+        Quantity_Color cageCol(0.95, 0.42, 0.14, Quantity_TOC_sRGB);
+        cageAis->Attributes()->SetWireAspect(new Prs3d_LineAspect(cageCol, Aspect_TOL_DASH, 1.5f));
+        cageAis->Attributes()->SetFreeBoundaryAspect(new Prs3d_LineAspect(cageCol, Aspect_TOL_DASH, 1.5f));
+        g_app.context->Display(cageAis, AIS_WireFrame, -1, Standard_False);
+        g_app.measureBBoxAis.push_back(cageAis);
+
+        // Highlight the 3 primary X / Y / Z outer dimension edges & place clean 3D mm labels!
+        const Quantity_Color colX(0.95, 0.32, 0.14, Quantity_TOC_sRGB);
+        const Quantity_Color colY(0.16, 0.68, 0.42, Quantity_TOC_sRGB);
+        const Quantity_Color colZ(0.20, 0.54, 0.92, Quantity_TOC_sRGB);
+
+        // X edge: front-bottom (4 -> 5), Y edge: front-left (4 -> 7), Z edge: right-bottom (1 -> 5)
+        auto addAxisEdgeAndLabel = [&](const gp_Pnt& a, const gp_Pnt& bPt,
+                                       const Quantity_Color& col, const std::string& tag, double val) {
+            if (a.Distance(bPt) <= 1e-5) return;
+            Handle(AIS_Shape) seg = CreateMeasureLineSegment(a, bPt, col, 2.4f, Aspect_TOL_SOLID, false);
+            if (!seg.IsNull()) {
+                g_app.context->Display(seg, AIS_WireFrame, -1, Standard_False);
+                g_app.measureBBoxAis.push_back(seg);
+            }
+            gp_Pnt mid((a.X() + bPt.X()) * 0.5, (a.Y() + bPt.Y()) * 0.5, (a.Z() + bPt.Z()) * 0.5);
+            Handle(AIS_TextLabel) lbl = CreateMeasureTextLabel(mid, tag + " " + FormatMmAscii(val) + " mm", col, 12.0);
+            g_app.context->Display(lbl, 0, -1, Standard_False);
+            g_app.measureBBoxAis.push_back(lbl);
+        };
+
+        addAxisEdgeAndLabel(c[4], c[5], colX, "X", g_app.measureBBoxDX);
+        addAxisEdgeAndLabel(c[4], c[7], colY, "Y", g_app.measureBBoxDY);
+        addAxisEdgeAndLabel(c[1], c[5], colZ, "Z", g_app.measureBBoxDZ);
+    });
+}
+
+static void SetMeasureDefaultPrompt() {
+    g_app.measureCopyText.clear();
+    switch (g_app.measureTool) {
+        case MeasureTool::Distance:
+            g_app.measureResultPrimary = g_app.measurePick1.IsNull()
+                                             ? L"請點選第 1 個「點 / 線 / 面」"
+                                             : L"已選第 1 項，請點選第 2 個「點 / 線 / 面」";
+            g_app.measureResultDetail = L"支援點對點、點對線／面、面與面之精準最小距離 (mm)";
+            break;
+        case MeasureTool::Radius:
+            g_app.measureResultPrimary = L"請點選圓弧邊線、圓孔或圓角曲面";
+            g_app.measureResultDetail = L"自動計算半徑 R 與直徑 Ø (mm)";
+            break;
+        case MeasureTool::Length:
+            g_app.measureResultPrimary = L"請點選模型上的任意邊線 (直線 / 弧線 / 曲線)";
+            g_app.measureResultDetail = L"計算實際 3D 曲線長度 (mm)";
+            break;
+        case MeasureTool::Angle:
+            g_app.measureResultPrimary = g_app.measurePick1.IsNull()
+                                             ? L"請點選第 1 個「平面 / 軸面 / 直線邊」"
+                                             : L"已選第 1 項，請點選第 2 個「平面 / 軸面 / 直線邊」";
+            g_app.measureResultDetail = L"計算兩平面或邊線間的夾角 (°)";
+            break;
+    }
+    if (g_app.measureHasBBox && g_app.measureCopyText.empty()) {
+        std::wostringstream cp;
+        cp << L"X " << FormatMm(g_app.measureBBoxDX)
+           << L" x Y " << FormatMm(g_app.measureBBoxDY)
+           << L" x Z " << FormatMm(g_app.measureBBoxDZ) << L" mm";
+        g_app.measureCopyText = cp.str();
+    }
+}
+
+static void ClearMeasureEntities(bool redraw = true) {
+    g_app.measurePick1.Nullify();
+    g_app.measurePick2.Nullify();
+    ClearMeasureHoverVisual(false);
+    RemoveAisVector(g_app.measurePickAis);
+    RemoveAisVector(g_app.measureAnnotAis);
+    SetMeasureDefaultPrompt();
+    if (redraw && !g_app.view.IsNull()) {
+        g_app.view->Redraw();
+    }
+    RepaintMeasureBarNow();
+    RepaintMeasureCardNow();
+}
+
+static void ActivateMeasureSelectionModes() {
+    if (g_app.context.IsNull()) return;
+    const int nParts = static_cast<int>(g_app.parts.size());
+    SafeInvoke([&]() {
+        for (int idx : g_app.measureTargetParts) {
+            if (idx < 0 || idx >= nParts) continue;
+            auto& p = g_app.parts[static_cast<size_t>(idx)];
+            if (p.aisShape.IsNull()) continue;
+            g_app.context->Deactivate(p.aisShape);
+            switch (g_app.measureTool) {
+                case MeasureTool::Distance:
+                    g_app.context->Activate(p.aisShape, AIS_Shape::SelectionMode(TopAbs_VERTEX), Standard_False);
+                    g_app.context->Activate(p.aisShape, AIS_Shape::SelectionMode(TopAbs_EDGE), Standard_False);
+                    g_app.context->Activate(p.aisShape, AIS_Shape::SelectionMode(TopAbs_FACE), Standard_False);
+                    break;
+                case MeasureTool::Radius:
+                    g_app.context->Activate(p.aisShape, AIS_Shape::SelectionMode(TopAbs_EDGE), Standard_False);
+                    g_app.context->Activate(p.aisShape, AIS_Shape::SelectionMode(TopAbs_FACE), Standard_False);
+                    break;
+                case MeasureTool::Length:
+                    g_app.context->Activate(p.aisShape, AIS_Shape::SelectionMode(TopAbs_EDGE), Standard_False);
+                    break;
+                case MeasureTool::Angle:
+                    g_app.context->Activate(p.aisShape, AIS_Shape::SelectionMode(TopAbs_FACE), Standard_False);
+                    g_app.context->Activate(p.aisShape, AIS_Shape::SelectionMode(TopAbs_EDGE), Standard_False);
+                    break;
+            }
+        }
+    });
+}
+
+static bool PickMeasureSubShape(int x, int y, TopoDS_Shape& outShape) {
+    outShape.Nullify();
+    if (!g_app.measureMode || g_app.context.IsNull() || g_app.view.IsNull() || g_app.measureTargetParts.empty()) {
+        return false;
+    }
+
+    bool found = false;
+    SafeInvoke([&]() {
+        const Handle(StdSelect_ViewerSelector3d)& sel = g_app.context->MainSelector();
+        if (sel.IsNull()) return;
+        sel->SetPixelTolerance(6);
+        sel->Pick(x, y, g_app.view);
+        const Standard_Integer nb = sel->NbPicked();
+        if (nb <= 0) return;
+
+        // Gather frontmost valid depth on our target part(s) so we NEVER snap to hidden back vertices!
+        double frontDepth = 1e30;
+        for (Standard_Integer k = 1; k <= nb; ++k) {
+            Handle(StdSelect_BRepOwner) own = Handle(StdSelect_BRepOwner)::DownCast(sel->Picked(k));
+            if (own.IsNull() || !own->HasSelectable() || !own->HasShape()) continue;
+            auto it = g_app.aisToPartIdx.find(own->Selectable().get());
+            if (it == g_app.aisToPartIdx.end()) continue;
+            double d = sel->PickedData(k).Depth;
+            if (d < frontDepth) frontDepth = d;
+        }
+        if (frontDepth > 1e29) return;
+
+        const double depthTol = std::max(0.8, GetMeasurePartDiag() * 0.015);
+        TopoDS_Shape bestV, bestE, bestF;
+
+        for (Standard_Integer k = 1; k <= nb; ++k) {
+            Handle(StdSelect_BRepOwner) own = Handle(StdSelect_BRepOwner)::DownCast(sel->Picked(k));
+            if (own.IsNull() || !own->HasSelectable() || !own->HasShape()) continue;
+            auto it = g_app.aisToPartIdx.find(own->Selectable().get());
+            if (it == g_app.aisToPartIdx.end()) continue;
+            double d = sel->PickedData(k).Depth;
+            if (d > frontDepth + depthTol) continue;
+
+            const TopoDS_Shape& s = own->Shape();
+            if (s.IsNull()) continue;
+            if (s.ShapeType() == TopAbs_VERTEX && bestV.IsNull()) bestV = s;
+            else if (s.ShapeType() == TopAbs_EDGE && bestE.IsNull()) bestE = s;
+            else if (s.ShapeType() == TopAbs_FACE && bestF.IsNull()) bestF = s;
+        }
+
+        // Creo-style smart entity priority per active tool
+        switch (g_app.measureTool) {
+            case MeasureTool::Distance:
+                if (!bestV.IsNull()) outShape = bestV;
+                else if (!bestE.IsNull()) outShape = bestE;
+                else if (!bestF.IsNull()) outShape = bestF;
+                break;
+            case MeasureTool::Radius:
+                if (!bestE.IsNull()) outShape = bestE;
+                else if (!bestF.IsNull()) outShape = bestF;
+                break;
+            case MeasureTool::Length:
+                if (!bestE.IsNull()) outShape = bestE;
+                break;
+            case MeasureTool::Angle:
+                if (!bestF.IsNull()) outShape = bestF;
+                else if (!bestE.IsNull()) outShape = bestE;
+                break;
+        }
+        found = !outShape.IsNull();
+    });
+    return found;
+}
+
+static bool TryGetShapeCenter(const TopoDS_Shape& s, gp_Pnt& outCenter) {
+    if (s.IsNull()) return false;
+    if (s.ShapeType() == TopAbs_EDGE) {
+        BRepAdaptor_Curve c(TopoDS::Edge(s));
+        if (c.GetType() == GeomAbs_Circle) {
+            outCenter = c.Circle().Location();
+            return true;
+        }
+    } else if (s.ShapeType() == TopAbs_FACE) {
+        BRepAdaptor_Surface sf(TopoDS::Face(s));
+        if (sf.GetType() == GeomAbs_Cylinder) {
+            outCenter = sf.Cylinder().Location();
+            return true;
+        }
+        if (sf.GetType() == GeomAbs_Sphere) {
+            outCenter = sf.Sphere().Location();
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool TryExtractDirectionAndAnchor(const TopoDS_Shape& s, gp_Dir& outDir, gp_Pnt& outAnchor) {
+    if (s.IsNull()) return false;
+    if (s.ShapeType() == TopAbs_FACE) {
+        BRepAdaptor_Surface sf(TopoDS::Face(s));
+        double uMid = (sf.FirstUParameter() + sf.LastUParameter()) * 0.5;
+        double vMid = (sf.FirstVParameter() + sf.LastVParameter()) * 0.5;
+        outAnchor = sf.Value(uMid, vMid);
+        if (sf.GetType() == GeomAbs_Plane) {
+            outDir = sf.Plane().Axis().Direction();
+            return true;
+        }
+        if (sf.GetType() == GeomAbs_Cylinder) {
+            outDir = sf.Cylinder().Axis().Direction();
+            return true;
+        }
+        if (sf.GetType() == GeomAbs_Cone) {
+            outDir = sf.Cone().Axis().Direction();
+            return true;
+        }
+    } else if (s.ShapeType() == TopAbs_EDGE) {
+        BRepAdaptor_Curve c(TopoDS::Edge(s));
+        double u0 = c.FirstParameter(), u1 = c.LastParameter();
+        outAnchor = c.Value((u0 + u1) * 0.5);
+        if (c.GetType() == GeomAbs_Line) {
+            outDir = c.Line().Direction();
+            return true;
+        }
+        gp_Pnt p0 = c.Value(u0), p1 = c.Value(u1);
+        if (p0.Distance(p1) > 1e-5) {
+            outDir = gp_Dir(gp_Vec(p0, p1));
+            return true;
+        }
+    }
+    return false;
+}
+
+static void ExecuteActiveMeasurement() {
+    RemoveAisVector(g_app.measureAnnotAis);
+    if (g_app.context.IsNull() || g_app.measurePick1.IsNull()) return;
+
+    const Quantity_Color dimCol(0.95, 0.36, 0.10, Quantity_TOC_sRGB);
+    const Quantity_Color pillBg(0.11, 0.10, 0.09, Quantity_TOC_sRGB);
+    const double ptRad = std::clamp(GetMeasurePartDiag() * 0.011, 0.30, 12.0);
+
+    SafeInvoke([&]() {
+        if (g_app.measureTool == MeasureTool::Distance && !g_app.measurePick2.IsNull()) {
+            BRepExtrema_DistShapeShape distTool(g_app.measurePick1, g_app.measurePick2);
+            distTool.Perform();
+            if (distTool.IsDone() && distTool.NbSolution() > 0) {
+                const double dist = distTool.Value();
+                const gp_Pnt p1 = distTool.PointOnShape1(1);
+                const gp_Pnt p2 = distTool.PointOnShape2(1);
+                const double dx = std::fabs(p2.X() - p1.X());
+                const double dy = std::fabs(p2.Y() - p1.Y());
+                const double dz = std::fabs(p2.Z() - p1.Z());
+
+                auto sp1 = CreateMeasurePointSphere(p1, ptRad, dimCol);
+                auto sp2 = CreateMeasurePointSphere(p2, ptRad, dimCol);
+                g_app.context->Display(sp1, AIS_Shaded, -1, Standard_False);
+                g_app.context->Display(sp2, AIS_Shaded, -1, Standard_False);
+                g_app.measureAnnotAis.push_back(sp1);
+                g_app.measureAnnotAis.push_back(sp2);
+
+                if (dist > 1e-4) {
+                    auto lineAis = CreateMeasureLineSegment(p1, p2, dimCol, 2.8f, Aspect_TOL_SOLID, true);
+                    if (!lineAis.IsNull()) {
+                        g_app.context->Display(lineAis, AIS_WireFrame, -1, Standard_False);
+                        g_app.measureAnnotAis.push_back(lineAis);
+                    }
+                }
+                gp_Pnt mid((p1.X() + p2.X()) * 0.5, (p1.Y() + p2.Y()) * 0.5, (p1.Z() + p2.Z()) * 0.5);
+                auto lbl = CreateMeasureTextLabel(mid, "D = " + FormatMmAscii(dist) + " mm", pillBg, 14.0);
+                g_app.context->Display(lbl, 0, -1, Standard_False);
+                g_app.measureAnnotAis.push_back(lbl);
+
+                g_app.measureResultPrimary = L"距離 D = " + FormatMm(dist) + L" mm";
+                std::wostringstream det;
+                det << L"ΔX " << FormatMm(dx) << L"  |  ΔY " << FormatMm(dy) << L"  |  ΔZ " << FormatMm(dz) << L" mm";
+                gp_Pnt c1, c2;
+                if (TryGetShapeCenter(g_app.measurePick1, c1) && TryGetShapeCenter(g_app.measurePick2, c2)) {
+                    double cDist = c1.Distance(c2);
+                    if (cDist > 1e-3 && std::fabs(cDist - dist) > 1e-2) {
+                        det << L"  |  中心距 " << FormatMm(cDist) << L" mm";
+                    }
+                }
+                g_app.measureResultDetail = det.str();
+                g_app.measureCopyText = FormatMm(dist) + L" mm";
+            } else {
+                g_app.measureResultPrimary = L"無法計算距離";
+                g_app.measureResultDetail = L"請重新點選其他點、邊線或曲面";
+            }
+        } else if (g_app.measureTool == MeasureTool::Radius) {
+            bool measured = false;
+            if (g_app.measurePick1.ShapeType() == TopAbs_EDGE) {
+                BRepAdaptor_Curve c(TopoDS::Edge(g_app.measurePick1));
+                const double u0 = c.FirstParameter(), u1 = c.LastParameter();
+                const gp_Pnt mid = c.Value((u0 + u1) * 0.5);
+                if (c.GetType() == GeomAbs_Circle) {
+                    const double R = c.Circle().Radius();
+                    const gp_Pnt cen = c.Circle().Location();
+                    auto spC = CreateMeasurePointSphere(cen, ptRad, dimCol);
+                    auto radLine = CreateMeasureLineSegment(cen, mid, dimCol, 2.5f, Aspect_TOL_SOLID, true);
+                    auto lbl = CreateMeasureTextLabel(
+                        gp_Pnt((cen.X() + mid.X()) * 0.5, (cen.Y() + mid.Y()) * 0.5, (cen.Z() + mid.Z()) * 0.5),
+                        "R " + FormatMmAscii(R) + " / D " + FormatMmAscii(R * 2.0) + " mm", pillBg, 14.0);
+                    g_app.context->Display(spC, AIS_Shaded, -1, Standard_False);
+                    g_app.measureAnnotAis.push_back(spC);
+                    if (!radLine.IsNull()) {
+                        g_app.context->Display(radLine, AIS_WireFrame, -1, Standard_False);
+                        g_app.measureAnnotAis.push_back(radLine);
+                    }
+                    g_app.context->Display(lbl, 0, -1, Standard_False);
+                    g_app.measureAnnotAis.push_back(lbl);
+
+                    g_app.measureResultPrimary = L"半徑 R = " + FormatMm(R) + L" mm  |  直徑 Ø = " + FormatMm(R * 2.0) + L" mm";
+                    g_app.measureResultDetail = L"圓心 (" + FormatMm(cen.X(), 1) + L", " + FormatMm(cen.Y(), 1) + L", " + FormatMm(cen.Z(), 1) + L")";
+                    g_app.measureCopyText = L"R" + FormatMm(R) + L" mm (Ø" + FormatMm(R * 2.0) + L" mm)";
+                    measured = true;
+                } else if (c.GetType() == GeomAbs_Line) {
+                    GProp_GProps lp;
+                    BRepGProp::LinearProperties(g_app.measurePick1, lp);
+                    double len = lp.Mass();
+                    auto lbl = CreateMeasureTextLabel(mid, "L = " + FormatMmAscii(len) + " mm", pillBg, 13.5);
+                    g_app.context->Display(lbl, 0, -1, Standard_False);
+                    g_app.measureAnnotAis.push_back(lbl);
+                    g_app.measureResultPrimary = L"此邊線為直線｜長度 L = " + FormatMm(len) + L" mm";
+                    g_app.measureResultDetail = L"請點選圓弧、圓孔或圓角以量測半徑 R";
+                    g_app.measureCopyText = FormatMm(len) + L" mm";
+                    measured = true;
+                } else {
+                    // 3-point osculating circle radius estimation for NURBS-converted STEP fillets
+                    gp_Pnt pa = c.Value(u0 + (u1 - u0) * 0.25);
+                    gp_Pnt pb = mid;
+                    gp_Pnt pc = c.Value(u0 + (u1 - u0) * 0.75);
+                    gp_Vec ab(pa, pb), bc(pb, pc), ca(pc, pa);
+                    double area2 = ab.Crossed(bc).Magnitude();
+                    double denom = 2.0 * area2;
+                    if (denom > 1e-6) {
+                        double estR = (ab.Magnitude() * bc.Magnitude() * ca.Magnitude()) / denom;
+                        if (estR > 0.01 && estR < 50000.0) {
+                            auto lbl = CreateMeasureTextLabel(mid, "R ~ " + FormatMmAscii(estR) + " mm", pillBg, 13.5);
+                            g_app.context->Display(lbl, 0, -1, Standard_False);
+                            g_app.measureAnnotAis.push_back(lbl);
+                            g_app.measureResultPrimary = L"曲線近似半徑 R ≈ " + FormatMm(estR) + L" mm";
+                            g_app.measureResultDetail = L"近似直徑 Ø ≈ " + FormatMm(estR * 2.0) + L" mm（自由曲線取樣）";
+                            g_app.measureCopyText = L"R" + FormatMm(estR) + L" mm";
+                            measured = true;
+                        }
+                    }
+                }
+            } else if (g_app.measurePick1.ShapeType() == TopAbs_FACE) {
+                BRepAdaptor_Surface sf(TopoDS::Face(g_app.measurePick1));
+                const double uMid = (sf.FirstUParameter() + sf.LastUParameter()) * 0.5;
+                const double vMid = (sf.FirstVParameter() + sf.LastVParameter()) * 0.5;
+                const gp_Pnt mid = sf.Value(uMid, vMid);
+                if (sf.GetType() == GeomAbs_Cylinder) {
+                    const double R = sf.Cylinder().Radius();
+                    const gp_Ax1 ax = sf.Cylinder().Axis();
+                    const double tProj = gp_Vec(ax.Location(), mid).Dot(gp_Vec(ax.Direction()));
+                    const gp_Pnt axisPt = ax.Location().Translated(gp_Vec(ax.Direction()) * tProj);
+                    auto spC = CreateMeasurePointSphere(axisPt, ptRad, dimCol);
+                    auto radLine = CreateMeasureLineSegment(axisPt, mid, dimCol, 2.5f, Aspect_TOL_SOLID, true);
+                    auto lbl = CreateMeasureTextLabel(mid, "R " + FormatMmAscii(R) + " / D " + FormatMmAscii(R * 2.0) + " mm", pillBg, 14.0);
+                    g_app.context->Display(spC, AIS_Shaded, -1, Standard_False);
+                    g_app.measureAnnotAis.push_back(spC);
+                    if (!radLine.IsNull()) {
+                        g_app.context->Display(radLine, AIS_WireFrame, -1, Standard_False);
+                        g_app.measureAnnotAis.push_back(radLine);
+                    }
+                    g_app.context->Display(lbl, 0, -1, Standard_False);
+                    g_app.measureAnnotAis.push_back(lbl);
+                    g_app.measureResultPrimary = L"圓柱面｜半徑 R = " + FormatMm(R) + L" mm  |  直徑 Ø = " + FormatMm(R * 2.0) + L" mm";
+                    g_app.measureResultDetail = L"軸心座標 (" + FormatMm(axisPt.X(), 1) + L", " + FormatMm(axisPt.Y(), 1) + L", " + FormatMm(axisPt.Z(), 1) + L")";
+                    g_app.measureCopyText = L"R" + FormatMm(R) + L" mm (Ø" + FormatMm(R * 2.0) + L" mm)";
+                    measured = true;
+                } else if (sf.GetType() == GeomAbs_Sphere) {
+                    const double R = sf.Sphere().Radius();
+                    auto lbl = CreateMeasureTextLabel(mid, "SR " + FormatMmAscii(R) + " mm", pillBg, 14.0);
+                    g_app.context->Display(lbl, 0, -1, Standard_False);
+                    g_app.measureAnnotAis.push_back(lbl);
+                    g_app.measureResultPrimary = L"球面｜半徑 SR = " + FormatMm(R) + L" mm  |  直徑 Ø = " + FormatMm(R * 2.0) + L" mm";
+                    g_app.measureResultDetail = L"球心座標 (" + FormatMm(sf.Sphere().Location().X(), 1) + L", " +
+                                                FormatMm(sf.Sphere().Location().Y(), 1) + L", " +
+                                                FormatMm(sf.Sphere().Location().Z(), 1) + L")";
+                    g_app.measureCopyText = L"SR" + FormatMm(R) + L" mm";
+                    measured = true;
+                } else if (sf.GetType() == GeomAbs_Torus) {
+                    const double rMin = sf.Torus().MinorRadius();
+                    const double rMaj = sf.Torus().MajorRadius();
+                    auto lbl = CreateMeasureTextLabel(mid, "R " + FormatMmAscii(rMin) + " mm", pillBg, 14.0);
+                    g_app.context->Display(lbl, 0, -1, Standard_False);
+                    g_app.measureAnnotAis.push_back(lbl);
+                    g_app.measureResultPrimary = L"圓環圓角｜小半徑 R = " + FormatMm(rMin) + L" mm";
+                    g_app.measureResultDetail = L"大半徑 = " + FormatMm(rMaj) + L" mm";
+                    g_app.measureCopyText = L"R" + FormatMm(rMin) + L" mm";
+                    measured = true;
+                } else {
+                    GProp_GProps sp;
+                    BRepGProp::SurfaceProperties(g_app.measurePick1, sp);
+                    double area = sp.Mass();
+                    g_app.measureResultPrimary = (sf.GetType() == GeomAbs_Plane ? L"此面為平面｜面積 " : L"自由曲面｜面積 ") +
+                                                 FormatMm(area) + L" mm²";
+                    g_app.measureResultDetail = L"可改點選圓弧邊線或圓柱孔量測半徑 R";
+                    g_app.measureCopyText = FormatMm(area) + L" mm²";
+                    measured = true;
+                }
+            }
+            if (!measured) {
+                g_app.measureResultPrimary = L"無法辨識此幾何半徑";
+                g_app.measureResultDetail = L"請點選圓弧邊線、圓孔或圓角曲面";
+            }
+        } else if (g_app.measureTool == MeasureTool::Length && g_app.measurePick1.ShapeType() == TopAbs_EDGE) {
+            GProp_GProps lp;
+            BRepGProp::LinearProperties(g_app.measurePick1, lp);
+            const double len = lp.Mass();
+            BRepAdaptor_Curve c(TopoDS::Edge(g_app.measurePick1));
+            const gp_Pnt p0 = c.Value(c.FirstParameter());
+            const gp_Pnt p1 = c.Value(c.LastParameter());
+            const gp_Pnt mid = c.Value((c.FirstParameter() + c.LastParameter()) * 0.5);
+            auto lbl = CreateMeasureTextLabel(mid, "L = " + FormatMmAscii(len) + " mm", pillBg, 14.0);
+            g_app.context->Display(lbl, 0, -1, Standard_False);
+            g_app.measureAnnotAis.push_back(lbl);
+
+            g_app.measureResultPrimary = L"邊線長度 L = " + FormatMm(len) + L" mm";
+            g_app.measureResultDetail = L"端點差 ΔX " + FormatMm(std::fabs(p1.X() - p0.X())) +
+                                        L"  |  ΔY " + FormatMm(std::fabs(p1.Y() - p0.Y())) +
+                                        L"  |  ΔZ " + FormatMm(std::fabs(p1.Z() - p0.Z())) + L" mm";
+            g_app.measureCopyText = FormatMm(len) + L" mm";
+        } else if (g_app.measureTool == MeasureTool::Angle && !g_app.measurePick2.IsNull()) {
+            gp_Dir d1, d2;
+            gp_Pnt a1, a2;
+            if (TryExtractDirectionAndAnchor(g_app.measurePick1, d1, a1) &&
+                TryExtractDirectionAndAnchor(g_app.measurePick2, d2, a2)) {
+                double deg = d1.Angle(d2) * (180.0 / 3.14159265358979323846);
+                double acute = (deg > 90.0) ? (180.0 - deg) : deg;
+                double obtuse = 180.0 - acute;
+                gp_Pnt mid((a1.X() + a2.X()) * 0.5, (a1.Y() + a2.Y()) * 0.5, (a1.Z() + a2.Z()) * 0.5);
+                auto lbl = CreateMeasureTextLabel(mid, FormatMmAscii(acute) + " deg", pillBg, 14.0);
+                g_app.context->Display(lbl, 0, -1, Standard_False);
+                g_app.measureAnnotAis.push_back(lbl);
+
+                g_app.measureResultPrimary = L"夾角 ∠ = " + FormatMm(acute) + L"°";
+                g_app.measureResultDetail = L"補角 = " + FormatMm(obtuse) + L"°";
+                g_app.measureCopyText = FormatMm(acute) + L"°";
+            } else {
+                g_app.measureResultPrimary = L"所選曲面非平面／圓柱，無法計算固定夾角";
+                g_app.measureResultDetail = L"請點選兩個平面、圓柱軸面或直線邊";
+            }
+        }
+    });
+}
+
+static void HandleMeasureViewportHover(int x, int y) {
+    if (!g_app.measureMode || g_app.navMode != NavMode::None || g_app.context.IsNull()) return;
+    ULONGLONG now = GetTickCount64();
+    if (now - g_app.measureLastHoverTick < 35) return;
+    g_app.measureLastHoverTick = now;
+
+    TopoDS_Shape hit;
+    if (!PickMeasureSubShape(x, y, hit)) {
+        ClearMeasureHoverVisual(true);
+        return;
+    }
+    if (!g_app.measureHoverShape.IsNull() && g_app.measureHoverShape.IsSame(hit)) {
+        return;
+    }
+
+    SafeInvoke([&]() {
+        ClearMeasureHoverVisual(false);
+        g_app.measureHoverShape = hit;
+        g_app.measureHoverAis = CreateMeasureEntityHighlight(hit, true);
+        if (!g_app.measureHoverAis.IsNull()) {
+            const int mode = (hit.ShapeType() == TopAbs_EDGE) ? AIS_WireFrame : AIS_Shaded;
+            g_app.context->Display(g_app.measureHoverAis, mode, -1, Standard_False);
+        }
+        if (!g_app.view.IsNull()) {
+            g_app.view->Redraw();
+        }
+    });
+}
+
+static void HandleMeasureViewportClick(int x, int y) {
+    if (!g_app.measureMode || g_app.context.IsNull()) return;
+
+    TopoDS_Shape hit;
+    if (!PickMeasureSubShape(x, y, hit)) {
+        return;
+    }
+
+    const bool twoPickTool = (g_app.measureTool == MeasureTool::Distance || g_app.measureTool == MeasureTool::Angle);
+
+    SafeInvoke([&]() {
+        ClearMeasureHoverVisual(false);
+        if (!twoPickTool || g_app.measurePick1.IsNull() || !g_app.measurePick2.IsNull()) {
+            // Start a fresh measurement
+            RemoveAisVector(g_app.measurePickAis);
+            RemoveAisVector(g_app.measureAnnotAis);
+            g_app.measurePick1 = hit;
+            g_app.measurePick2.Nullify();
+        } else {
+            // Second pick completes the Distance / Angle measurement
+            g_app.measurePick2 = hit;
+        }
+
+        auto hl = CreateMeasureEntityHighlight(hit, false);
+        if (!hl.IsNull()) {
+            const int mode = (hit.ShapeType() == TopAbs_EDGE) ? AIS_WireFrame : AIS_Shaded;
+            g_app.context->Display(hl, mode, -1, Standard_False);
+            g_app.measurePickAis.push_back(hl);
+        }
+
+        if (!twoPickTool || !g_app.measurePick2.IsNull()) {
+            ExecuteActiveMeasurement();
+        } else {
+            SetMeasureDefaultPrompt();
+        }
+
+        if (!g_app.view.IsNull()) {
+            g_app.view->Redraw();
+        }
+        RepaintMeasureBarNow();
+        RepaintMeasureCardNow();
+    });
+}
+
+static void SetMeasureTool(MeasureTool tool) {
+    if (!g_app.measureMode) return;
+    g_app.measureTool = tool;
+    ActivateMeasureSelectionModes();
+    ClearMeasureEntities(true);
+}
+
+static void ToggleMeasureBBox() {
+    if (!g_app.measureMode) return;
+    g_app.measureShowBBox = !g_app.measureShowBBox;
+    RebuildMeasureBBoxVisual();
+    if (!g_app.view.IsNull()) {
+        g_app.view->Redraw();
+    }
+    RepaintMeasureBarNow();
+    RepaintMeasureCardNow();
+}
+
+static void ExitMeasureMode(bool restoreScene) {
+    if (!g_app.measureMode) return;
+    g_app.measureMode = false;
+    g_app.measureCardCopiedFlash = false;
+    ClearMeasureHoverVisual(false);
+    RemoveAisVector(g_app.measurePickAis);
+    RemoveAisVector(g_app.measureAnnotAis);
+    RemoveAisVector(g_app.measureBBoxAis);
+    g_app.measurePick1.Nullify();
+    g_app.measurePick2.Nullify();
+
+    // Restore standard whole-part selection mode (0) on measured parts
+    if (!g_app.context.IsNull()) {
+        const int nParts = static_cast<int>(g_app.parts.size());
+        SafeInvoke([&]() {
+            for (int idx : g_app.measureTargetParts) {
+                if (idx < 0 || idx >= nParts) continue;
+                auto& p = g_app.parts[static_cast<size_t>(idx)];
+                if (!p.aisShape.IsNull()) {
+                    g_app.context->Deactivate(p.aisShape);
+                    if (p.displayed) {
+                        g_app.context->Activate(p.aisShape, 0, Standard_False);
+                    }
+                }
+            }
+        });
+    }
+    g_app.measureTargetParts.clear();
+
+    if (g_app.hwndMeasureBar) ShowWindow(g_app.hwndMeasureBar, SW_HIDE);
+    if (g_app.hwndMeasureCard) ShowWindow(g_app.hwndMeasureCard, SW_HIDE);
+    LayoutMainChildWindows();
+
+    if (restoreScene) {
+        if (g_app.measureSavedVis.size() == g_app.parts.size()) {
+            for (size_t i = 0; i < g_app.parts.size(); ++i) {
+                g_app.parts[i].visible = (g_app.measureSavedVis[i] != 0);
+            }
+        }
+        g_app.lineArtMode = g_app.measureSavedLineArtMode;
+
+        SafeInvoke([&]() {
+            SyncPartsVisibilityFast(false, false);
+            if (g_app.measureSavedHasCamera && !g_app.view.IsNull() && !g_app.view->Camera().IsNull()) {
+                auto cam = g_app.view->Camera();
+                cam->SetEyeAndCenter(g_app.measureSavedEye, g_app.measureSavedCenter);
+                cam->SetUp(g_app.measureSavedUp);
+                cam->OrthogonalizeUp();
+                cam->SetScale(g_app.measureSavedScale);
+                g_app.view->ZFitAll(2.0);
+            }
+            ApplyShapeAppearance(false, true);
+        });
+        SetStatusBadge(false, L"已退出尺寸量測模式", true);
+        RepaintPanelNow();
+        RepaintTopBarNow();
+        RepaintPartsPanelNow();
+    }
+}
+
+static void EnterMeasureMode(const std::vector<int>& partIds) {
+    if (g_app.isLoading.load() || partIds.empty() || g_app.parts.empty()) return;
+    HideQuickBar();
+
+    if (g_app.measureMode) {
+        ExitMeasureMode(true);
+    }
+
+    const int nParts = static_cast<int>(g_app.parts.size());
+    std::vector<int> validIds;
+    for (int idx : partIds) {
+        if (idx >= 0 && idx < nParts && !g_app.parts[static_cast<size_t>(idx)].shape.IsNull()) {
+            validIds.push_back(idx);
+        }
+    }
+    if (validIds.empty()) return;
+
+    // Save current assembly visibility, line-art mode, and camera so Exit restores cleanly!
+    g_app.measureSavedVis.resize(g_app.parts.size());
+    for (size_t i = 0; i < g_app.parts.size(); ++i) {
+        g_app.measureSavedVis[i] = g_app.parts[i].visible ? 1 : 0;
+    }
+    g_app.measureSavedLineArtMode = g_app.lineArtMode;
+    g_app.measureSavedHasCamera = false;
+    if (!g_app.view.IsNull() && !g_app.view->Camera().IsNull()) {
+        auto cam = g_app.view->Camera();
+        g_app.measureSavedEye = cam->Eye();
+        g_app.measureSavedCenter = cam->Center();
+        g_app.measureSavedUp = cam->OrthogonalizedUp();
+        g_app.measureSavedScale = cam->Scale();
+        g_app.measureSavedHasCamera = true;
+    }
+
+    g_app.measureTargetParts = validIds;
+    if (validIds.size() == 1) {
+        g_app.measurePartTitle = g_app.parts[static_cast<size_t>(validIds[0])].name;
+    } else {
+        g_app.measurePartTitle = std::to_wstring(validIds.size()) + L" 個選取零件";
+    }
+
+    g_app.measureMode = true;
+    g_app.measureTool = MeasureTool::Distance;
+    g_app.measureShowBBox = true;
+    g_app.measureCardCopiedFlash = false;
+
+    // Isolate target part(s) and switch to crisp live 3D hardware OpenGL for direct Vertex/Edge/Face picking
+    for (int i = 0; i < nParts; ++i) {
+        bool keep = (std::find(validIds.begin(), validIds.end(), i) != validIds.end());
+        g_app.parts[static_cast<size_t>(i)].visible = keep;
+    }
+    ClearSelectedParts();
+    g_app.lineArtMode = false;
+
+    LayoutMainChildWindows();
+
+    SafeInvoke([&]() {
+        SyncPartsVisibilityFast(true, false);
+        ApplyShapeAppearance(false, false);
+        ActivateMeasureSelectionModes();
+        RebuildMeasureBBoxVisual();
+        ClearMeasureEntities(false);
+        if (!g_app.view.IsNull()) {
+            g_app.view->FitAll(0.12, Standard_False);
+            g_app.view->ZFitAll(2.0);
+            g_app.view->Redraw();
+        }
+    });
+
+    SetStatusBadge(false, L"尺寸模式｜" + g_app.measurePartTitle, true);
+    RepaintPanelNow();
+    RepaintTopBarNow();
+    RepaintPartsPanelNow();
+    RepaintMeasureBarNow();
+    RepaintMeasureCardNow();
 }
 
 static void RebuildVisibleTreeRows() {
@@ -3345,6 +4427,10 @@ static void DisplayShape(
 
     std::wstring err;
     bool ok = SafeInvoke([&]() {
+        if (g_app.measureMode) {
+            ExitMeasureMode(false);
+        }
+        HideQuickBar();
         g_app.fullShape = shape;
         g_app.stepColors = colors;
         g_app.parts = parts;
@@ -4740,6 +5826,10 @@ static void SetCreoView(CreoView orient) {
 
 static void HandleViewMouseWheel(WPARAM wParam, int clientX, int clientY) {
     if (g_app.view.IsNull()) return;
+    HideQuickBar();
+    if (g_app.measureMode) {
+        ClearMeasureHoverVisual(false);
+    }
     if (g_app.hwndViewGL) {
         KillTimer(g_app.hwndViewGL, TIMER_RECOMPOSITE);
     }
@@ -4788,6 +5878,10 @@ static void HandleViewMouseWheel(WPARAM wParam, int clientX, int clientY) {
 
 static void StartNavInteraction(NavMode mode, int x, int y) {
     if (g_app.view.IsNull()) return;
+    HideQuickBar();
+    if (g_app.measureMode) {
+        ClearMeasureHoverVisual(false);
+    }
     KillTimer(g_app.hwndViewGL, TIMER_RECOMPOSITE);
     HideCompositeOverlay();
     SetFocus(g_app.hwndViewGL);
@@ -5468,6 +6562,364 @@ static void ShowThemedNoticeDialog(
         SetActiveWindow(owner);
     }
     DestroyWindow(dlg);
+}
+
+static void DrawThemedMenuIcon(
+    Gdiplus::Graphics& g,
+    ThemedMenuIcon icon,
+    float cx, float cy, float s,
+    const Gdiplus::Color& col)
+{
+    Gdiplus::Pen p(col, Sf(1.55f));
+    p.SetStartCap(Gdiplus::LineCapRound);
+    p.SetEndCap(Gdiplus::LineCapRound);
+    p.SetLineJoin(Gdiplus::LineJoinRound);
+    Gdiplus::SolidBrush br(col);
+    const float r = s * 0.44f;
+
+    switch (icon) {
+        case ThemedMenuIcon::Locate:
+            g.DrawEllipse(&p, cx - r * 0.72f, cy - r * 0.72f, r * 1.44f, r * 1.44f);
+            g.DrawLine(&p, cx, cy - r * 1.15f, cx, cy - r * 0.45f);
+            g.DrawLine(&p, cx, cy + r * 0.45f, cx, cy + r * 1.15f);
+            g.DrawLine(&p, cx - r * 1.15f, cy, cx - r * 0.45f, cy);
+            g.DrawLine(&p, cx + r * 0.45f, cy, cx + r * 1.15f, cy);
+            break;
+        case ThemedMenuIcon::Hide:
+            // Eye with diagonal slash
+            g.DrawArc(&p, cx - r * 1.1f, cy - r * 0.65f, r * 2.2f, r * 1.3f, 200.0f, 140.0f);
+            g.DrawArc(&p, cx - r * 1.1f, cy - r * 0.65f, r * 2.2f, r * 1.3f, 20.0f, 140.0f);
+            g.DrawLine(&p, cx - r * 0.95f, cy + r * 0.85f, cx + r * 0.95f, cy - r * 0.85f);
+            break;
+        case ThemedMenuIcon::Isolate: {
+            // Focus frame around solid dot
+            const float b = r * 0.95f;
+            const float t = r * 0.48f;
+            g.DrawLine(&p, cx - b, cy - b + t, cx - b, cy - b);
+            g.DrawLine(&p, cx - b, cy - b, cx - b + t, cy - b);
+            g.DrawLine(&p, cx + b - t, cy - b, cx + b, cy - b);
+            g.DrawLine(&p, cx + b, cy - b, cx + b, cy - b + t);
+            g.DrawLine(&p, cx - b, cy + b - t, cx - b, cy + b);
+            g.DrawLine(&p, cx - b, cy + b, cx - b + t, cy + b);
+            g.DrawLine(&p, cx + b - t, cy + b, cx + b, cy + b);
+            g.DrawLine(&p, cx + b, cy + b, cx + b, cy + b - t);
+            g.FillEllipse(&br, cx - r * 0.34f, cy - r * 0.34f, r * 0.68f, r * 0.68f);
+            break;
+        }
+        case ThemedMenuIcon::Measure: {
+            // Diagonal ruler with tick marks
+            const float d = r * 0.92f;
+            g.DrawLine(&p, cx - d, cy + d * 0.45f, cx + d, cy - d * 0.45f);
+            g.DrawLine(&p, cx - d, cy + d * 0.45f - Sf(3.0f), cx - d, cy + d * 0.45f + Sf(3.0f));
+            g.DrawLine(&p, cx + d, cy - d * 0.45f - Sf(3.0f), cx + d, cy - d * 0.45f + Sf(3.0f));
+            g.DrawLine(&p, cx, cy - Sf(2.2f), cx, cy + Sf(2.2f));
+            break;
+        }
+        case ThemedMenuIcon::ShowAll:
+            // Open eye
+            g.DrawArc(&p, cx - r * 1.15f, cy - r * 0.7f, r * 2.3f, r * 1.4f, 195.0f, 150.0f);
+            g.DrawArc(&p, cx - r * 1.15f, cy - r * 0.7f, r * 2.3f, r * 1.4f, 15.0f, 150.0f);
+            g.FillEllipse(&br, cx - r * 0.32f, cy - r * 0.32f, r * 0.64f, r * 0.64f);
+            break;
+        case ThemedMenuIcon::ClearSel:
+            g.DrawLine(&p, cx - r * 0.75f, cy - r * 0.75f, cx + r * 0.75f, cy + r * 0.75f);
+            g.DrawLine(&p, cx + r * 0.75f, cy - r * 0.75f, cx - r * 0.75f, cy + r * 0.75f);
+            break;
+        case ThemedMenuIcon::CopyImg:
+        case ThemedMenuIcon::CopyPng:
+        case ThemedMenuIcon::CopyLine: {
+            Gdiplus::GraphicsPath back, front;
+            AddRoundRect(back, cx - r * 0.35f, cy - r * 0.95f, r * 1.25f, r * 1.35f, Sf(2.0f));
+            AddRoundRect(front, cx - r * 0.90f, cy - r * 0.40f, r * 1.25f, r * 1.35f, Sf(2.0f));
+            g.DrawPath(&p, &back);
+            if (icon == ThemedMenuIcon::CopyPng) {
+                Gdiplus::Pen dashP(col, Sf(1.45f));
+                dashP.SetDashStyle(Gdiplus::DashStyleDash);
+                g.DrawPath(&dashP, &front);
+            } else {
+                g.DrawPath(&p, &front);
+            }
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+struct ThemedPopupState {
+    std::vector<ThemedMenuItem> items;
+    std::vector<UiRect> itemRects;
+    int hoverIdx = -1;
+    UINT chosenId = 0;
+    bool done = false;
+    bool tracking = false;
+};
+
+static LRESULT CALLBACK ThemedPopupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto* st = reinterpret_cast<ThemedPopupState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_SETCURSOR:
+            if (st && LOWORD(lParam) == HTCLIENT) {
+                SetCursor(LoadCursor(nullptr, st->hoverIdx >= 0 ? IDC_HAND : IDC_ARROW));
+                return TRUE;
+            }
+            break;
+        case WM_MOUSEMOVE: {
+            if (!st) return 0;
+            if (!st->tracking) {
+                TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hwnd, 0};
+                TrackMouseEvent(&tme);
+                st->tracking = true;
+            }
+            float mx = static_cast<float>(GET_X_LPARAM(lParam));
+            float my = static_cast<float>(GET_Y_LPARAM(lParam));
+            int hit = -1;
+            for (int i = 0; i < static_cast<int>(st->items.size()); ++i) {
+                if (st->items[static_cast<size_t>(i)].id != 0 &&
+                    st->itemRects[static_cast<size_t>(i)].Contains(mx, my)) {
+                    hit = i;
+                    break;
+                }
+            }
+            if (hit != st->hoverIdx) {
+                st->hoverIdx = hit;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        case WM_MOUSELEAVE:
+            if (st) {
+                st->tracking = false;
+                if (st->hoverIdx != -1) {
+                    st->hoverIdx = -1;
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+            }
+            return 0;
+        case WM_LBUTTONDOWN:
+        case WM_LBUTTONUP: {
+            if (!st) return 0;
+            float mx = static_cast<float>(GET_X_LPARAM(lParam));
+            float my = static_cast<float>(GET_Y_LPARAM(lParam));
+            for (int i = 0; i < static_cast<int>(st->items.size()); ++i) {
+                if (st->items[static_cast<size_t>(i)].id != 0 &&
+                    st->itemRects[static_cast<size_t>(i)].Contains(mx, my)) {
+                    st->chosenId = st->items[static_cast<size_t>(i)].id;
+                    st->done = true;
+                    return 0;
+                }
+            }
+            return 0;
+        }
+        case WM_RBUTTONDOWN:
+            if (st) st->done = true;
+            return 0;
+        case WM_KEYDOWN:
+            if (st && wParam == VK_ESCAPE) {
+                st->done = true;
+                return 0;
+            }
+            break;
+        case WM_ACTIVATE:
+            if (st && LOWORD(wParam) == WA_INACTIVE) {
+                st->done = true;
+            }
+            return 0;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hwnd, &ps);
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            int w = std::max(1, static_cast<int>(rc.right - rc.left));
+            int h = std::max(1, static_cast<int>(rc.bottom - rc.top));
+
+            HDC memDC = CreateCompatibleDC(hdc);
+            HBITMAP memBmp = CreateCompatibleBitmap(hdc, w, h);
+            HBITMAP oldBmp = static_cast<HBITMAP>(SelectObject(memDC, memBmp));
+
+            {
+                Gdiplus::Graphics g(memDC);
+                g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+
+                const float rad = Sf(12.0f);
+                UiRect fullRc = {0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h)};
+                FillRoundRect(g, fullRc, rad, kColCardBg);
+                UiRect bdRc = {0.75f, 0.75f, static_cast<float>(w) - 1.5f, static_cast<float>(h) - 1.5f};
+                DrawRoundRectBorder(g, bdRc, rad - 0.5f, kColCardBorder, Sf(1.4f));
+
+                if (st) {
+                    Gdiplus::FontFamily ff(L"Microsoft JhengHei");
+                    Gdiplus::Font fItem(&ff, Sf(12.5f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+                    Gdiplus::StringFormat sf;
+                    sf.SetAlignment(Gdiplus::StringAlignmentNear);
+                    sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+                    sf.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+                    sf.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+
+                    Gdiplus::Pen sepPen(kColDivider, Sf(1.0f));
+
+                    for (int i = 0; i < static_cast<int>(st->items.size()); ++i) {
+                        const auto& it = st->items[static_cast<size_t>(i)];
+                        const auto& ir = st->itemRects[static_cast<size_t>(i)];
+                        if (it.id == 0) {
+                            float sy = ir.y + ir.h * 0.5f;
+                            g.DrawLine(&sepPen, Sf(12.0f), sy, static_cast<float>(w) - Sf(12.0f), sy);
+                            continue;
+                        }
+
+                        const bool hov = (i == st->hoverIdx);
+                        if (hov) {
+                            FillRoundRect(g, ir, Sf(8.0f), it.accent ? kColOrange : kColOrangeSoft);
+                        } else if (it.accent) {
+                            FillRoundRect(g, ir, Sf(8.0f), Gdiplus::Color(255, 255, 241, 230));
+                        }
+
+                        Gdiplus::Color iconCol = (hov && it.accent)
+                                                     ? kColWhite
+                                                     : ((hov || it.accent) ? kColOrange : kColSection);
+                        Gdiplus::Color textCol = (hov && it.accent)
+                                                     ? kColWhite
+                                                     : ((hov || it.accent) ? kColOrangeText : kColDark);
+
+                        DrawThemedMenuIcon(g, it.icon, ir.x + Sf(16.0f), ir.y + ir.h * 0.5f, Sf(13.0f), iconCol);
+
+                        Gdiplus::SolidBrush txBr(textCol);
+                        g.DrawString(it.label.c_str(), -1, &fItem,
+                                     Gdiplus::RectF(ir.x + Sf(30.0f), ir.y, ir.w - Sf(38.0f), ir.h),
+                                     &sf, &txBr);
+                    }
+                }
+            }
+
+            BitBlt(hdc, 0, 0, w, h, memDC, 0, 0, SRCCOPY);
+            SelectObject(memDC, oldBmp);
+            DeleteObject(memBmp);
+            DeleteDC(memDC);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+static UINT ShowThemedPopupMenu(
+    HWND owner,
+    POINT screenPt,
+    const std::vector<ThemedMenuItem>& items,
+    bool alignRight = false)
+{
+    if (items.empty()) return 0;
+
+    static bool regPopup = false;
+    HINSTANCE hInst = GetModuleHandleW(nullptr);
+    if (!regPopup) {
+        WNDCLASSW wc = {};
+        wc.style = CS_DROPSHADOW;
+        wc.lpfnWndProc = ThemedPopupWndProc;
+        wc.hInstance = hInst;
+        wc.lpszClassName = L"IDLineViewerThemedPopup";
+        wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+        RegisterClassW(&wc);
+        regPopup = true;
+    }
+
+    // Measure text width cleanly using GDI+
+    float maxTextW = Sf(150.0f);
+    {
+        HDC scrDC = GetDC(nullptr);
+        if (scrDC) {
+            Gdiplus::Graphics g(scrDC);
+            Gdiplus::FontFamily ff(L"Microsoft JhengHei");
+            Gdiplus::Font fItem(&ff, Sf(12.5f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+            Gdiplus::StringFormat sf;
+            sf.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+            for (const auto& it : items) {
+                if (it.id == 0) continue;
+                Gdiplus::RectF box;
+                g.MeasureString(it.label.c_str(), -1, &fItem, Gdiplus::PointF(0, 0), &sf, &box);
+                maxTextW = std::max(maxTextW, box.Width);
+            }
+            ReleaseDC(nullptr, scrDC);
+        }
+    }
+
+    const float padX = Sf(6.0f);
+    const float padY = Sf(6.0f);
+    const float rowH = Sf(32.0f);
+    const float sepH = Sf(9.0f);
+    const int popW = static_cast<int>(std::lround(std::clamp(maxTextW + Sf(58.0f), Sf(204.0f), Sf(356.0f))));
+
+    ThemedPopupState st;
+    st.items = items;
+    st.itemRects.reserve(items.size());
+
+    float y = padY;
+    for (const auto& it : items) {
+        if (it.id == 0) {
+            st.itemRects.push_back({padX, y, static_cast<float>(popW) - padX * 2.0f, sepH});
+            y += sepH;
+        } else {
+            st.itemRects.push_back({padX, y, static_cast<float>(popW) - padX * 2.0f, rowH});
+            y += rowH;
+        }
+    }
+    const int popH = static_cast<int>(std::lround(y + padY));
+
+    int px = alignRight ? (screenPt.x - popW) : screenPt.x;
+    int py = screenPt.y;
+
+    HMONITOR hMon = MonitorFromPoint(screenPt, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi = {sizeof(mi)};
+    if (GetMonitorInfoW(hMon, &mi)) {
+        if (px + popW > mi.rcWork.right - 8) px = static_cast<int>(mi.rcWork.right) - popW - 8;
+        if (px < mi.rcWork.left + 8) px = static_cast<int>(mi.rcWork.left) + 8;
+        if (py + popH > mi.rcWork.bottom - 8) py = screenPt.y - popH;
+        if (py < mi.rcWork.top + 8) py = static_cast<int>(mi.rcWork.top) + 8;
+    }
+
+    HWND popup = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+        L"IDLineViewerThemedPopup", L"",
+        WS_POPUP | WS_CLIPSIBLINGS,
+        px, py, popW, popH,
+        owner, nullptr, hInst, nullptr);
+    if (!popup) return 0;
+
+    SetWindowLongPtrW(popup, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&st));
+    const int rPx = Si(24.0f);
+    HRGN rgn = CreateRoundRectRgn(0, 0, popW + 1, popH + 1, rPx, rPx);
+    SetWindowRgn(popup, rgn, TRUE);
+
+    ShowWindow(popup, SW_SHOW);
+    UpdateWindow(popup);
+    SetForegroundWindow(popup);
+
+    MSG msg;
+    while (!st.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (msg.message == WM_LBUTTONDOWN || msg.message == WM_RBUTTONDOWN ||
+            msg.message == WM_MBUTTONDOWN || msg.message == WM_NCLBUTTONDOWN ||
+            msg.message == WM_NCRBUTTONDOWN) {
+            if (msg.hwnd != popup) {
+                st.done = true;
+                break;
+            }
+        }
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+            st.done = true;
+            break;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    DestroyWindow(popup);
+    if (owner) {
+        SetForegroundWindow(owner);
+    }
+    return st.chosenId;
 }
 
 static void DrawToggleRow(
@@ -6370,6 +7822,19 @@ static LRESULT CALLBACK ViewGLWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             }
             return 0;
         }
+        case WM_SETCURSOR: {
+            if (LOWORD(lParam) == HTCLIENT && g_app.measureMode && g_app.navMode == NavMode::None) {
+                SetCursor(LoadCursor(nullptr, IDC_CROSS));
+                return TRUE;
+            }
+            break;
+        }
+        case WM_MOUSELEAVE: {
+            if (g_app.measureMode) {
+                ClearMeasureHoverVisual(true);
+            }
+            return 0;
+        }
         case WM_CAPTURECHANGED: {
             g_app.pendingLClick = false;
             g_app.pendingRClick = false;
@@ -6390,6 +7855,15 @@ static LRESULT CALLBACK ViewGLWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             } else if (g_app.pendingRClick && (std::abs(x - g_app.downX) > 4 || std::abs(y - g_app.downY) > 4)) {
                 g_app.pendingRClick = false;
                 StartNavInteraction(NavMode::Pan, g_app.downX, g_app.downY);
+            }
+
+            if (g_app.navMode == NavMode::None && !g_app.pendingLClick && !g_app.pendingRClick) {
+                if (g_app.measureMode) {
+                    TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hwnd, 0};
+                    TrackMouseEvent(&tme);
+                    HandleMeasureViewportHover(x, y);
+                }
+                return 0;
             }
 
             int dx = x - g_app.lastX;
@@ -6587,8 +8061,570 @@ static LRESULT CALLBACK BgBarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
+static void SchedulePartsVisibilityApply(bool refitCamera, const std::wstring& historyLabel = L"");
+
 // -----------------------------------------------------------------------------
-// Dynamic 4-Pane Window Layout (Sidebar | TopBar + 3D View | Collapsible Parts)
+// Near-Part Floating Quick-Action Mini-Toolbar (隱藏 / 獨顯 / 尺寸模式)
+// -----------------------------------------------------------------------------
+
+static void ComputeQuickBarLayout(int w, int h) {
+    auto& Q = g_app.quickLayout;
+    const float pad = Sf(5.0f);
+    const float gap = Sf(5.0f);
+    const float bh = static_cast<float>(h) - pad * 2.0f;
+    float x = pad;
+    Q.btnHide    = {x, pad, Sf(66.0f), bh}; x += Q.btnHide.w + gap;
+    Q.btnIsolate = {x, pad, Sf(66.0f), bh}; x += Q.btnIsolate.w + gap;
+    Q.btnMeasure = {x, pad, static_cast<float>(w) - x - pad, bh};
+}
+
+static QuickBarBtnId HitTestQuickBar(float mx, float my) {
+    const auto& Q = g_app.quickLayout;
+    if (Q.btnHide.Contains(mx, my)) return QuickBarBtnId::Hide;
+    if (Q.btnIsolate.Contains(mx, my)) return QuickBarBtnId::Isolate;
+    if (Q.btnMeasure.Contains(mx, my)) return QuickBarBtnId::Measure;
+    return QuickBarBtnId::None;
+}
+
+static void HideQuickBar() {
+    g_app.quickBarVisible = false;
+    g_app.quickHover = QuickBarBtnId::None;
+    if (g_app.hwndQuickBar && IsWindowVisible(g_app.hwndQuickBar)) {
+        ShowWindow(g_app.hwndQuickBar, SW_HIDE);
+    }
+}
+
+static void PositionQuickBar() {
+    if (!g_app.hwndQuickBar || !g_app.hwndViewGL || !g_app.hwndMain || !g_app.quickBarVisible || g_app.measureMode) {
+        if (g_app.hwndQuickBar && IsWindowVisible(g_app.hwndQuickBar)) {
+            ShowWindow(g_app.hwndQuickBar, SW_HIDE);
+        }
+        return;
+    }
+    RECT vRc;
+    GetWindowRect(g_app.hwndViewGL, &vRc);
+    POINT vTopLeft = {vRc.left, vRc.top};
+    ScreenToClient(g_app.hwndMain, &vTopLeft);
+    const int viewW = static_cast<int>(vRc.right - vRc.left);
+    const int viewH = static_cast<int>(vRc.bottom - vRc.top);
+
+    const int qbW = Si(246.0f);
+    const int qbH = Si(38.0f);
+    if (viewW < qbW + Si(20.0f) || viewH < qbH + Si(64.0f)) {
+        ShowWindow(g_app.hwndQuickBar, SW_HIDE);
+        return;
+    }
+
+    // Smartly offset slightly above-right of clicked point (Creo Mini-Toolbar feel)
+    int relX = g_app.quickBarAnchorX + Si(14.0f);
+    int relY = g_app.quickBarAnchorY - qbH - Si(14.0f);
+    if (relX + qbW > viewW - Si(12.0f)) relX = g_app.quickBarAnchorX - qbW - Si(14.0f);
+    if (relY < Si(54.0f)) relY = g_app.quickBarAnchorY + Si(18.0f); // Avoid colliding with top-left BgBar
+    relX = std::clamp(relX, Si(12.0f), std::max(Si(12.0f), viewW - qbW - Si(12.0f)));
+    relY = std::clamp(relY, Si(54.0f), std::max(Si(54.0f), viewH - qbH - Si(12.0f)));
+
+    MoveWindow(g_app.hwndQuickBar, vTopLeft.x + relX, vTopLeft.y + relY, qbW, qbH, TRUE);
+    HRGN rgn = CreateRoundRectRgn(0, 0, qbW + 1, qbH + 1, qbH, qbH);
+    SetWindowRgn(g_app.hwndQuickBar, rgn, TRUE);
+    SetWindowPos(g_app.hwndQuickBar, HWND_TOP, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+    InvalidateRect(g_app.hwndQuickBar, nullptr, FALSE);
+}
+
+static void ShowQuickBarAtViewportPoint(int viewX, int viewY) {
+    if (g_app.measureMode || g_app.selectedParts.empty()) {
+        HideQuickBar();
+        return;
+    }
+    g_app.quickBarAnchorX = viewX;
+    g_app.quickBarAnchorY = viewY;
+    g_app.quickBarVisible = true;
+    g_app.quickHover = QuickBarBtnId::None;
+    PositionQuickBar();
+}
+
+static void PaintQuickBar(HWND hwnd, HDC hdc) {
+    RECT rc;
+    GetClientRect(hwnd, &rc);
+    const int w = std::max(1, static_cast<int>(rc.right - rc.left));
+    const int h = std::max(1, static_cast<int>(rc.bottom - rc.top));
+    ComputeQuickBarLayout(w, h);
+
+    HDC memDC = CreateCompatibleDC(hdc);
+    HBITMAP memBmp = CreateCompatibleBitmap(hdc, w, h);
+    HBITMAP oldBmp = static_cast<HBITMAP>(SelectObject(memDC, memBmp));
+
+    {
+        Gdiplus::Graphics g(memDC);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+
+        UiRect fullRc = {0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h)};
+        FillRoundRect(g, fullRc, static_cast<float>(h) * 0.5f, kColCardBg);
+        UiRect bdRc = {0.75f, 0.75f, static_cast<float>(w) - 1.5f, static_cast<float>(h) - 1.5f};
+        DrawRoundRectBorder(g, bdRc, (static_cast<float>(h) - 1.5f) * 0.5f, kColOrange, Sf(1.4f));
+
+        Gdiplus::FontFamily ff(L"Microsoft JhengHei");
+        Gdiplus::Font fBtn(&ff, Sf(11.8f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::StringFormat sf;
+        sf.SetAlignment(Gdiplus::StringAlignmentNear);
+        sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+
+        auto drawQuickBtn = [&](const UiRect& r, QuickBarBtnId id, ThemedMenuIcon ic, const wchar_t* txt, bool primary) {
+            const bool hov = (g_app.quickHover == id);
+            Gdiplus::Color bg = primary
+                                    ? (hov ? kColOrangeHover : kColOrange)
+                                    : (hov ? kColOrangeSoft : kColSidebarBg);
+            Gdiplus::Color bd = primary ? kColOrange : (hov ? kColOrange : kColCardBorder);
+            Gdiplus::Color tc = primary ? kColWhite : (hov ? kColOrangeText : kColDark);
+            Gdiplus::Color icCol = primary ? kColWhite : (hov ? kColOrange : kColSection);
+
+            FillRoundRect(g, r, r.h * 0.5f, bg);
+            if (!primary) {
+                DrawRoundRectBorder(g, r, r.h * 0.5f, bd, Sf(1.1f));
+            }
+            DrawThemedMenuIcon(g, ic, r.x + Sf(14.5f), r.y + r.h * 0.5f, Sf(11.8f), icCol);
+            Gdiplus::SolidBrush txBr(tc);
+            g.DrawString(txt, -1, &fBtn,
+                         Gdiplus::RectF(r.x + Sf(25.5f), r.y, r.w - Sf(28.0f), r.h),
+                         &sf, &txBr);
+        };
+
+        const auto& Q = g_app.quickLayout;
+        drawQuickBtn(Q.btnHide,    QuickBarBtnId::Hide,    ThemedMenuIcon::Hide,    L"隱藏",     false);
+        drawQuickBtn(Q.btnIsolate, QuickBarBtnId::Isolate, ThemedMenuIcon::Isolate, L"獨顯",     false);
+        drawQuickBtn(Q.btnMeasure, QuickBarBtnId::Measure, ThemedMenuIcon::Measure, L"尺寸模式", true);
+    }
+
+    BitBlt(hdc, 0, 0, w, h, memDC, 0, 0, SRCCOPY);
+    SelectObject(memDC, oldBmp);
+    DeleteObject(memBmp);
+    DeleteDC(memDC);
+}
+
+static LRESULT CALLBACK QuickBarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hwnd, &ps);
+            PaintQuickBar(hwnd, hdc);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_SETCURSOR:
+            if (LOWORD(lParam) == HTCLIENT) {
+                SetCursor(LoadCursor(nullptr, g_app.quickHover != QuickBarBtnId::None ? IDC_HAND : IDC_ARROW));
+                return TRUE;
+            }
+            break;
+        case WM_MOUSEMOVE: {
+            if (!g_app.quickTracking) {
+                TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hwnd, 0};
+                TrackMouseEvent(&tme);
+                g_app.quickTracking = true;
+            }
+            QuickBarBtnId hit = HitTestQuickBar(static_cast<float>(GET_X_LPARAM(lParam)),
+                                                static_cast<float>(GET_Y_LPARAM(lParam)));
+            if (hit != g_app.quickHover) {
+                g_app.quickHover = hit;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        case WM_MOUSELEAVE:
+            g_app.quickTracking = false;
+            if (g_app.quickHover != QuickBarBtnId::None) {
+                g_app.quickHover = QuickBarBtnId::None;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        case WM_LBUTTONDOWN: {
+            if (g_app.isLoading.load() || g_app.selectedParts.empty()) return 0;
+            QuickBarBtnId hit = HitTestQuickBar(static_cast<float>(GET_X_LPARAM(lParam)),
+                                                static_cast<float>(GET_Y_LPARAM(lParam)));
+            if (hit == QuickBarBtnId::Hide) {
+                HideQuickBar();
+                const int n = static_cast<int>(g_app.parts.size());
+                for (int idx : g_app.selectedParts) {
+                    if (idx >= 0 && idx < n) {
+                        g_app.parts[static_cast<size_t>(idx)].visible = false;
+                    }
+                }
+                RepaintTopBarNow();
+                RepaintPartsPanelNow();
+                SchedulePartsVisibilityApply(false, L"隱藏零件");
+            } else if (hit == QuickBarBtnId::Isolate) {
+                HideQuickBar();
+                for (int i = 0; i < static_cast<int>(g_app.parts.size()); ++i) {
+                    g_app.parts[static_cast<size_t>(i)].visible = IsPartSelected(i);
+                }
+                RepaintTopBarNow();
+                RepaintPartsPanelNow();
+                SchedulePartsVisibilityApply(true, L"獨顯零件");
+            } else if (hit == QuickBarBtnId::Measure) {
+                std::vector<int> targets = g_app.selectedParts;
+                EnterMeasureMode(targets);
+            }
+            return 0;
+        }
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+// -----------------------------------------------------------------------------
+// Top Creo-Style Measure Toolbar (距離 / 半徑 / 長度 / 角度 / 外觀立方體 / 退出)
+// -----------------------------------------------------------------------------
+
+static void ComputeMeasureBarLayout(int w, int h) {
+    auto& M = g_app.measureLayout;
+    const float bh = Sf(28.0f);
+    const float by = (static_cast<float>(h) - bh) * 0.5f;
+    const float gap = Sf(6.0f);
+    float x = Sf(12.0f);
+
+    M.badgeTitle  = {x, by, Sf(82.0f), bh}; x += M.badgeTitle.w + Sf(10.0f);
+    M.btnDistance = {x, by, Sf(68.0f), bh}; x += M.btnDistance.w + gap;
+    M.btnRadius   = {x, by, Sf(76.0f), bh}; x += M.btnRadius.w + gap;
+    M.btnLength   = {x, by, Sf(68.0f), bh}; x += M.btnLength.w + gap;
+    M.btnAngle    = {x, by, Sf(68.0f), bh}; x += M.btnAngle.w + Sf(12.0f);
+    M.btnBBox     = {x, by, Sf(130.0f), bh}; x += M.btnBBox.w + Sf(10.0f);
+    M.btnClear    = {x, by, Sf(56.0f), bh};
+
+    const float exitW = Sf(118.0f);
+    M.btnExit = {static_cast<float>(w) - Sf(12.0f) - exitW, by, exitW, bh};
+}
+
+static MeasureBarBtnId HitTestMeasureBar(float mx, float my) {
+    const auto& M = g_app.measureLayout;
+    const float rightLimit = M.btnExit.x - Sf(6.0f);
+    if (M.btnExit.Contains(mx, my)) return MeasureBarBtnId::ExitMeasure;
+    if (M.btnDistance.Contains(mx, my) && M.btnDistance.x + M.btnDistance.w < rightLimit) return MeasureBarBtnId::ToolDistance;
+    if (M.btnRadius.Contains(mx, my) && M.btnRadius.x + M.btnRadius.w < rightLimit) return MeasureBarBtnId::ToolRadius;
+    if (M.btnLength.Contains(mx, my) && M.btnLength.x + M.btnLength.w < rightLimit) return MeasureBarBtnId::ToolLength;
+    if (M.btnAngle.Contains(mx, my) && M.btnAngle.x + M.btnAngle.w < rightLimit) return MeasureBarBtnId::ToolAngle;
+    if (M.btnBBox.Contains(mx, my) && M.btnBBox.x + M.btnBBox.w < rightLimit) return MeasureBarBtnId::ToggleBBox;
+    if (M.btnClear.Contains(mx, my) && M.btnClear.x + M.btnClear.w < rightLimit) return MeasureBarBtnId::ClearMeasure;
+    return MeasureBarBtnId::None;
+}
+
+static void PaintMeasureBar(HWND hwnd, HDC hdc) {
+    RECT rc;
+    GetClientRect(hwnd, &rc);
+    const int w = std::max(1, static_cast<int>(rc.right - rc.left));
+    const int h = std::max(1, static_cast<int>(rc.bottom - rc.top));
+    ComputeMeasureBarLayout(w, h);
+
+    HDC memDC = CreateCompatibleDC(hdc);
+    HBITMAP memBmp = CreateCompatibleBitmap(hdc, w, h);
+    HBITMAP oldBmp = static_cast<HBITMAP>(SelectObject(memDC, memBmp));
+
+    {
+        Gdiplus::Graphics g(memDC);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+
+        // Warm peach-tinted toolbar surface clearly linked to the app's Orange + Cream palette
+        Gdiplus::SolidBrush bgBr(Gdiplus::Color(255, 248, 236, 222));
+        g.FillRectangle(&bgBr, 0, 0, w, h);
+        Gdiplus::Pen botPen(kColCardBorder, 1.0f);
+        g.DrawLine(&botPen, 0.0f, static_cast<float>(h - 1), static_cast<float>(w), static_cast<float>(h - 1));
+
+        Gdiplus::FontFamily ff(L"Microsoft JhengHei");
+        Gdiplus::Font fBtn(&ff, Sf(11.8f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font fBadge(&ff, Sf(11.5f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+
+        const auto& M = g_app.measureLayout;
+        const float rightLimit = M.btnExit.x - Sf(6.0f);
+
+        // Orange Measure Mode title pill
+        FillRoundRect(g, M.badgeTitle, M.badgeTitle.h * 0.5f, kColOrange);
+        DrawThemedMenuIcon(g, ThemedMenuIcon::Measure,
+                           M.badgeTitle.x + Sf(14.0f), M.badgeTitle.y + M.badgeTitle.h * 0.5f,
+                           Sf(11.5f), kColWhite);
+        Gdiplus::StringFormat sfC;
+        sfC.SetAlignment(Gdiplus::StringAlignmentCenter);
+        sfC.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        Gdiplus::SolidBrush whiteBr(kColWhite);
+        g.DrawString(L"尺寸模式", -1, &fBadge,
+                     Gdiplus::RectF(M.badgeTitle.x + Sf(20.0f), M.badgeTitle.y, M.badgeTitle.w - Sf(24.0f), M.badgeTitle.h),
+                     &sfC, &whiteBr);
+
+        auto drawToolPill = [&](const UiRect& r, MeasureBarBtnId id, bool active, const wchar_t* txt) {
+            if (r.x + r.w > rightLimit) return;
+            const bool hov = (g_app.measureHover == id);
+            Gdiplus::Color bg = active ? kColDark : (hov ? kColOrangeSoft : kColCardBg);
+            Gdiplus::Color bd = active ? kColDark : (hov ? kColOrange : kColCardBorder);
+            Gdiplus::Color tc = active ? kColWhite : (hov ? kColOrangeText : kColDark);
+            DrawPillButton(g, r, txt, fBtn, bg, bd, tc, !active);
+        };
+
+        drawToolPill(M.btnDistance, MeasureBarBtnId::ToolDistance, g_app.measureTool == MeasureTool::Distance, L"距離");
+        drawToolPill(M.btnRadius,   MeasureBarBtnId::ToolRadius,   g_app.measureTool == MeasureTool::Radius,   L"半徑 / Ø");
+        drawToolPill(M.btnLength,   MeasureBarBtnId::ToolLength,   g_app.measureTool == MeasureTool::Length,   L"長度");
+        drawToolPill(M.btnAngle,    MeasureBarBtnId::ToolAngle,    g_app.measureTool == MeasureTool::Angle,    L"角度");
+
+        // Divider + Bounding Box (Max Envelope LxWxH) toggle pill
+        Gdiplus::Pen divPen(kColDivider, 1.0f);
+        if (M.btnBBox.x + M.btnBBox.w < rightLimit) {
+            float sepX = M.btnAngle.x + M.btnAngle.w + Sf(6.0f);
+            g.DrawLine(&divPen, sepX, Sf(9.0f), sepX, static_cast<float>(h) - Sf(9.0f));
+
+            const bool on = g_app.measureShowBBox;
+            const bool hov = (g_app.measureHover == MeasureBarBtnId::ToggleBBox);
+            Gdiplus::Color bg = on ? kColOrange : (hov ? kColOrangeSoft : kColCardBg);
+            Gdiplus::Color bd = (on || hov) ? kColOrange : kColCardBorder;
+            Gdiplus::Color tc = on ? kColWhite : (hov ? kColOrangeText : kColDark);
+            FillRoundRect(g, M.btnBBox, M.btnBBox.h * 0.5f, bg);
+            if (!on) DrawRoundRectBorder(g, M.btnBBox, M.btnBBox.h * 0.5f, bd, Sf(1.2f));
+            const float dotD = Sf(6.5f);
+            Gdiplus::SolidBrush dotBr(on ? kColWhite : kColToggleOff);
+            g.FillEllipse(&dotBr, M.btnBBox.x + Sf(10.0f), M.btnBBox.y + (M.btnBBox.h - dotD) * 0.5f, dotD, dotD);
+            Gdiplus::SolidBrush txBr(tc);
+            g.DrawString(L"外觀立方體 L×W×H", -1, &fBtn,
+                         Gdiplus::RectF(M.btnBBox.x + Sf(17.0f), M.btnBBox.y, M.btnBBox.w - Sf(22.0f), M.btnBBox.h),
+                         &sfC, &txBr);
+        }
+
+        if (M.btnClear.x + M.btnClear.w < rightLimit) {
+            const bool hov = (g_app.measureHover == MeasureBarBtnId::ClearMeasure);
+            DrawPillButton(g, M.btnClear, L"清除", fBtn,
+                           hov ? kColOrangeSoft : kColCardBg,
+                           hov ? kColOrange : kColCardBorder,
+                           hov ? kColOrangeText : kColSection, true);
+        }
+
+        // Right-aligned Exit Measure Mode pill
+        const bool eHov = (g_app.measureHover == MeasureBarBtnId::ExitMeasure);
+        DrawPillButton(g, M.btnExit, L"退出尺寸模式", fBtn,
+                       eHov ? kColOrange : kColDark,
+                       eHov ? kColOrange : kColDark,
+                       kColWhite, false);
+    }
+
+    BitBlt(hdc, 0, 0, w, h, memDC, 0, 0, SRCCOPY);
+    SelectObject(memDC, oldBmp);
+    DeleteObject(memBmp);
+    DeleteDC(memDC);
+}
+
+static LRESULT CALLBACK MeasureBarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hwnd, &ps);
+            PaintMeasureBar(hwnd, hdc);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_SETCURSOR:
+            if (LOWORD(lParam) == HTCLIENT) {
+                SetCursor(LoadCursor(nullptr, g_app.measureHover != MeasureBarBtnId::None ? IDC_HAND : IDC_ARROW));
+                return TRUE;
+            }
+            break;
+        case WM_MOUSEMOVE: {
+            if (!g_app.measureTracking) {
+                TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hwnd, 0};
+                TrackMouseEvent(&tme);
+                g_app.measureTracking = true;
+            }
+            MeasureBarBtnId hit = HitTestMeasureBar(static_cast<float>(GET_X_LPARAM(lParam)),
+                                                    static_cast<float>(GET_Y_LPARAM(lParam)));
+            if (hit != g_app.measureHover) {
+                g_app.measureHover = hit;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        case WM_MOUSELEAVE:
+            g_app.measureTracking = false;
+            if (g_app.measureHover != MeasureBarBtnId::None) {
+                g_app.measureHover = MeasureBarBtnId::None;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        case WM_LBUTTONDOWN: {
+            MeasureBarBtnId hit = HitTestMeasureBar(static_cast<float>(GET_X_LPARAM(lParam)),
+                                                    static_cast<float>(GET_Y_LPARAM(lParam)));
+            switch (hit) {
+                case MeasureBarBtnId::ToolDistance: SetMeasureTool(MeasureTool::Distance); break;
+                case MeasureBarBtnId::ToolRadius:   SetMeasureTool(MeasureTool::Radius); break;
+                case MeasureBarBtnId::ToolLength:   SetMeasureTool(MeasureTool::Length); break;
+                case MeasureBarBtnId::ToolAngle:    SetMeasureTool(MeasureTool::Angle); break;
+                case MeasureBarBtnId::ToggleBBox:   ToggleMeasureBBox(); break;
+                case MeasureBarBtnId::ClearMeasure: ClearMeasureEntities(true); break;
+                case MeasureBarBtnId::ExitMeasure:  ExitMeasureMode(true); break;
+                default: break;
+            }
+            return 0;
+        }
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+// -----------------------------------------------------------------------------
+// Floating Bottom-Left Measurement Result & Max-Envelope Readout Card
+// -----------------------------------------------------------------------------
+
+static UiRect GetMeasureCardCopyRect(int w, int h) {
+    const float bw = Sf(78.0f);
+    const float bh = Sf(26.0f);
+    return {static_cast<float>(w) - Sf(12.0f) - bw, Sf(10.0f), bw, bh};
+}
+
+static void PaintMeasureCard(HWND hwnd, HDC hdc) {
+    RECT rc;
+    GetClientRect(hwnd, &rc);
+    const int w = std::max(1, static_cast<int>(rc.right - rc.left));
+    const int h = std::max(1, static_cast<int>(rc.bottom - rc.top));
+
+    HDC memDC = CreateCompatibleDC(hdc);
+    HBITMAP memBmp = CreateCompatibleBitmap(hdc, w, h);
+    HBITMAP oldBmp = static_cast<HBITMAP>(SelectObject(memDC, memBmp));
+
+    {
+        Gdiplus::Graphics g(memDC);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+
+        const float rad = Sf(14.0f);
+        UiRect fullRc = {0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h)};
+        FillRoundRect(g, fullRc, rad, kColCardBg);
+        UiRect bdRc = {0.75f, 0.75f, static_cast<float>(w) - 1.5f, static_cast<float>(h) - 1.5f};
+        DrawRoundRectBorder(g, bdRc, rad - 0.5f, kColCardBorder, Sf(1.4f));
+
+        // Left vertical signature orange accent bar
+        UiRect accentBar = {Sf(8.0f), Sf(10.0f), Sf(4.0f), static_cast<float>(h) - Sf(20.0f)};
+        FillRoundRect(g, accentBar, Sf(2.0f), kColOrange);
+
+        Gdiplus::FontFamily ff(L"Microsoft JhengHei");
+        Gdiplus::Font fMain(&ff, Sf(13.5f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font fSub(&ff, Sf(11.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font fBtn(&ff, Sf(11.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+
+        Gdiplus::StringFormat sfL;
+        sfL.SetAlignment(Gdiplus::StringAlignmentNear);
+        sfL.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        sfL.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+        sfL.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+
+        const UiRect copyRc = GetMeasureCardCopyRect(w, h);
+        const float textW = copyRc.x - Sf(26.0f);
+
+        Gdiplus::SolidBrush mainBr(kColOrangeText);
+        g.DrawString(g_app.measureResultPrimary.c_str(), -1, &fMain,
+                     Gdiplus::RectF(Sf(19.0f), Sf(7.0f), textW, Sf(22.0f)),
+                     &sfL, &mainBr);
+
+        Gdiplus::SolidBrush subBr(kColSection);
+        g.DrawString(g_app.measureResultDetail.c_str(), -1, &fSub,
+                     Gdiplus::RectF(Sf(19.0f), Sf(29.0f), static_cast<float>(w) - Sf(30.0f), Sf(18.0f)),
+                     &sfL, &subBr);
+
+        // Max Outer Bounding Box Envelope bar (L x W x H mm)
+        UiRect envRc = {Sf(19.0f), Sf(50.0f), static_cast<float>(w) - Sf(30.0f), Sf(22.0f)};
+        FillRoundRect(g, envRc, Sf(6.0f), kColFooterBg);
+        std::wostringstream envText;
+        if (g_app.measureHasBBox) {
+            envText << L"最大外觀 (L×W×H)：X " << FormatMm(g_app.measureBBoxDX)
+                    << L"  ×  Y " << FormatMm(g_app.measureBBoxDY)
+                    << L"  ×  Z " << FormatMm(g_app.measureBBoxDZ) << L" mm";
+        } else {
+            envText << L"零件：" << g_app.measurePartTitle;
+        }
+        Gdiplus::SolidBrush darkBr(kColDark);
+        g.DrawString(envText.str().c_str(), -1, &fSub,
+                     Gdiplus::RectF(envRc.x + Sf(8.0f), envRc.y, envRc.w - Sf(16.0f), envRc.h),
+                     &sfL, &darkBr);
+
+        // Copy measurement value button
+        if (!g_app.measureCopyText.empty()) {
+            const bool hov = g_app.measureCardHoverCopy;
+            Gdiplus::Color bg = g_app.measureCardCopiedFlash
+                                    ? kColSuccess
+                                    : (hov ? kColOrange : kColOrangeSoft);
+            Gdiplus::Color tc = (g_app.measureCardCopiedFlash || hov) ? kColWhite : kColOrangeText;
+            DrawPillButton(g, copyRc,
+                           g_app.measureCardCopiedFlash ? L"已複製!" : L"複製數值",
+                           fBtn, bg, kColOrange, tc, !g_app.measureCardCopiedFlash && !hov);
+        }
+    }
+
+    BitBlt(hdc, 0, 0, w, h, memDC, 0, 0, SRCCOPY);
+    SelectObject(memDC, oldBmp);
+    DeleteObject(memBmp);
+    DeleteDC(memDC);
+}
+
+static LRESULT CALLBACK MeasureCardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hwnd, &ps);
+            PaintMeasureCard(hwnd, hdc);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_SETCURSOR:
+            if (LOWORD(lParam) == HTCLIENT) {
+                SetCursor(LoadCursor(nullptr, g_app.measureCardHoverCopy ? IDC_HAND : IDC_ARROW));
+                return TRUE;
+            }
+            break;
+        case WM_MOUSEMOVE: {
+            if (!g_app.measureCardTracking) {
+                TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hwnd, 0};
+                TrackMouseEvent(&tme);
+                g_app.measureCardTracking = true;
+            }
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            UiRect copyRc = GetMeasureCardCopyRect(static_cast<int>(rc.right - rc.left),
+                                                   static_cast<int>(rc.bottom - rc.top));
+            bool hov = !g_app.measureCopyText.empty() &&
+                       copyRc.Contains(static_cast<float>(GET_X_LPARAM(lParam)),
+                                       static_cast<float>(GET_Y_LPARAM(lParam)));
+            if (hov != g_app.measureCardHoverCopy) {
+                g_app.measureCardHoverCopy = hov;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        case WM_MOUSELEAVE:
+            g_app.measureCardTracking = false;
+            if (g_app.measureCardHoverCopy) {
+                g_app.measureCardHoverCopy = false;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        case WM_LBUTTONDOWN: {
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            UiRect copyRc = GetMeasureCardCopyRect(static_cast<int>(rc.right - rc.left),
+                                                   static_cast<int>(rc.bottom - rc.top));
+            if (!g_app.measureCopyText.empty() &&
+                copyRc.Contains(static_cast<float>(GET_X_LPARAM(lParam)),
+                                static_cast<float>(GET_Y_LPARAM(lParam)))) {
+                if (CopyTextToClipboard(g_app.hwndMain, g_app.measureCopyText)) {
+                    g_app.measureCardCopiedFlash = true;
+                    SetStatusBadge(false, L"已複製尺寸：" + g_app.measureCopyText, true);
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+            }
+            return 0;
+        }
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+// -----------------------------------------------------------------------------
+// Dynamic Multi-Pane Window Layout (Sidebar | TopBar [+ MeasureBar] + 3D View | Parts)
 // -----------------------------------------------------------------------------
 
 static void LayoutMainChildWindows() {
@@ -6619,14 +8655,17 @@ static void LayoutMainChildWindows() {
 
     g_app.panelWidth = Si(328.0f);
     g_app.topBarHeight = Si(46.0f);
+    g_app.measureBarHeight = Si(42.0f);
     g_app.partsPanelWidth = Si(292.0f);
 
     const int leftW = g_app.panelWidth;
     const int topH = g_app.topBarHeight;
+    const int measureH = g_app.measureMode ? g_app.measureBarHeight : 0;
+    const int viewTop = topH + measureH;
     const int rightAreaW = std::max(1, totalW - leftW);
     const int partsW = (g_app.showPartsPanel && rightAreaW > Si(380.0f)) ? g_app.partsPanelWidth : 0;
     const int viewW = std::max(1, rightAreaW - partsW);
-    const int viewH = std::max(1, totalH - topH);
+    const int viewH = std::max(1, totalH - viewTop);
 
     if (g_app.hwndPanel) {
         MoveWindow(g_app.hwndPanel, 0, 0, leftW, totalH, TRUE);
@@ -6636,17 +8675,26 @@ static void LayoutMainChildWindows() {
         MoveWindow(g_app.hwndTopBar, leftW, 0, rightAreaW, topH, TRUE);
         InvalidateRect(g_app.hwndTopBar, nullptr, FALSE);
     }
+    if (g_app.hwndMeasureBar) {
+        if (measureH > 0) {
+            MoveWindow(g_app.hwndMeasureBar, leftW, topH, rightAreaW, measureH, TRUE);
+            ShowWindow(g_app.hwndMeasureBar, SW_SHOW);
+            InvalidateRect(g_app.hwndMeasureBar, nullptr, FALSE);
+        } else {
+            ShowWindow(g_app.hwndMeasureBar, SW_HIDE);
+        }
+    }
     if (g_app.hwndViewGL) {
-        MoveWindow(g_app.hwndViewGL, leftW, topH, viewW, viewH, TRUE);
+        MoveWindow(g_app.hwndViewGL, leftW, viewTop, viewW, viewH, TRUE);
     }
     if (g_app.hwndViewComp) {
-        MoveWindow(g_app.hwndViewComp, leftW, topH, viewW, viewH, TRUE);
+        MoveWindow(g_app.hwndViewComp, leftW, viewTop, viewW, viewH, TRUE);
     }
     if (g_app.hwndBgBar) {
         const int bgW = Si(236.0f);
         const int bgH = Si(34.0f);
         if (viewW >= bgW + Si(24.0f) && viewH >= bgH + Si(20.0f)) {
-            MoveWindow(g_app.hwndBgBar, leftW + Si(12.0f), topH + Si(10.0f), bgW, bgH, TRUE);
+            MoveWindow(g_app.hwndBgBar, leftW + Si(12.0f), viewTop + Si(10.0f), bgW, bgH, TRUE);
             HRGN rgn = CreateRoundRectRgn(0, 0, bgW + 1, bgH + 1, bgH, bgH);
             SetWindowRgn(g_app.hwndBgBar, rgn, TRUE);
             SetWindowPos(g_app.hwndBgBar, HWND_TOP, 0, 0, 0, 0,
@@ -6656,9 +8704,27 @@ static void LayoutMainChildWindows() {
             ShowWindow(g_app.hwndBgBar, SW_HIDE);
         }
     }
+    if (g_app.hwndMeasureCard) {
+        const int mcW = std::min(Si(460.0f), std::max(Si(280.0f), viewW - Si(24.0f)));
+        const int mcH = Si(80.0f);
+        if (g_app.measureMode && viewW >= Si(300.0f) && viewH >= mcH + Si(72.0f)) {
+            MoveWindow(g_app.hwndMeasureCard, leftW + Si(12.0f), viewTop + viewH - mcH - Si(12.0f), mcW, mcH, TRUE);
+            const int rPx = Si(28.0f);
+            HRGN rgn = CreateRoundRectRgn(0, 0, mcW + 1, mcH + 1, rPx, rPx);
+            SetWindowRgn(g_app.hwndMeasureCard, rgn, TRUE);
+            SetWindowPos(g_app.hwndMeasureCard, HWND_TOP, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+            InvalidateRect(g_app.hwndMeasureCard, nullptr, FALSE);
+        } else {
+            ShowWindow(g_app.hwndMeasureCard, SW_HIDE);
+        }
+    }
+    if (g_app.quickBarVisible) {
+        PositionQuickBar();
+    }
     if (g_app.hwndPartsPanel) {
         if (partsW > 0) {
-            MoveWindow(g_app.hwndPartsPanel, leftW + viewW, topH, partsW, viewH, TRUE);
+            MoveWindow(g_app.hwndPartsPanel, leftW + viewW, viewTop, partsW, viewH, TRUE);
             ShowWindow(g_app.hwndPartsPanel, SW_SHOW);
             InvalidateRect(g_app.hwndPartsPanel, nullptr, FALSE);
         } else {
@@ -6962,6 +9028,7 @@ static void ExecuteTopBarClick(TopBarItemId id) {
         SetStatusBadge(true, L"模型載入中，請稍候...", true);
         return;
     }
+    HideQuickBar();
     SafeInvoke([&]() {
         switch (id) {
             case TopBarItemId::BtnUndo:
@@ -7004,26 +9071,18 @@ static void ExecuteTopBarClick(TopBarItemId id) {
                 break;
             case TopBarItemId::BtnCopyImage: {
                 if (g_app.hwndInlineEdit) CloseInlinePxEditor(true);
-                HMENU hMenu = CreatePopupMenu();
-                if (!hMenu) {
-                    CopyCurrentViewToClipboard(CopyMode::Current);
-                    break;
-                }
-                AppendMenuW(hMenu, MF_STRING, 1, L"複製圖片（含目前背景）");
-                AppendMenuW(hMenu, MF_STRING, 2, L"複製 PNG（去背）");
-                AppendMenuW(hMenu, MF_STRING, 3, L"複製純線稿（無底色僅留黑線）");
-
+                std::vector<ThemedMenuItem> items = {
+                    {1, L"複製圖片（含目前背景）",     ThemedMenuIcon::CopyImg,  false},
+                    {2, L"複製 PNG（去背）",           ThemedMenuIcon::CopyPng,  false},
+                    {3, L"複製純線稿（無底色僅留黑線）", ThemedMenuIcon::CopyLine, false}
+                };
                 const auto& btn = g_app.topLayout.btnCopyImage;
                 POINT pt = {
                     static_cast<LONG>(std::lround(btn.x + btn.w)),
-                    static_cast<LONG>(std::lround(btn.y + btn.h + Sf(3.0f)))
+                    static_cast<LONG>(std::lround(btn.y + btn.h + Sf(4.0f)))
                 };
                 ClientToScreen(g_app.hwndTopBar, &pt);
-                SetForegroundWindow(g_app.hwndMain);
-                UINT cmd = TrackPopupMenuEx(
-                    hMenu, TPM_RIGHTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_LEFTBUTTON,
-                    pt.x, pt.y, g_app.hwndMain, nullptr);
-                DestroyMenu(hMenu);
+                UINT cmd = ShowThemedPopupMenu(g_app.hwndMain, pt, items, true);
 
                 if (cmd == 1) {
                     CopyCurrentViewToClipboard(CopyMode::Current);
@@ -7190,6 +9249,11 @@ static void ScrollPartsListToPart(int partIdx) {
 static void HandleViewportPartLeftClick(int x, int y) {
     if (g_app.isLoading.load() || g_app.parts.empty()) return;
 
+    if (g_app.measureMode) {
+        HandleMeasureViewportClick(x, y);
+        return;
+    }
+
     const bool ctrlDown = (GetKeyState(VK_CONTROL) < 0);
     int hit = PickPartAtViewportPoint(x, y);
     if (hit >= 0 && hit < static_cast<int>(g_app.parts.size())) {
@@ -7223,29 +9287,62 @@ static void HandleViewportPartLeftClick(int x, int y) {
         if (wasOpen || g_app.selectedParts.empty()) {
             RecompositeFromCache();
         }
-    } else if (!ctrlDown && !g_app.selectedParts.empty()) {
-        // Clicked empty canvas without Ctrl -> clear selection highlight cleanly
-        ClearSelectedParts();
-        RepaintPartsPanelNow();
-        RecompositeFromCache(L"已取消選取零件");
+
+        if (!g_app.selectedParts.empty()) {
+            ShowQuickBarAtViewportPoint(x, y);
+        } else {
+            HideQuickBar();
+        }
+    } else {
+        HideQuickBar();
+        if (!ctrlDown && !g_app.selectedParts.empty()) {
+            // Clicked empty canvas without Ctrl -> clear selection highlight cleanly
+            ClearSelectedParts();
+            RepaintPartsPanelNow();
+            RecompositeFromCache(L"已取消選取零件");
+        }
     }
 }
 
 static void HandleViewportPartRightClick(int x, int y) {
     if (g_app.isLoading.load() || g_app.parts.empty() || !g_app.hwndViewGL) return;
+    HideQuickBar();
 
-    int hit = PickPartAtViewportPoint(x, y);
     POINT pt = {x, y};
     ClientToScreen(g_app.hwndViewGL, &pt);
 
-    HMENU hMenu = CreatePopupMenu();
-    if (!hMenu) return;
+    if (g_app.measureMode) {
+        constexpr UINT CMD_M_CLEAR = 201;
+        constexpr UINT CMD_M_BBOX  = 202;
+        constexpr UINT CMD_M_EXIT  = 203;
+        std::vector<ThemedMenuItem> items = {
+            {CMD_M_CLEAR, L"清除目前量測標註", ThemedMenuIcon::ClearSel, false},
+            {CMD_M_BBOX,  g_app.measureShowBBox ? L"隱藏外觀立方體 (L×W×H)" : L"顯示外觀立方體 (L×W×H)",
+             ThemedMenuIcon::Measure, false},
+            {0, L"", ThemedMenuIcon::None, false},
+            {CMD_M_EXIT,  L"退出尺寸量測模式 (Esc)", ThemedMenuIcon::ShowAll, true}
+        };
+        UINT cmd = ShowThemedPopupMenu(g_app.hwndMain, pt, items, false);
+        if (cmd == CMD_M_CLEAR) {
+            ClearMeasureEntities(true);
+        } else if (cmd == CMD_M_BBOX) {
+            ToggleMeasureBBox();
+        } else if (cmd == CMD_M_EXIT) {
+            ExitMeasureMode(true);
+        }
+        return;
+    }
+
+    int hit = PickPartAtViewportPoint(x, y);
 
     constexpr UINT CMD_LOCATE    = 101;
     constexpr UINT CMD_HIDE      = 102;
     constexpr UINT CMD_ISOLATE   = 103;
     constexpr UINT CMD_CLEAR_SEL = 104;
     constexpr UINT CMD_SHOW_ALL  = 105;
+    constexpr UINT CMD_MEASURE   = 106;
+
+    std::vector<ThemedMenuItem> items;
 
     if (hit >= 0 && hit < static_cast<int>(g_app.parts.size())) {
         // Preserve multi-selection when right-clicking one of the already selected parts!
@@ -7264,39 +9361,43 @@ static void HandleViewportPartRightClick(int x, int y) {
 
         const size_t selN = g_app.selectedParts.size();
         if (selN > 1) {
-            std::wostringstream sHide, sIso;
+            std::wostringstream sHide, sIso, sMeas;
             sHide << L"隱藏已選取的 " << selN << L" 個零件";
             sIso  << L"獨顯已選取的 " << selN << L" 個零件（並自動置中）";
-            AppendMenuW(hMenu, MF_STRING, CMD_HIDE,      sHide.str().c_str());
-            AppendMenuW(hMenu, MF_STRING, CMD_ISOLATE,   sIso.str().c_str());
-            AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-            AppendMenuW(hMenu, MF_STRING, CMD_CLEAR_SEL, L"取消全部選取");
-            AppendMenuW(hMenu, MF_STRING, CMD_SHOW_ALL,  L"顯示全部零件");
+            sMeas << L"尺寸模式｜量測這 " << selN << L" 個零件";
+            items.push_back({CMD_HIDE,      sHide.str(), ThemedMenuIcon::Hide,     false});
+            items.push_back({CMD_ISOLATE,   sIso.str(),  ThemedMenuIcon::Isolate,  false});
+            items.push_back({CMD_MEASURE,   sMeas.str(), ThemedMenuIcon::Measure,  true});
+            items.push_back({0, L"", ThemedMenuIcon::None, false});
+            items.push_back({CMD_CLEAR_SEL, L"取消全部選取", ThemedMenuIcon::ClearSel, false});
+            items.push_back({CMD_SHOW_ALL,  L"顯示全部零件", ThemedMenuIcon::ShowAll,  false});
         } else {
             const std::wstring& nm = g_app.parts[static_cast<size_t>(hit)].name;
-            AppendMenuW(hMenu, MF_STRING, CMD_LOCATE,    (L"在模型樹中定位：" + nm).c_str());
-            AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-            AppendMenuW(hMenu, MF_STRING, CMD_HIDE,      L"隱藏此零件");
-            AppendMenuW(hMenu, MF_STRING, CMD_ISOLATE,   L"獨顯此零件（並自動置中）");
-            AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-            AppendMenuW(hMenu, MF_STRING, CMD_SHOW_ALL,  L"顯示全部零件");
+            items.push_back({CMD_LOCATE,    L"在模型樹中定位：" + nm, ThemedMenuIcon::Locate,  false});
+            items.push_back({0, L"", ThemedMenuIcon::None, false});
+            items.push_back({CMD_HIDE,      L"隱藏此零件",             ThemedMenuIcon::Hide,    false});
+            items.push_back({CMD_ISOLATE,   L"獨顯此零件（並自動置中）", ThemedMenuIcon::Isolate, false});
+            items.push_back({CMD_MEASURE,   L"尺寸模式（單獨量測）",     ThemedMenuIcon::Measure, true});
+            items.push_back({0, L"", ThemedMenuIcon::None, false});
+            items.push_back({CMD_SHOW_ALL,  L"顯示全部零件",           ThemedMenuIcon::ShowAll, false});
         }
     } else if (!g_app.selectedParts.empty()) {
         const size_t selN = g_app.selectedParts.size();
-        std::wostringstream sHide, sIso;
+        std::wostringstream sHide, sIso, sMeas;
         sHide << L"隱藏已選取的 " << selN << L" 個零件";
         sIso  << L"獨顯已選取的 " << selN << L" 個零件";
-        AppendMenuW(hMenu, MF_STRING, CMD_HIDE,      sHide.str().c_str());
-        AppendMenuW(hMenu, MF_STRING, CMD_ISOLATE,   sIso.str().c_str());
-        AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(hMenu, MF_STRING, CMD_CLEAR_SEL, L"取消全部選取");
-        AppendMenuW(hMenu, MF_STRING, CMD_SHOW_ALL,  L"顯示全部零件");
+        sMeas << L"尺寸模式｜量測已選取零件";
+        items.push_back({CMD_HIDE,      sHide.str(), ThemedMenuIcon::Hide,     false});
+        items.push_back({CMD_ISOLATE,   sIso.str(),  ThemedMenuIcon::Isolate,  false});
+        items.push_back({CMD_MEASURE,   sMeas.str(), ThemedMenuIcon::Measure,  true});
+        items.push_back({0, L"", ThemedMenuIcon::None, false});
+        items.push_back({CMD_CLEAR_SEL, L"取消全部選取", ThemedMenuIcon::ClearSel, false});
+        items.push_back({CMD_SHOW_ALL,  L"顯示全部零件", ThemedMenuIcon::ShowAll,  false});
     } else {
-        AppendMenuW(hMenu, MF_STRING, CMD_SHOW_ALL, L"顯示全部零件");
+        items.push_back({CMD_SHOW_ALL, L"顯示全部零件", ThemedMenuIcon::ShowAll, false});
     }
 
-    UINT cmd = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, g_app.hwndMain, nullptr);
-    DestroyMenu(hMenu);
+    UINT cmd = ShowThemedPopupMenu(g_app.hwndMain, pt, items, false);
 
     if (cmd == CMD_LOCATE && hit >= 0) {
         if (!g_app.showPartsPanel) {
@@ -7328,6 +9429,9 @@ static void HandleViewportPartRightClick(int x, int y) {
         RepaintTopBarNow();
         RepaintPartsPanelNow();
         SchedulePartsVisibilityApply(true, L"獨顯零件");
+    } else if (cmd == CMD_MEASURE && !g_app.selectedParts.empty()) {
+        std::vector<int> targets = g_app.selectedParts;
+        EnterMeasureMode(targets);
     } else if (cmd == CMD_CLEAR_SEL) {
         ClearSelectedParts();
         RepaintPartsPanelNow();
@@ -7890,6 +9994,7 @@ static LRESULT CALLBACK PartsPanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
         }
         case WM_LBUTTONDOWN: {
             if (g_app.isLoading.load()) return 0;
+            HideQuickBar();
             PartsActionId act;
             int row;
             bool iso, cb, chev;
@@ -7901,11 +10006,13 @@ static LRESULT CALLBACK PartsPanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
                 LayoutMainChildWindows();
                 RepaintTopBarNow();
             } else if (act == PartsActionId::ShowAll) {
+                if (g_app.measureMode) ExitMeasureMode(false);
                 for (auto& p : g_app.parts) p.visible = true;
                 InvalidateRect(hwnd, nullptr, FALSE);
                 RepaintTopBarNow();
                 SchedulePartsVisibilityApply(true, L"顯示全部零件");
             } else if (act == PartsActionId::HideAll) {
+                if (g_app.measureMode) ExitMeasureMode(false);
                 for (auto& p : g_app.parts) p.visible = false;
                 InvalidateRect(hwnd, nullptr, FALSE);
                 RepaintTopBarNow();
@@ -7915,6 +10022,7 @@ static LRESULT CALLBACK PartsPanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
                 InvalidateRect(hwnd, nullptr, FALSE);
                 RecompositeFromCache(L"已取消選取零件");
             } else if (act == PartsActionId::SelToggleVis && !g_app.selectedParts.empty()) {
+                if (g_app.measureMode) ExitMeasureMode(false);
                 const bool targetVis = (CountVisibleSelectedParts() == 0);
                 const int n = static_cast<int>(g_app.parts.size());
                 for (int idx : g_app.selectedParts) {
@@ -7926,6 +10034,7 @@ static LRESULT CALLBACK PartsPanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
                 RepaintTopBarNow();
                 SchedulePartsVisibilityApply(false, targetVis ? L"顯示選取零件" : L"隱藏選取零件");
             } else if (act == PartsActionId::SelIsolate && !g_app.selectedParts.empty()) {
+                if (g_app.measureMode) ExitMeasureMode(false);
                 for (int i = 0; i < static_cast<int>(g_app.parts.size()); ++i) {
                     g_app.parts[static_cast<size_t>(i)].visible = IsPartSelected(i);
                 }
@@ -7943,6 +10052,7 @@ static LRESULT CALLBACK PartsPanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
                     RebuildVisibleTreeRows();
                     InvalidateRect(hwnd, nullptr, FALSE);
                 } else if (iso) {
+                    if (g_app.measureMode) ExitMeasureMode(false);
                     // Isolate single part OR entire sub-assembly and auto-zoom right to it!
                     std::vector<int> targetIds;
                     CollectDescendantParts(nodeIdx, targetIds);
@@ -7957,6 +10067,7 @@ static LRESULT CALLBACK PartsPanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
                         SchedulePartsVisibilityApply(true, nd.isAssembly ? L"獨顯組件" : L"獨顯零件");
                     }
                 } else if (cb) {
+                    if (g_app.measureMode) ExitMeasureMode(false);
                     // Checkbox toggles single part OR entire sub-assembly
                     std::vector<int> targetIds;
                     CollectDescendantParts(nodeIdx, targetIds);
@@ -8163,6 +10274,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     g_app.dpiScale = g_app.baseDpiScale;
     g_app.panelWidth = Si(328.0f);
     g_app.topBarHeight = Si(46.0f);
+    g_app.measureBarHeight = Si(42.0f);
     g_app.partsPanelWidth = Si(292.0f);
 
     HICON hIconBig = static_cast<HICON>(LoadImageW(
@@ -8196,6 +10308,13 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     wcTopBar.hCursor = LoadCursor(nullptr, IDC_ARROW);
     RegisterClassW(&wcTopBar);
 
+    WNDCLASSW wcMeasureBar = {};
+    wcMeasureBar.lpfnWndProc = MeasureBarWndProc;
+    wcMeasureBar.hInstance = hInstance;
+    wcMeasureBar.lpszClassName = L"IDLineViewerMeasureBar";
+    wcMeasureBar.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    RegisterClassW(&wcMeasureBar);
+
     WNDCLASSW wcParts = {};
     wcParts.style = CS_DBLCLKS;
     wcParts.lpfnWndProc = PartsPanelWndProc;
@@ -8224,6 +10343,20 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     wcBgBar.lpszClassName = L"IDLineViewerBgBar";
     wcBgBar.hCursor = LoadCursor(nullptr, IDC_ARROW);
     RegisterClassW(&wcBgBar);
+
+    WNDCLASSW wcQuickBar = {};
+    wcQuickBar.lpfnWndProc = QuickBarWndProc;
+    wcQuickBar.hInstance = hInstance;
+    wcQuickBar.lpszClassName = L"IDLineViewerQuickBar";
+    wcQuickBar.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    RegisterClassW(&wcQuickBar);
+
+    WNDCLASSW wcMeasureCard = {};
+    wcMeasureCard.lpfnWndProc = MeasureCardWndProc;
+    wcMeasureCard.hInstance = hInstance;
+    wcMeasureCard.lpszClassName = L"IDLineViewerMeasureCard";
+    wcMeasureCard.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    RegisterClassW(&wcMeasureCard);
 
     // Automatically adapt initial window dimensions to each user's monitor work area
     RECT wa = {0, 0, 1440, 900};
@@ -8256,6 +10389,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         g_app.panelWidth, 0, 600, g_app.topBarHeight,
         g_app.hwndMain, nullptr, hInstance, nullptr);
 
+    g_app.hwndMeasureBar = CreateWindowExW(
+        0, L"IDLineViewerMeasureBar", L"",
+        WS_CHILD | WS_CLIPSIBLINGS,
+        g_app.panelWidth, g_app.topBarHeight, 600, g_app.measureBarHeight,
+        g_app.hwndMain, nullptr, hInstance, nullptr);
+
     g_app.hwndPartsPanel = CreateWindowExW(
         0, L"IDLineViewerPartsPanel", L"",
         WS_CHILD | WS_CLIPSIBLINGS,
@@ -8281,6 +10420,18 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         g_app.panelWidth + Si(12.0f), g_app.topBarHeight + Si(10.0f), Si(236.0f), Si(34.0f),
         g_app.hwndMain, nullptr, hInstance, nullptr);
     SetWindowPos(g_app.hwndBgBar, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+
+    g_app.hwndQuickBar = CreateWindowExW(
+        0, L"IDLineViewerQuickBar", L"",
+        WS_CHILD | WS_CLIPSIBLINGS,
+        g_app.panelWidth + Si(40.0f), g_app.topBarHeight + Si(40.0f), Si(230.0f), Si(34.0f),
+        g_app.hwndMain, nullptr, hInstance, nullptr);
+
+    g_app.hwndMeasureCard = CreateWindowExW(
+        0, L"IDLineViewerMeasureCard", L"",
+        WS_CHILD | WS_CLIPSIBLINGS,
+        g_app.panelWidth + Si(14.0f), g_app.topBarHeight + Si(100.0f), Si(350.0f), Si(94.0f),
+        g_app.hwndMain, nullptr, hInstance, nullptr);
 
     LayoutMainChildWindows();
 
@@ -8349,10 +10500,15 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     while (GetMessageW(&msg, nullptr, 0, 0)) {
         const bool editingPx = (g_app.hwndInlineEdit != nullptr && GetFocus() == g_app.hwndInlineEdit);
         if (!editingPx && msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
-            if (!g_app.selectedParts.empty()) {
-                ClearSelectedParts();
-                RepaintPartsPanelNow();
-                RecompositeFromCache(L"已取消選取零件");
+            if (g_app.measureMode) {
+                ExitMeasureMode(true);
+            } else {
+                HideQuickBar();
+                if (!g_app.selectedParts.empty()) {
+                    ClearSelectedParts();
+                    RepaintPartsPanelNow();
+                    RecompositeFromCache(L"已取消選取零件");
+                }
             }
             continue;
         }
