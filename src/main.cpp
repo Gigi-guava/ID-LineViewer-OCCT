@@ -8733,7 +8733,7 @@ static void LayoutMainChildWindows() {
     }
 }
 
-static void SchedulePartsVisibilityApply(bool refitCamera, const std::wstring& historyLabel = L"") {
+static void SchedulePartsVisibilityApply(bool refitCamera, const std::wstring& historyLabel) {
     // 0ms instant O(K_changed) visibility update in Pure Viewer mode;
     // immediate live OpenGL feedback + 70ms debounced 2x silhouette in Line-Art mode!
     const bool debounceLineArt = (!refitCamera && g_app.lineArtMode);
