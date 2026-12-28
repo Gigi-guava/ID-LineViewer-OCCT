@@ -13,20 +13,43 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Create cache directory
+      - name: Resolve runner and vcpkg cache key
+        id: vcpkg-env
         shell: pwsh
-        run: New-Item -ItemType Directory -Force -Path "$env:VCPKG_DEFAULT_BINARY_CACHE"
+        run: |
+          $img = if ($env:ImageVersion) { $env:ImageVersion } else { "unknown" }
+          $vcpkgSha = (git -C "$env:VCPKG_INSTALLATION_ROOT" rev-parse --short HEAD 2>$null)
+          if (-not $vcpkgSha) { $vcpkgSha = "unknown" }
+          $envKey = "$img-$vcpkgSha"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "env_key=$envKey"
+          Write-Host "Resolved vcpkg cache env_key: $envKey"
+
+      - name: Create cache directory and Release-only triplet
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "$env:VCPKG_DEFAULT_BINARY_CACHE" | Out-Null
+          New-Item -ItemType Directory -Force -Path "vcpkg_triplets" | Out-Null
+          @(
+            'set(VCPKG_TARGET_ARCHITECTURE x64)'
+            'set(VCPKG_CRT_LINKAGE dynamic)'
+            'set(VCPKG_LIBRARY_LINKAGE dynamic)'
+            'set(VCPKG_BUILD_TYPE release)'
+          ) | Set-Content -Path "vcpkg_triplets\x64-windows-release.cmake" -Encoding ascii
 
       - name: Cache vcpkg binaries
         uses: actions/cache@v4
         with:
           path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
-          key: vcpkg-occt-v2-${{ hashFiles('vcpkg.json') }}
+          key: vcpkg-occt-rel-v1-${{ steps.vcpkg-env.outputs.env_key }}-${{ hashFiles('vcpkg.json') }}
 
       - name: Configure CMake with vcpkg
         shell: pwsh
         run: |
-          cmake -B build -S . -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
+          $tripletsDir = ((Resolve-Path 'vcpkg_triplets').Path) -replace '\\', '/'
+          cmake -B build -S . `
+            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
+            -DVCPKG_TARGET_TRIPLET=x64-windows-release `
+            -DVCPKG_OVERLAY_TRIPLETS="$tripletsDir"
 
       - name: Build Release EXE
         shell: pwsh
