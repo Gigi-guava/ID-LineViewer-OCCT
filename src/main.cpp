@@ -175,13 +175,23 @@ using std::min;
 #include <gp_Torus.hxx>
 #include <gp_Trsf.hxx>
 #include <gp_Vec.hxx>
+#include <IGESCAFControl_Reader.hxx>
+#include <IGESControl_Reader.hxx>
+#include <RWStl.hxx>
 
-#define WM_STEP_LOADED       (WM_USER + 100)
-#define WM_STEP_FAILED       (WM_USER + 101)
+#include "file_assoc.h"
+#include "mesh_3mf.h"
+#include "vector_export.h"
 
-#define TIMER_RECOMPOSITE    2001
-#define TIMER_LOAD_TICK      2002
-#define TIMER_COPY_FEEDBACK  2004
+#define WM_STEP_LOADED         (WM_USER + 100)
+#define WM_STEP_FAILED         (WM_USER + 101)
+#define WM_VECTOR_EXPORT_DONE  (WM_USER + 102)
+
+#define IDC_PARTS_SEARCH_EDIT  3001
+
+#define TIMER_RECOMPOSITE      2001
+#define TIMER_LOAD_TICK        2002
+#define TIMER_COPY_FEEDBACK    2004
 
 #ifndef WM_DPICHANGED
 #define WM_DPICHANGED        0x02E0
@@ -228,7 +238,9 @@ enum class UiItemId {
     ToggleShading,
     ToggleTransparent,
     TogglePureLineArt,
-    BtnExport
+    BtnExport,
+    BtnExportVector,
+    BtnFileAssoc
 };
 
 enum class CopyMode {
@@ -267,7 +279,9 @@ enum class PartsActionId {
     ShowAll,
     HideAll,
     CloseDrawer,
+    ClearSearch,
     SelToggleVis,
+    SelToggleTrans,
     SelIsolate,
     SelClear
 };
@@ -327,6 +341,7 @@ enum class QuickBarBtnId {
     None = 0,
     Hide,
     Isolate,
+    ToggleTrans,
     Measure
 };
 
@@ -346,12 +361,14 @@ enum class ThemedMenuIcon {
     Locate,
     Hide,
     Isolate,
+    Transparent,
     Measure,
     ShowAll,
     ClearSel,
     CopyImg,
     CopyPng,
-    CopyLine
+    CopyLine,
+    ExportVec
 };
 
 struct ThemedMenuItem {
@@ -371,6 +388,7 @@ struct UiRect {
 struct QuickBarLayout {
     UiRect btnHide;
     UiRect btnIsolate;
+    UiRect btnTrans;
     UiRect btnMeasure;
 };
 
@@ -411,8 +429,10 @@ struct PanelLayout {
     UiRect toggleTransparent;
     UiRect togglePureLineArt;
     UiRect btnExport;
+    UiRect btnExportVector;
 
     UiRect cardInfo;
+    UiRect btnFileAssoc;
 };
 
 struct TopBarLayout {
@@ -434,8 +454,11 @@ struct PartsPanelLayout {
     UiRect btnShowAll;
     UiRect btnHideAll;
     UiRect btnClose;
+    UiRect searchBox;
+    UiRect btnSearchClear;
     UiRect selCard;
     UiRect btnSelToggleVis;
+    UiRect btnSelToggleTrans;
     UiRect btnSelIsolate;
     UiRect btnSelClear;
     UiRect listRect;
@@ -460,6 +483,7 @@ struct PartEntry {
     bool hasBaseColor = false;
     Quantity_Color baseColor = Quantity_Color(1.0, 1.0, 1.0, Quantity_TOC_RGB);
     std::vector<ShapeColorPair> localColors;
+    bool userTransparent = false;       // Independent user-toggled per-part translucency
 };
 
 struct TreeNode {
@@ -472,9 +496,10 @@ struct TreeNode {
     std::vector<int> children;          // child indices in treeNodes
 };
 
-// Edits-only Undo/Redo snapshot: tracks real parameter & visibility edits, NEVER camera navigation or selection!
+// Edits-only Undo/Redo snapshot: tracks real parameter, visibility & transparency edits!
 struct AppSnapshot {
     std::vector<uint8_t> partVis;
+    std::vector<uint8_t> partTrans;
     bool lineArtMode = true;
     float outerWidth = 4.2f;
     float innerWidth = 1.0f;
@@ -496,6 +521,16 @@ struct LoadedStepResult {
     double sizeY = 0.0;
     double sizeZ = 0.0;
     gp_Pnt center = gp_Pnt(0, 0, 0);
+    bool isMeshOnly = false;
+};
+
+struct VectorExportDoneResult {
+    bool ok = false;
+    idlv::VectorExportFormat fmt = idlv::VectorExportFormat::SVG;
+    std::wstring filePath;
+    std::wstring errorMsg;
+    size_t segCount = 0;
+    double elapsedSec = 0.0;
 };
 
 struct AppState {
@@ -595,9 +630,13 @@ struct AppState {
     // Right collapsible Creo Model Tree (Assembly + Part hierarchy) state
     bool showPartsPanel = false;
     PartsPanelLayout partsLayout;
+    HWND hwndPartsSearch = nullptr;
+    HFONT hPartsSearchFont = nullptr;
+    HBRUSH hPartsSearchBg = nullptr;
+    std::wstring partsSearchQuery;
     std::vector<PartEntry> parts;
     std::vector<TreeNode> treeNodes;
-    std::vector<int> visibleTreeRows;   // ordered treeNode indices currently visible (respecting expanded)
+    std::vector<int> visibleTreeRows;   // ordered treeNode indices currently visible (respecting expanded & search)
     std::vector<int> selectedParts;
     int primarySelectedPart = -1;
     float partsScrollY = 0.0f;
@@ -609,6 +648,11 @@ struct AppState {
     PartsActionId partsActionHover = PartsActionId::None;
     PartsActionId partsActionPressed = PartsActionId::None;
     bool trackingPartsPanel = false;
+
+    // File format, file association, and async vector export state
+    bool isMeshOnlyModel = false;
+    bool fileAssocEnabled = false;
+    std::atomic<bool> isExportingVector{false};
 
     // Edits-only Undo / Redo timeline (Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z)
     std::vector<AppSnapshot> history;
@@ -2805,15 +2849,17 @@ static void ConfigurePartAppearance(PartEntry& p, bool& outNeedRedisplay, bool i
                                             : ((g_app.showStepColors && p.hasBaseColor) ? p.baseColor : fallbackCol);
 
     // Line-Art mode uses exact innerWidth slider; Pure STEP Viewer uses crisp 1.0px CAD edges;
-    // Translucent assembly context ghosts hide dark wireframe lines so the target part stays razor clear!
+    // Translucent parts (ghost context or user-toggled translucent shell) hide heavy dark B-Rep
+    // wireframes and keep smooth shaded glass appearance so internal parts remain razor clear!
+    const bool isTranslucent = isGhostContext || p.userTransparent;
     const float glLineW = g_app.lineArtMode ? std::max(0.5f, g_app.innerWidth) : 1.0f;
-    const bool drawBRepEdges = isGhostContext ? false : (g_app.lineArtMode ? (g_app.innerWidth > 0.05f) : true);
+    const bool drawBRepEdges = isTranslucent ? false : (g_app.lineArtMode ? (g_app.innerWidth > 0.05f) : true);
 
     Handle(Prs3d_Drawer) drawer = p.aisShape->Attributes();
     drawer->SetAutoTriangulation(Standard_False);
     drawer->SetupOwnShadingAspect();
     if (!drawer->ShadingAspect().IsNull()) {
-        ConfigureAspectSurface(drawer->ShadingAspect()->Aspect(), partBaseCol, isGhostContext ? true : g_app.enableShading);
+        ConfigureAspectSurface(drawer->ShadingAspect()->Aspect(), partBaseCol, isTranslucent ? true : g_app.enableShading);
     }
 
     drawer->SetFaceBoundaryDraw(drawBRepEdges ? Standard_True : Standard_False);
@@ -2834,7 +2880,7 @@ static void ConfigurePartAppearance(PartEntry& p, bool& outNeedRedisplay, bool i
                 if (!subD.IsNull()) {
                     subD->SetupOwnShadingAspect(drawer);
                     if (!subD->ShadingAspect().IsNull()) {
-                        ConfigureAspectSurface(subD->ShadingAspect()->Aspect(), kv.second, g_app.enableShading);
+                        ConfigureAspectSurface(subD->ShadingAspect()->Aspect(), kv.second, p.userTransparent ? true : g_app.enableShading);
                     }
                 }
             }
@@ -2843,9 +2889,10 @@ static void ConfigurePartAppearance(PartEntry& p, bool& outNeedRedisplay, bool i
     }
 
     const double curTrans = p.aisShape->Transparency();
-    if (isGhostContext) {
-        if (std::fabs(curTrans - 0.68) > 0.02) {
-            p.aisShape->SetTransparency(0.68);
+    const double targetTrans = isGhostContext ? 0.68 : (p.userTransparent ? 0.62 : 0.0);
+    if (targetTrans > 0.005) {
+        if (std::fabs(curTrans - targetTrans) > 0.02) {
+            p.aisShape->SetTransparency(targetTrans);
             outNeedRedisplay = true;
         }
     } else if (curTrans > 0.005) {
@@ -3129,9 +3176,54 @@ static void SyncPartsVisibilityFast(
     }
 }
 
+static int CountTransparentPartsIn(const std::vector<int>& partIds) {
+    int cnt = 0;
+    const int n = static_cast<int>(g_app.parts.size());
+    for (int idx : partIds) {
+        if (idx >= 0 && idx < n && g_app.parts[static_cast<size_t>(idx)].userTransparent) {
+            ++cnt;
+        }
+    }
+    return cnt;
+}
+
+static void TogglePartsTransparency(const std::vector<int>& partIds) {
+    if (partIds.empty() || g_app.parts.empty()) return;
+    const int n = static_cast<int>(g_app.parts.size());
+    // If all selected are already transparent -> restore opaque; otherwise make all transparent
+    const int curTransN = CountTransparentPartsIn(partIds);
+    const bool targetTrans = (curTransN < static_cast<int>(partIds.size()));
+    bool anyChanged = false;
+    for (int idx : partIds) {
+        if (idx >= 0 && idx < n) {
+            auto& p = g_app.parts[static_cast<size_t>(idx)];
+            if (p.userTransparent != targetTrans) {
+                p.userTransparent = targetTrans;
+                p.appearanceDirty = true;
+                anyChanged = true;
+            }
+            if (targetTrans && !p.visible) {
+                p.visible = true;
+                anyChanged = true;
+            }
+        }
+    }
+    if (!anyChanged) return;
+    SyncPartsVisibilityFast(false, false);
+    ApplyShapeAppearance(false, !g_app.measureMode);
+    if (g_app.measureMode && !g_app.view.IsNull()) {
+        g_app.view->Redraw();
+    }
+    SetStatusBadge(false, targetTrans ? L"已將選取零件設為半透明" : L"已恢復選取零件為不透明", true);
+    RepaintPartsPanelNow();
+    if (!g_app.measureMode) {
+        PushHistorySnapshot(targetTrans ? L"零件設為半透明" : L"零件恢復不透明");
+    }
+}
+
 // -----------------------------------------------------------------------------
 // Edits-Only Undo / Redo Timeline Engine (Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z)
-// Tracks real parameter & part-visibility edits ONLY (never camera or selection!)
+// Tracks real parameter, visibility & transparency edits ONLY (never camera or selection!)
 // -----------------------------------------------------------------------------
 
 static bool CanUndo() {
@@ -3145,8 +3237,10 @@ static bool CanRedo() {
 static AppSnapshot CaptureCurrentSnapshot(const std::wstring& label) {
     AppSnapshot s;
     s.partVis.reserve(g_app.parts.size());
+    s.partTrans.reserve(g_app.parts.size());
     for (const auto& p : g_app.parts) {
         s.partVis.push_back(p.visible ? 1 : 0);
+        s.partTrans.push_back(p.userTransparent ? 1 : 0);
     }
     s.lineArtMode = g_app.lineArtMode;
     s.outerWidth = g_app.outerWidth;
@@ -3161,6 +3255,7 @@ static AppSnapshot CaptureCurrentSnapshot(const std::wstring& label) {
 
 static bool SnapshotsEqual(const AppSnapshot& a, const AppSnapshot& b) {
     if (a.partVis != b.partVis) return false;
+    if (a.partTrans != b.partTrans) return false;
     if (a.lineArtMode != b.lineArtMode) return false;
     if (std::fabs(a.outerWidth - b.outerWidth) > 0.01f) return false;
     if (std::fabs(a.innerWidth - b.innerWidth) > 0.01f) return false;
@@ -3205,6 +3300,7 @@ static void RestoreHistorySnapshot(const AppSnapshot& target, const std::wstring
 
     SafeInvoke([&]() {
         bool visChanged = false;
+        bool transChanged = false;
         if (target.partVis.size() == g_app.parts.size()) {
             for (size_t i = 0; i < g_app.parts.size(); ++i) {
                 bool nv = (target.partVis[i] != 0);
@@ -3214,10 +3310,21 @@ static void RestoreHistorySnapshot(const AppSnapshot& target, const std::wstring
                 }
             }
         }
+        if (target.partTrans.size() == g_app.parts.size()) {
+            for (size_t i = 0; i < g_app.parts.size(); ++i) {
+                bool nt = (target.partTrans[i] != 0);
+                if (g_app.parts[i].userTransparent != nt) {
+                    g_app.parts[i].userTransparent = nt;
+                    g_app.parts[i].appearanceDirty = true;
+                    transChanged = true;
+                }
+            }
+        }
 
         const bool modeChanged = (g_app.lineArtMode != target.lineArtMode);
         const bool bgChanged = (g_app.bgPreset != target.bgPreset);
         const bool appChanged =
+            transChanged ||
             (g_app.showStepColors != target.showStepColors) ||
             (g_app.enableShading != target.enableShading) ||
             (std::fabs(g_app.innerWidth - target.innerWidth) > 0.01f) ||
@@ -4886,16 +4993,63 @@ static void EnterMeasureMode(const std::vector<int>& partIds) {
     RepaintMeasureCardNow();
 }
 
+static std::wstring ToLowerWStr(std::wstring s) {
+    for (wchar_t& ch : s) {
+        ch = static_cast<wchar_t>(towlower(ch));
+    }
+    return s;
+}
+
 static void RebuildVisibleTreeRows() {
     g_app.visibleTreeRows.clear();
     const int n = static_cast<int>(g_app.treeNodes.size());
     if (n == 0) return;
 
+    // Trim whitespace from search query
+    std::wstring q = g_app.partsSearchQuery;
+    size_t qs = 0, qe = q.size();
+    while (qs < qe && iswspace(q[qs])) ++qs;
+    while (qe > qs && iswspace(q[qe - 1])) --qe;
+    q = ToLowerWStr(q.substr(qs, qe - qs));
+    const bool filtering = !q.empty();
+
+    std::vector<uint8_t> keep;
+    if (filtering) {
+        keep.assign(static_cast<size_t>(n), 0);
+        for (int i = 0; i < n; ++i) {
+            const TreeNode& nd = g_app.treeNodes[static_cast<size_t>(i)];
+            if (ToLowerWStr(nd.name).find(q) != std::wstring::npos) {
+                keep[static_cast<size_t>(i)] = 1;
+                // Keep all ancestors so matching part's hierarchy stays clear
+                int p = nd.parentIdx;
+                while (p >= 0 && p < n && !keep[static_cast<size_t>(p)]) {
+                    keep[static_cast<size_t>(p)] = 1;
+                    p = g_app.treeNodes[static_cast<size_t>(p)].parentIdx;
+                }
+                // If an assembly matches, also keep its direct & nested descendants
+                if (nd.isAssembly) {
+                    std::vector<int> subStack = nd.children;
+                    while (!subStack.empty()) {
+                        int ci = subStack.back();
+                        subStack.pop_back();
+                        if (ci >= 0 && ci < n && !keep[static_cast<size_t>(ci)]) {
+                            keep[static_cast<size_t>(ci)] = 1;
+                            const auto& cnd = g_app.treeNodes[static_cast<size_t>(ci)];
+                            for (int gci : cnd.children) subStack.push_back(gci);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     std::vector<int> stack;
     stack.reserve(static_cast<size_t>(n));
     for (int i = n - 1; i >= 0; --i) {
         if (g_app.treeNodes[static_cast<size_t>(i)].parentIdx < 0) {
-            stack.push_back(i);
+            if (!filtering || keep[static_cast<size_t>(i)]) {
+                stack.push_back(i);
+            }
         }
     }
 
@@ -4903,11 +5057,15 @@ static void RebuildVisibleTreeRows() {
         int idx = stack.back();
         stack.pop_back();
         if (idx < 0 || idx >= n) continue;
+        if (filtering && !keep[static_cast<size_t>(idx)]) continue;
         g_app.visibleTreeRows.push_back(idx);
         const TreeNode& nd = g_app.treeNodes[static_cast<size_t>(idx)];
-        if (nd.isAssembly && nd.expanded && !nd.children.empty()) {
+        if (nd.isAssembly && (filtering || nd.expanded) && !nd.children.empty()) {
             for (int c = static_cast<int>(nd.children.size()) - 1; c >= 0; --c) {
-                stack.push_back(nd.children[static_cast<size_t>(c)]);
+                int childIdx = nd.children[static_cast<size_t>(c)];
+                if (!filtering || (childIdx >= 0 && childIdx < n && keep[static_cast<size_t>(childIdx)])) {
+                    stack.push_back(childIdx);
+                }
             }
         }
     }
@@ -5119,6 +5277,10 @@ static void DisplayShape(
         if (g_app.parts.empty()) {
             g_app.parts.push_back({L"模型主體", shape, true, 0});
             g_app.treeNodes.clear();
+        }
+        g_app.partsSearchQuery.clear();
+        if (g_app.hwndPartsSearch) {
+            SetWindowTextW(g_app.hwndPartsSearch, L"");
         }
         PruneAndNormalizeModelTree(g_app.treeNodes, g_app.parts);
         RebuildVisibleTreeRows();
@@ -5833,7 +5995,9 @@ static void RunStepImportWorker(const std::wstring& wpath) {
     std::filesystem::path fsPath(wpath);
     std::wstring fileName = fsPath.filename().wstring();
     std::wstring fileStem = fsPath.stem().wstring();
+    std::wstring extLow = ToLowerWStr(fsPath.extension().wstring());
     std::string utf8Name = WideToUtf8(fileName);
+    std::string utf8Path = WideToUtf8(wpath);
 
     std::error_code ec;
     uint64_t totalBytes = std::filesystem::file_size(fsPath, ec);
@@ -5845,6 +6009,11 @@ static void RunStepImportWorker(const std::wstring& wpath) {
     std::vector<PartEntry> extractedParts;
     std::vector<TreeNode> extractedTree;
     std::wstring stageErr;
+    bool isMeshOnly = false;
+
+    const bool isIges = (extLow == L".igs" || extLow == L".iges");
+    const bool isStl  = (extLow == L".stl");
+    const bool is3mf  = (extLow == L".3mf");
 
     // Helper: direct proven low-RAM STEPControl_Reader + zero-XCAF style & model-tree extractor
     auto runDirectStepLoad = [&](double pStart, double pMid, double pEnd) -> bool {
@@ -5905,10 +6074,129 @@ static void RunStepImportWorker(const std::wstring& wpath) {
     };
 
     // -------------------------------------------------------------------------
-    // Stage 1 + 2 (2% -> 72%) inside tight scope so STEP reader & doc are 100%
-    // freed BEFORE BRepMesh_IncrementalMesh starts!
+    // Stage 1 + 2 (2% -> 72%): Multi-format CAD / Mesh Dispatch
     // -------------------------------------------------------------------------
-    if (fileMB > 60.0) {
+    if (isStl) {
+        isMeshOnly = true;
+        SetLoadingStage(L"讀取 STL 網格");
+        g_app.loadProgress.store(0.15, std::memory_order_relaxed);
+        Handle(Poly_Triangulation) tri;
+        SafeInvoke([&]() {
+            Handle(AppProgressIndicator) piStl = new AppProgressIndicator(g_app.loadProgress, 0.15, 0.65);
+            tri = RWStl::ReadFile(utf8Path.c_str(), piStl->Start());
+        }, &stageErr);
+        if (!tri.IsNull() && tri->NbTriangles() > 0) {
+            SetLoadingStage(L"擷取特徵摺線");
+            g_app.loadProgress.store(0.70, std::memory_order_relaxed);
+            SafeInvoke([&]() {
+                shape = idlv::BuildOcctShapeFromTriangulation(tri, 28.0);
+            }, &stageErr);
+            if (!shape.IsNull()) {
+                std::wstring nm = !fileStem.empty() ? fileStem : L"STL_Model";
+                extractedParts.push_back({nm, shape, true, 0});
+                TreeNode nd;
+                nd.name = nm;
+                nd.isAssembly = false;
+                nd.parentIdx = -1;
+                nd.depth = 0;
+                nd.partIdx = 0;
+                extractedTree.push_back(std::move(nd));
+            }
+        }
+    } else if (is3mf) {
+        isMeshOnly = true;
+        SetLoadingStage(L"解壓與解析 3MF");
+        g_app.loadProgress.store(0.15, std::memory_order_relaxed);
+        std::vector<idlv::MeshPartData> meshParts;
+        if (idlv::Load3MFFromFile(wpath, meshParts, stageErr) && !meshParts.empty()) {
+            SetLoadingStage(L"建立 3MF 幾何與摺線");
+            BRep_Builder b;
+            TopoDS_Compound rootComp;
+            b.MakeCompound(rootComp);
+
+            const bool multiPart = (meshParts.size() > 1);
+            if (multiPart) {
+                TreeNode rootNd;
+                rootNd.name = !fileStem.empty() ? fileStem : L"3MF_Assembly";
+                rootNd.isAssembly = true;
+                rootNd.parentIdx = -1;
+                rootNd.depth = 0;
+                rootNd.expanded = true;
+                extractedTree.push_back(std::move(rootNd));
+            }
+
+            const size_t totalMp = meshParts.size();
+            for (size_t i = 0; i < totalMp; ++i) {
+                g_app.loadProgress.store(0.30 + 0.58 * (static_cast<double>(i) / static_cast<double>(totalMp)),
+                                         std::memory_order_relaxed);
+                const auto& mp = meshParts[i];
+                TopoDS_Shape ps;
+                SafeInvoke([&]() {
+                    ps = idlv::BuildOcctShapeFromMeshPart(mp, 28.0);
+                });
+                if (ps.IsNull()) continue;
+
+                b.Add(rootComp, ps);
+                std::wstring pname = Utf8ToWide(mp.name);
+                if (pname.empty()) pname = L"Part_" + std::to_wstring(i + 1);
+
+                const int partIdx = static_cast<int>(extractedParts.size());
+                const int nodeIdx = static_cast<int>(extractedTree.size());
+                extractedParts.push_back({pname, ps, true, nodeIdx});
+
+                TreeNode leaf;
+                leaf.name = pname;
+                leaf.isAssembly = false;
+                leaf.parentIdx = multiPart ? 0 : -1;
+                leaf.depth = multiPart ? 1 : 0;
+                leaf.partIdx = partIdx;
+                extractedTree.push_back(std::move(leaf));
+                if (multiPart) {
+                    extractedTree[0].children.push_back(nodeIdx);
+                }
+
+                if (mp.hasColor) {
+                    extractedColors.emplace_back(
+                        ps, Quantity_Color(mp.r / 255.0, mp.g / 255.0, mp.b / 255.0, Quantity_TOC_sRGB));
+                }
+            }
+            if (!extractedParts.empty()) {
+                shape = rootComp;
+                PruneAndNormalizeModelTree(extractedTree, extractedParts);
+            }
+        }
+    } else if (isIges) {
+        SetLoadingStage(L"讀取 IGES");
+        g_app.loadProgress.store(0.10, std::memory_order_relaxed);
+        std::wstring igesErr;
+        SafeInvoke([&]() {
+            IGESCAFControl_Reader cafIges;
+            cafIges.SetColorMode(true);
+            cafIges.SetNameMode(true);
+            if (cafIges.ReadFile(utf8Path.c_str()) == IFSelect_RetDone) {
+                g_app.loadProgress.store(0.38, std::memory_order_relaxed);
+                SetLoadingStage(L"轉換 IGES 幾何與色彩");
+                Handle(TDocStd_Document) doc = new TDocStd_Document("MDTV-XCAF");
+                XCAFDoc_DocumentTool::Set(doc->Main());
+                Handle(AppProgressIndicator) piIges = new AppProgressIndicator(g_app.loadProgress, 0.38, 0.68);
+                if (cafIges.Transfer(doc, piIges->Start())) {
+                    ExtractXCAFShapesAndColors(doc, shape, extractedColors, extractedParts, extractedTree, fileStem);
+                }
+            }
+        }, &igesErr);
+        if (shape.IsNull()) {
+            SafeInvoke([&]() {
+                IGESControl_Reader rawIges;
+                if (rawIges.ReadFile(utf8Path.c_str()) == IFSelect_RetDone) {
+                    g_app.loadProgress.store(0.45, std::memory_order_relaxed);
+                    Handle(AppProgressIndicator) piIges = new AppProgressIndicator(g_app.loadProgress, 0.45, 0.70);
+                    rawIges.TransferRoots(piIges->Start());
+                    shape = rawIges.OneShape();
+                }
+            }, &stageErr);
+            if (shape.IsNull() && stageErr.empty()) stageErr = igesErr;
+        }
+    } else if (fileMB > 60.0) {
         if (!runDirectStepLoad(0.02, 0.40, 0.72) && shape.IsNull()) {
             g_app.isLoading = false;
             PostFailMessage(stageErr.empty()
@@ -6043,44 +6331,46 @@ static void RunStepImportWorker(const std::wstring& wpath) {
 
     const double meshMinSize = std::clamp(linDefl * 0.45, diag * 0.00015, 0.10);
 
-    // Stage 3 (72% -> 98%): Adaptive multi-threaded meshing with safe single-threaded fallback
-    g_app.loadProgress.store(0.72, std::memory_order_relaxed);
-    SetLoadingStage(L"建立網格");
+    // Stage 3 (72% -> 98%): Adaptive multi-threaded meshing (skip for already-triangulated STL/3MF!)
+    if (!isMeshOnly) {
+        g_app.loadProgress.store(0.72, std::memory_order_relaxed);
+        SetLoadingStage(L"建立網格");
 
-    std::wstring meshErr;
-    bool meshOk = SafeInvoke([&]() {
-        Handle(AppProgressIndicator) piMesh = new AppProgressIndicator(g_app.loadProgress, 0.72, 0.98);
-        BRepMesh_IncrementalMesh mesher;
-        mesher.SetShape(shape);
-        mesher.ChangeParameters().Deflection = linDefl;
-        mesher.ChangeParameters().Relative = Standard_False;
-        mesher.ChangeParameters().Angle = angDefl;
-        mesher.ChangeParameters().MinSize = meshMinSize;
-        mesher.ChangeParameters().InParallel = Standard_True;
-        mesher.Perform(piMesh->Start());
-    }, &meshErr);
-
-    if (!meshOk) {
-        // Fallback: memory-friendly single-threaded coarser triangulation
-        SetLoadingStage(L"安全網格重建");
-        g_app.loadProgress.store(0.78, std::memory_order_relaxed);
-        meshOk = SafeInvoke([&]() {
-            Handle(AppProgressIndicator) piMesh = new AppProgressIndicator(g_app.loadProgress, 0.78, 0.98);
+        std::wstring meshErr;
+        bool meshOk = SafeInvoke([&]() {
+            Handle(AppProgressIndicator) piMesh = new AppProgressIndicator(g_app.loadProgress, 0.72, 0.98);
             BRepMesh_IncrementalMesh mesher;
             mesher.SetShape(shape);
-            mesher.ChangeParameters().Deflection = linDefl * 2.0;
+            mesher.ChangeParameters().Deflection = linDefl;
             mesher.ChangeParameters().Relative = Standard_False;
-            mesher.ChangeParameters().Angle = 0.40;
-            mesher.ChangeParameters().MinSize = std::clamp(linDefl * 0.8, diag * 0.0003, 0.20);
-            mesher.ChangeParameters().InParallel = Standard_False;
+            mesher.ChangeParameters().Angle = angDefl;
+            mesher.ChangeParameters().MinSize = meshMinSize;
+            mesher.ChangeParameters().InParallel = Standard_True;
             mesher.Perform(piMesh->Start());
         }, &meshErr);
-    }
 
-    if (!meshOk) {
-        g_app.isLoading = false;
-        PostFailMessage(L"建立 3D 網格時記憶體不足或發生例外（程式已安全保護）：\n" + meshErr);
-        return;
+        if (!meshOk) {
+            // Fallback: memory-friendly single-threaded coarser triangulation
+            SetLoadingStage(L"安全網格重建");
+            g_app.loadProgress.store(0.78, std::memory_order_relaxed);
+            meshOk = SafeInvoke([&]() {
+                Handle(AppProgressIndicator) piMesh = new AppProgressIndicator(g_app.loadProgress, 0.78, 0.98);
+                BRepMesh_IncrementalMesh mesher;
+                mesher.SetShape(shape);
+                mesher.ChangeParameters().Deflection = linDefl * 2.0;
+                mesher.ChangeParameters().Relative = Standard_False;
+                mesher.ChangeParameters().Angle = 0.40;
+                mesher.ChangeParameters().MinSize = std::clamp(linDefl * 0.8, diag * 0.0003, 0.20);
+                mesher.ChangeParameters().InParallel = Standard_False;
+                mesher.Perform(piMesh->Start());
+            }, &meshErr);
+        }
+
+        if (!meshOk) {
+            g_app.isLoading = false;
+            PostFailMessage(L"建立 3D 網格時記憶體不足或發生例外（程式已安全保護）：\n" + meshErr);
+            return;
+        }
     }
 
     g_app.loadProgress.store(1.0, std::memory_order_relaxed);
@@ -6099,6 +6389,7 @@ static void RunStepImportWorker(const std::wstring& wpath) {
     res->sizeY = y2 - y1;
     res->sizeZ = z2 - z1;
     res->center = center;
+    res->isMeshOnly = isMeshOnly;
 
     g_app.isLoading = false;
     if (g_app.isClosing.load() ||
@@ -6123,7 +6414,7 @@ static DWORD WINAPI StepLoaderThreadProc(LPVOID param) {
 
     if (!ok) {
         g_app.isLoading = false;
-        PostFailMessage(L"匯入 STEP 時發生非預期錯誤（已安全攔截，程式不會關閉）：\n" + fatalErr);
+        PostFailMessage(L"匯入 3D 檔案時發生非預期錯誤（已安全攔截，程式不會關閉）：\n" + fatalErr);
     }
     return 0;
 }
@@ -6131,15 +6422,21 @@ static DWORD WINAPI StepLoaderThreadProc(LPVOID param) {
 static void LoadStepAsync(std::wstring wpath) {
     if (g_app.isLoading.exchange(true)) return;
 
+    std::wstring ext = ToLowerWStr(std::filesystem::path(wpath).extension().wstring());
+    std::wstring fmtTag = L"STEP";
+    if (ext == L".igs" || ext == L".iges") fmtTag = L"IGES";
+    else if (ext == L".stl") fmtTag = L"STL";
+    else if (ext == L".3mf") fmtTag = L"3MF";
+
     g_app.loadStartTime = std::chrono::steady_clock::now();
     g_app.loadProgress.store(0.02, std::memory_order_relaxed);
     g_app.loadAnimTick = 0;
-    SetLoadingStage(L"讀取 STEP");
-    SetStatusBadge(true, L"載入中 · 讀取 STEP (0.0s)", true);
+    SetLoadingStage(L"讀取 " + fmtTag);
+    SetStatusBadge(true, L"載入中 · 讀取 " + fmtTag + L" (0.0s)", true);
     SetTimer(g_app.hwndMain, TIMER_LOAD_TICK, 85, nullptr);
 
     auto* pathCopy = new std::wstring(std::move(wpath));
-    // Explicit 16 MB thread stack prevents Windows 1MB stack overflow on deep STEP assemblies!
+    // Explicit 16 MB thread stack prevents Windows 1MB stack overflow on deep CAD assemblies!
     HANDLE hThread = CreateThread(nullptr, 16 * 1024 * 1024, StepLoaderThreadProc, pathCopy, 0, nullptr);
     if (hThread) {
         CloseHandle(hThread);
@@ -6156,13 +6453,151 @@ static void OpenStepDialog() {
     OPENFILENAMEW ofn = {};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = g_app.hwndMain;
-    ofn.lpstrFilter = L"STEP 檔案 (*.stp;*.step)\0*.stp;*.step\0所有檔案 (*.*)\0*.*\0";
+    ofn.lpstrFilter =
+        L"所有支援的 3D 模型 (*.stp;*.step;*.igs;*.iges;*.stl;*.3mf)\0*.stp;*.step;*.igs;*.iges;*.stl;*.3mf\0"
+        L"STEP 檔案 (*.stp;*.step)\0*.stp;*.step\0"
+        L"IGES 檔案 (*.igs;*.iges)\0*.igs;*.iges\0"
+        L"STL 網格 (*.stl)\0*.stl\0"
+        L"3MF 模型 (*.3mf)\0*.3mf\0"
+        L"所有檔案 (*.*)\0*.*\0";
     ofn.lpstrFile = filename;
     ofn.nMaxFile = 4096;
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
 
     if (GetOpenFileNameW(&ofn)) {
         LoadStepAsync(filename);
+    }
+}
+
+struct VectorExportTask {
+    std::wstring filePath;
+    idlv::VectorExportFormat fmt = idlv::VectorExportFormat::SVG;
+    std::vector<TopoDS_Shape> visibleShapes;
+    idlv::CameraSnapshot camSnap;
+    idlv::VectorExportOptions opts;
+    bool preferPolyAlgo = false;
+};
+
+static DWORD WINAPI VectorExportThreadProc(LPVOID param) {
+    auto* task = static_cast<VectorExportTask*>(param);
+    if (!task) {
+        g_app.isExportingVector = false;
+        return 0;
+    }
+
+    auto t0 = std::chrono::steady_clock::now();
+    auto* done = new VectorExportDoneResult();
+    done->fmt = task->fmt;
+    done->filePath = task->filePath;
+
+    std::wstring fatalErr;
+    bool safeOk = SafeInvoke([&]() {
+        idlv::VectorScene scene;
+        std::wstring hlrErr;
+        if (!idlv::ExtractVectorSceneHLR(task->visibleShapes, task->camSnap, task->preferPolyAlgo, scene, hlrErr)) {
+            done->ok = false;
+            done->errorMsg = hlrErr;
+            return;
+        }
+        std::wstring saveErr;
+        if (!idlv::SaveVectorToFile(task->filePath, task->fmt, scene, task->opts, saveErr)) {
+            done->ok = false;
+            done->errorMsg = saveErr;
+            return;
+        }
+        done->ok = true;
+        done->segCount = scene.TotalSegments();
+    }, &fatalErr);
+
+    if (!safeOk && !done->ok) {
+        done->errorMsg = L"向量線稿運算發生例外（已安全攔截）：\n" + fatalErr;
+    }
+    auto t1 = std::chrono::steady_clock::now();
+    done->elapsedSec = std::chrono::duration<double>(t1 - t0).count();
+
+    delete task;
+    g_app.isExportingVector = false;
+    if (g_app.isClosing.load() ||
+        !PostMessageW(g_app.hwndMain, WM_VECTOR_EXPORT_DONE, reinterpret_cast<WPARAM>(done), 0)) {
+        delete done;
+    }
+    return 0;
+}
+
+static void StartVectorExportDialog(idlv::VectorExportFormat fmt) {
+    if (g_app.isLoading.load() || g_app.isExportingVector.load()) {
+        SetStatusBadge(true, L"目前正在處理中，請稍候...", true);
+        return;
+    }
+    if (g_app.view.IsNull() || g_app.view->Camera().IsNull()) return;
+
+    std::vector<TopoDS_Shape> visShapes;
+    for (const auto& p : g_app.parts) {
+        if (p.visible && !p.shape.IsNull()) {
+            visShapes.push_back(p.shape);
+        }
+    }
+    if (visShapes.empty() && !g_app.fullShape.IsNull()) {
+        visShapes.push_back(g_app.fullShape);
+    }
+    if (visShapes.empty()) {
+        SetStatusBadge(false, L"畫面上目前沒有顯示中的零件可匯出", true);
+        return;
+    }
+
+    wchar_t filename[4096] = {};
+    OPENFILENAMEW ofn = {};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = g_app.hwndMain;
+    ofn.lpstrFile = filename;
+    ofn.nMaxFile = 4096;
+    ofn.Flags = OFN_OVERWRITEPROMPT;
+
+    const wchar_t* fmtName = L"SVG";
+    if (fmt == idlv::VectorExportFormat::SVG) {
+        wcscpy_s(filename, L"ID_LineArt_Vector.svg");
+        ofn.lpstrFilter = L"SVG 向量線稿 (*.svg)\0*.svg\0";
+        ofn.lpstrDefExt = L"svg";
+        fmtName = L"SVG";
+    } else if (fmt == idlv::VectorExportFormat::PDF) {
+        wcscpy_s(filename, L"ID_LineArt_Vector.pdf");
+        ofn.lpstrFilter = L"PDF 向量圖檔 (*.pdf)\0*.pdf\0";
+        ofn.lpstrDefExt = L"pdf";
+        fmtName = L"PDF";
+    } else {
+        wcscpy_s(filename, L"ID_LineArt_Vector.dxf");
+        ofn.lpstrFilter = L"DXF 工程向量 (*.dxf)\0*.dxf\0";
+        ofn.lpstrDefExt = L"dxf";
+        fmtName = L"DXF";
+    }
+
+    if (!GetSaveFileNameW(&ofn)) return;
+
+    if (g_app.isExportingVector.exchange(true)) return;
+
+    auto* task = new VectorExportTask();
+    task->filePath = filename;
+    task->fmt = fmt;
+    task->visibleShapes = std::move(visShapes);
+    task->camSnap = idlv::CaptureCameraSnapshot(g_app.view->Camera());
+    task->opts.outerWidthPx = g_app.lineArtMode ? std::max(0.5f, g_app.outerWidth) : 1.8f;
+    task->opts.innerWidthPx = g_app.lineArtMode ? std::max(0.2f, g_app.innerWidth) : 0.8f;
+    task->opts.transparentBg = (g_app.transparentExport || g_app.pureLineArtExport);
+    const ViewportBgSpec& bgSp = GetViewportBgSpec(g_app.bgPreset);
+    task->opts.bgR = bgSp.topR;
+    task->opts.bgG = bgSp.topG;
+    task->opts.bgB = bgSp.topB;
+    task->preferPolyAlgo = g_app.isMeshOnlyModel;
+
+    SetStatusBadge(true, std::wstring(L"正在運算真向量線稿 (") + fmtName + L")...", true);
+
+    HANDLE hThread = CreateThread(nullptr, 16 * 1024 * 1024, VectorExportThreadProc, task, 0, nullptr);
+    if (hThread) {
+        CloseHandle(hThread);
+    } else {
+        delete task;
+        g_app.isExportingVector = false;
+        SetStatusBadge(false, L"無法建立向量匯出執行緒", true);
     }
 }
 
@@ -6743,12 +7178,12 @@ static void ComputePanelLayout(int w, int h) {
     const float weightsCardBlockH = g_app.lineArtMode ? (Sf(156.0f) + Sf(8.0f)) : 0.0f;
     const float fixedBlocksH =
         Sf(30.0f) + statusH + Sf(8.0f) +    // Brand header + status/progress
-        Sf(42.0f) +                         // Open STEP button
-        modeCardsH + Sf(8.0f) +             // Big equal-weight Mode Switcher (Line-Art | Pure STEP Viewer)
+        Sf(42.0f) +                         // Open 3D model button
+        modeCardsH + Sf(8.0f) +             // Big equal-weight Mode Switcher (Line-Art | Pure Viewer)
         weightsCardBlockH +                 // Card 01 (shown only in Line-Art mode)
-        Sf(76.0f) + Sf(8.0f) +              // Card 02 (STEP Color + Soft Shading)
-        Sf(116.0f) + Sf(8.0f) +             // Card 03 (Export)
-        Sf(70.0f) + Sf(12.0f);              // Min Footer + bottom padding
+        Sf(76.0f) + Sf(8.0f) +              // Card 02 (Color + Soft Shading)
+        Sf(152.0f) + Sf(8.0f) +             // Card 03 (High-Res PNG + True Vector Export)
+        Sf(102.0f) + Sf(12.0f);             // Min Footer (info + file assoc button) + bottom padding
     const float totalNaturalH = contentTop + fixedBlocksH;
     g_app.panelMaxScroll = std::max(0.0f, totalNaturalH - static_cast<float>(h));
     g_app.panelScrollY = std::clamp(g_app.panelScrollY, 0.0f, g_app.panelMaxScroll);
@@ -6760,7 +7195,7 @@ static void ComputePanelLayout(int w, int h) {
     L.statusPill = {pad, y, cw, statusH};
     y += statusH + Sf(8.0f);
 
-    // Primary Open STEP Button
+    // Primary Open 3D Model Button
     L.btnOpen = {pad, y, cw, Sf(35.0f)};
     y += Sf(42.0f);
 
@@ -6807,22 +7242,24 @@ static void ComputePanelLayout(int w, int h) {
         L.sliderInnerTrack = {};
     }
 
-    // Card 02: Appearance & Display (STEP Color + Soft Shading)
+    // Card 02: Appearance & Display (Color + Soft Shading)
     L.cardDisplay = {pad, y, cw, Sf(76.0f)};
     L.toggleStepColor = {pad + cPad, y + Sf(26.0f), innerW, Sf(22.0f)};
     L.toggleShading   = {pad + cPad, y + Sf(50.0f), innerW, Sf(22.0f)};
     y += L.cardDisplay.h + Sf(8.0f);
 
-    // Card 03: Always High-Res Export Options & CTA
-    L.cardExport = {pad, y, cw, Sf(116.0f)};
+    // Card 03: High-Res PNG + True Vector Export (SVG / PDF / DXF)
+    L.cardExport = {pad, y, cw, Sf(152.0f)};
     L.toggleTransparent = {pad + cPad, y + Sf(26.0f), innerW, Sf(22.0f)};
     L.togglePureLineArt = {pad + cPad, y + Sf(50.0f), innerW, Sf(22.0f)};
-    L.btnExport         = {pad + cPad, y + Sf(75.0f), innerW, Sf(34.0f)};
+    L.btnExport         = {pad + cPad, y + Sf(75.0f), innerW, Sf(32.0f)};
+    L.btnExportVector   = {pad + cPad, y + Sf(113.0f), innerW, Sf(30.0f)};
     y += L.cardExport.h + Sf(8.0f);
 
-    // Footer Info Card
-    float remH = std::max(Sf(70.0f), static_cast<float>(h) - (y + g_app.panelScrollY) - Sf(10.0f));
+    // Footer Info Card + One-Click Double-Click File Association Button
+    float remH = std::max(Sf(102.0f), static_cast<float>(h) - (y + g_app.panelScrollY) - Sf(10.0f));
     L.cardInfo = {pad, y, cw, remH};
+    L.btnFileAssoc = {pad + Sf(9.0f), L.cardInfo.y + L.cardInfo.h - Sf(32.0f), cw - Sf(18.0f), Sf(24.0f)};
 }
 
 static UiItemId HitTestPanel(float x, float y) {
@@ -6845,6 +7282,8 @@ static UiItemId HitTestPanel(float x, float y) {
     if (L.toggleTransparent.Contains(x, y)) return UiItemId::ToggleTransparent;
     if (L.togglePureLineArt.Contains(x, y)) return UiItemId::TogglePureLineArt;
     if (L.btnExport.Contains(x, y)) return UiItemId::BtnExport;
+    if (L.btnExportVector.Contains(x, y)) return UiItemId::BtnExportVector;
+    if (L.btnFileAssoc.Contains(x, y)) return UiItemId::BtnFileAssoc;
     return UiItemId::None;
 }
 
@@ -7329,6 +7768,36 @@ static void DrawThemedMenuIcon(
             } else {
                 g.DrawPath(&p, &front);
             }
+            break;
+        }
+        case ThemedMenuIcon::Transparent: {
+            // Dashed translucent diamond / ghost cube silhouette
+            Gdiplus::Pen dashP(col, Sf(1.45f));
+            dashP.SetDashStyle(Gdiplus::DashStyleDash);
+            Gdiplus::PointF hex[6] = {
+                {cx,            cy - r * 1.05f},
+                {cx + r * 0.92f, cy - r * 0.50f},
+                {cx + r * 0.92f, cy + r * 0.50f},
+                {cx,            cy + r * 1.05f},
+                {cx - r * 0.92f, cy + r * 0.50f},
+                {cx - r * 0.92f, cy - r * 0.50f}
+            };
+            Gdiplus::SolidBrush ghostBr(Gdiplus::Color(48, col.GetR(), col.GetG(), col.GetB()));
+            g.FillPolygon(&ghostBr, hex, 6);
+            g.DrawPolygon(&dashP, hex, 6);
+            g.DrawLine(&p, cx, cy, cx, cy + r * 0.95f);
+            break;
+        }
+        case ThemedMenuIcon::ExportVec: {
+            // Bezier pen curve with anchor nodes
+            const float d = r * 0.95f;
+            g.DrawBezier(&p,
+                         cx - d, cy + d * 0.55f,
+                         cx - d * 0.35f, cy - d * 0.95f,
+                         cx + d * 0.35f, cy + d * 0.95f,
+                         cx + d, cy - d * 0.55f);
+            g.FillRectangle(&br, cx - d - Sf(1.8f), cy + d * 0.55f - Sf(1.8f), Sf(3.6f), Sf(3.6f));
+            g.FillRectangle(&br, cx + d - Sf(1.8f), cy - d * 0.55f - Sf(1.8f), Sf(3.6f), Sf(3.6f));
             break;
         }
         default:
@@ -7857,10 +8326,10 @@ static void PaintSidebar(HWND hwnd, HDC hdc) {
                          &sfStatus, &whiteBr);
         }
 
-        // 3. Primary Open STEP Button
+        // 3. Primary Open 3D Model Button (STEP / IGES / STL / 3MF)
         auto isHov = [](UiItemId id) { return g_app.hoverItem == id || g_app.pressedItem == id; };
 
-        DrawPillButton(g, L.btnOpen, L"匯入 STEP / STP 檔案", fBtnPrimary,
+        DrawPillButton(g, L.btnOpen, L"匯入 3D 檔案 (STEP/IGES/STL/3MF)", fBtn,
                        isHov(UiItemId::BtnOpen) ? kColOrangeHover : kColOrange,
                        kColOrange, kColWhite, false);
 
@@ -7919,17 +8388,17 @@ static void PaintSidebar(HWND hwnd, HDC hdc) {
         DrawRoundRectBorder(g, L.cardDisplay, Sf(15.0f), kColCardBorder, 1.2f);
         DrawSectionHeader(g, L.cardDisplay.x + cPad, L.cardDisplay.y + Sf(7.0f), secDispNum, L"模型上色與顯示", fSecNum, fSecTitle);
 
-        DrawToggleRow(g, L.toggleStepColor, L"保留原 STEP 模型上色", g_app.showStepColors,
+        DrawToggleRow(g, L.toggleStepColor, L"保留原模型內嵌上色", g_app.showStepColors,
                       g_app.hoverItem == UiItemId::ToggleStepColor, fLabel);
         DrawToggleRow(g, L.toggleShading,   L"立體柔和陰影 (Shading)", g_app.enableShading,
                       g_app.hoverItem == UiItemId::ToggleShading, fLabel);
 
-        // 6. Card 03 (or 02 in Pure Viewer mode): Always High-Res PNG Export Options
+        // 6. Card 03 (or 02 in Pure Viewer mode): High-Res PNG + True Vector Export Options
         FillRoundRect(g, L.cardExport, Sf(15.0f), kColCardBg);
         DrawRoundRectBorder(g, L.cardExport, Sf(15.0f), kColCardBorder, 1.2f);
-        DrawSectionHeader(g, L.cardExport.x + cPad, L.cardExport.y + Sf(7.0f), secExpNum, L"匯出高解析 PNG", fSecNum, fSecTitle);
+        DrawSectionHeader(g, L.cardExport.x + cPad, L.cardExport.y + Sf(7.0f), secExpNum, L"匯出 PNG 與向量線稿", fSecNum, fSecTitle);
 
-        DrawToggleRow(g, L.toggleTransparent, L"去背透明底匯出 PNG", g_app.transparentExport,
+        DrawToggleRow(g, L.toggleTransparent, L"去背透明底匯出", g_app.transparentExport,
                       g_app.hoverItem == UiItemId::ToggleTransparent, fLabel);
         DrawToggleRow(g, L.togglePureLineArt, L"純線稿無底色 (僅留黑線)", g_app.pureLineArtExport,
                       g_app.hoverItem == UiItemId::TogglePureLineArt, fLabel);
@@ -7938,7 +8407,16 @@ static void PaintSidebar(HWND hwnd, HDC hdc) {
                        isHov(UiItemId::BtnExport) ? kColDarkHover : kColDark,
                        kColDark, kColWhite, false, true);
 
-        // 7. Footer Model Info & Creo Controls Hint Card
+        const bool vecHov = isHov(UiItemId::BtnExportVector);
+        const wchar_t* vecTxt = g_app.isExportingVector.load()
+                                    ? L"向量線稿運算中..."
+                                    : L"匯出向量線稿 (SVG / PDF / DXF) ▾";
+        DrawPillButton(g, L.btnExportVector, vecTxt, fMiniPill,
+                       vecHov ? kColOrangeSoft : kColSidebarBg,
+                       vecHov ? kColOrange : kColCardBorder,
+                       vecHov ? kColOrangeText : kColDark, true);
+
+        // 7. Footer Model Info & Double-Click File Association Button
         FillRoundRect(g, L.cardInfo, Sf(13.0f), kColFooterBg);
         Gdiplus::SolidBrush infoBr(kColInfoText);
         Gdiplus::StringFormat sfWrap;
@@ -7946,8 +8424,21 @@ static void PaintSidebar(HWND hwnd, HDC hdc) {
         sfWrap.SetLineAlignment(Gdiplus::StringAlignmentNear);
         Gdiplus::RectF infoRc(
             L.cardInfo.x + Sf(9.0f), L.cardInfo.y + Sf(7.0f),
-            L.cardInfo.w - Sf(18.0f), L.cardInfo.h - Sf(10.0f));
+            L.cardInfo.w - Sf(18.0f), std::max(Sf(24.0f), L.cardInfo.h - Sf(42.0f)));
         g.DrawString(g_app.modelInfoText.c_str(), -1, &fInfo, infoRc, &sfWrap, &infoBr);
+
+        const bool assocHov = isHov(UiItemId::BtnFileAssoc);
+        if (g_app.fileAssocEnabled) {
+            DrawPillButton(g, L.btnFileAssoc, L"✓ 已啟用雙擊開檔 (點擊取消)", fMiniPill,
+                           assocHov ? Gdiplus::Color(255, 224, 240, 226) : Gdiplus::Color(255, 236, 248, 238),
+                           Gdiplus::Color(255, 76, 152, 88),
+                           Gdiplus::Color(255, 36, 108, 48), true);
+        } else {
+            DrawPillButton(g, L.btnFileAssoc, L"設為雙擊預設開啟 (STEP/IGES/STL/3MF)", fMiniPill,
+                           assocHov ? kColOrangeSoft : kColCardBg,
+                           assocHov ? kColOrange : kColCardBorder,
+                           assocHov ? kColOrangeText : kColDark, true);
+        }
 
         // Subtle warm scrollbar thumb if sidebar overflows shorter screens
         if (g_app.panelMaxScroll > 1.0f) {
@@ -8228,6 +8719,64 @@ static void ExecutePanelClick(UiItemId item) {
             case UiItemId::BtnExport:
                 SaveScreenshotDialog();
                 break;
+            case UiItemId::BtnExportVector: {
+                constexpr UINT CMD_VEC_SVG = 401;
+                constexpr UINT CMD_VEC_PDF = 402;
+                constexpr UINT CMD_VEC_DXF = 403;
+                std::vector<ThemedMenuItem> vecItems = {
+                    {CMD_VEC_SVG, L"匯出 SVG 向量線稿（Illustrator / Figma）", ThemedMenuIcon::ExportVec, true},
+                    {CMD_VEC_PDF, L"匯出 PDF 向量圖檔（簡報 / 提案列印）",     ThemedMenuIcon::ExportVec, false},
+                    {CMD_VEC_DXF, L"匯出 DXF 工程向量（AutoCAD / Creo）",      ThemedMenuIcon::ExportVec, false}
+                };
+                POINT pt = {
+                    static_cast<LONG>(std::lround(g_app.layout.btnExportVector.x)),
+                    static_cast<LONG>(std::lround(g_app.layout.btnExportVector.y + g_app.layout.btnExportVector.h + Sf(4.0f)))
+                };
+                ClientToScreen(g_app.hwndPanel, &pt);
+                UINT cmd = ShowThemedPopupMenu(g_app.hwndMain, pt, vecItems, false);
+                if (cmd == CMD_VEC_SVG) {
+                    StartVectorExportDialog(idlv::VectorExportFormat::SVG);
+                } else if (cmd == CMD_VEC_PDF) {
+                    StartVectorExportDialog(idlv::VectorExportFormat::PDF);
+                } else if (cmd == CMD_VEC_DXF) {
+                    StartVectorExportDialog(idlv::VectorExportFormat::DXF);
+                }
+                break;
+            }
+            case UiItemId::BtnFileAssoc: {
+                std::wstring assocErr;
+                if (g_app.fileAssocEnabled) {
+                    if (idlv::UnregisterFileAssociations(assocErr)) {
+                        g_app.fileAssocEnabled = idlv::IsFileAssocRegistered();
+                        RepaintPanelNow();
+                        SetStatusBadge(false, L"已取消雙擊開檔關聯", true);
+                        ShowThemedNoticeDialog(
+                            g_app.hwndMain, L"ID LineViewer OCCT", L"已取消預設開檔關聯",
+                            L"已移除 .stp / .step / .igs / .iges / .stl / .3mf 的雙擊預設關聯。\n（此操作僅影響目前使用者，無需管理員權限）",
+                            false);
+                    } else {
+                        ShowThemedNoticeDialog(g_app.hwndMain, L"ID LineViewer OCCT", L"取消關聯失敗", assocErr, true);
+                    }
+                } else {
+                    if (idlv::RegisterFileAssociations(assocErr)) {
+                        g_app.fileAssocEnabled = idlv::IsFileAssocRegistered();
+                        RepaintPanelNow();
+                        SetStatusBadge(false, L"已啟用雙擊開檔（STEP/IGES/STL/3MF）", true);
+                        ShowThemedNoticeDialog(
+                            g_app.hwndMain, L"ID LineViewer OCCT", L"已啟用雙擊開檔關聯",
+                            L"已註冊目前使用者的雙擊開檔關聯：\n"
+                            L"• STEP (.stp / .step)\n"
+                            L"• IGES (.igs / .iges)\n"
+                            L"• STL (.stl) 與 3MF (.3mf)\n\n"
+                            L"之後在資料夾中直接雙擊 3D 檔案即可用本程式開啟！\n"
+                            L"（若 Windows 曾鎖定其他預設程式，請對檔案右鍵 → 開啟檔案 → 選擇 ID LineViewer 即可）",
+                            false);
+                    } else {
+                        ShowThemedNoticeDialog(g_app.hwndMain, L"ID LineViewer OCCT", L"設定雙擊開檔失敗", assocErr, true);
+                    }
+                }
+                break;
+            }
             default:
                 break;
         }
@@ -8811,7 +9360,7 @@ static LRESULT CALLBACK BgBarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 static void SchedulePartsVisibilityApply(bool refitCamera, const std::wstring& historyLabel = L"");
 
 // -----------------------------------------------------------------------------
-// Near-Part Floating Quick-Action Mini-Toolbar (隱藏 / 獨顯 / 尺寸模式)
+// Near-Part Floating Quick-Action Mini-Toolbar (隱藏 / 獨顯 / 半透明 / 尺寸模式)
 // -----------------------------------------------------------------------------
 
 static void ComputeQuickBarLayout(int w, int h) {
@@ -8820,8 +9369,9 @@ static void ComputeQuickBarLayout(int w, int h) {
     const float gap = Sf(5.0f);
     const float bh = static_cast<float>(h) - pad * 2.0f;
     float x = pad;
-    Q.btnHide    = {x, pad, Sf(66.0f), bh}; x += Q.btnHide.w + gap;
-    Q.btnIsolate = {x, pad, Sf(66.0f), bh}; x += Q.btnIsolate.w + gap;
+    Q.btnHide    = {x, pad, Sf(64.0f), bh}; x += Q.btnHide.w + gap;
+    Q.btnIsolate = {x, pad, Sf(64.0f), bh}; x += Q.btnIsolate.w + gap;
+    Q.btnTrans   = {x, pad, Sf(78.0f), bh}; x += Q.btnTrans.w + gap;
     Q.btnMeasure = {x, pad, static_cast<float>(w) - x - pad, bh};
 }
 
@@ -8829,6 +9379,7 @@ static QuickBarBtnId HitTestQuickBar(float mx, float my) {
     const auto& Q = g_app.quickLayout;
     if (Q.btnHide.Contains(mx, my)) return QuickBarBtnId::Hide;
     if (Q.btnIsolate.Contains(mx, my)) return QuickBarBtnId::Isolate;
+    if (Q.btnTrans.Contains(mx, my)) return QuickBarBtnId::ToggleTrans;
     if (Q.btnMeasure.Contains(mx, my)) return QuickBarBtnId::Measure;
     return QuickBarBtnId::None;
 }
@@ -8855,7 +9406,7 @@ static void PositionQuickBar() {
     const int viewW = static_cast<int>(vRc.right - vRc.left);
     const int viewH = static_cast<int>(vRc.bottom - vRc.top);
 
-    const int qbW = Si(246.0f);
+    const int qbW = Si(326.0f);
     const int qbH = Si(38.0f);
     if (viewW < qbW + Si(20.0f) || viewH < qbH + Si(64.0f)) {
         ShowWindow(g_app.hwndQuickBar, SW_HIDE);
@@ -8911,35 +9462,38 @@ static void PaintQuickBar(HWND hwnd, HDC hdc) {
         DrawRoundRectBorder(g, bdRc, (static_cast<float>(h) - 1.5f) * 0.5f, kColOrange, Sf(1.4f));
 
         Gdiplus::FontFamily ff(L"Microsoft JhengHei");
-        Gdiplus::Font fBtn(&ff, Sf(11.8f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font fBtn(&ff, Sf(11.6f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
         Gdiplus::StringFormat sf;
         sf.SetAlignment(Gdiplus::StringAlignmentNear);
         sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
 
-        auto drawQuickBtn = [&](const UiRect& r, QuickBarBtnId id, ThemedMenuIcon ic, const wchar_t* txt, bool primary) {
+        auto drawQuickBtn = [&](const UiRect& r, QuickBarBtnId id, ThemedMenuIcon ic, const wchar_t* txt, bool primary, bool active = false) {
             const bool hov = (g_app.quickHover == id);
             Gdiplus::Color bg = primary
                                     ? (hov ? kColOrangeHover : kColOrange)
-                                    : (hov ? kColOrangeSoft : kColSidebarBg);
-            Gdiplus::Color bd = primary ? kColOrange : (hov ? kColOrange : kColCardBorder);
-            Gdiplus::Color tc = primary ? kColWhite : (hov ? kColOrangeText : kColDark);
-            Gdiplus::Color icCol = primary ? kColWhite : (hov ? kColOrange : kColSection);
+                                    : (active ? kColDark : (hov ? kColOrangeSoft : kColSidebarBg));
+            Gdiplus::Color bd = primary ? kColOrange : (active ? kColDark : (hov ? kColOrange : kColCardBorder));
+            Gdiplus::Color tc = (primary || active) ? kColWhite : (hov ? kColOrangeText : kColDark);
+            Gdiplus::Color icCol = (primary || active) ? kColWhite : (hov ? kColOrange : kColSection);
 
             FillRoundRect(g, r, r.h * 0.5f, bg);
-            if (!primary) {
+            if (!primary && !active) {
                 DrawRoundRectBorder(g, r, r.h * 0.5f, bd, Sf(1.1f));
             }
-            DrawThemedMenuIcon(g, ic, r.x + Sf(14.5f), r.y + r.h * 0.5f, Sf(11.8f), icCol);
+            DrawThemedMenuIcon(g, ic, r.x + Sf(14.0f), r.y + r.h * 0.5f, Sf(11.6f), icCol);
             Gdiplus::SolidBrush txBr(tc);
             g.DrawString(txt, -1, &fBtn,
-                         Gdiplus::RectF(r.x + Sf(25.5f), r.y, r.w - Sf(28.0f), r.h),
+                         Gdiplus::RectF(r.x + Sf(24.5f), r.y, r.w - Sf(27.0f), r.h),
                          &sf, &txBr);
         };
 
+        const bool allTrans = !g_app.selectedParts.empty() &&
+                              CountTransparentPartsIn(g_app.selectedParts) == static_cast<int>(g_app.selectedParts.size());
         const auto& Q = g_app.quickLayout;
-        drawQuickBtn(Q.btnHide,    QuickBarBtnId::Hide,    ThemedMenuIcon::Hide,    L"隱藏",     false);
-        drawQuickBtn(Q.btnIsolate, QuickBarBtnId::Isolate, ThemedMenuIcon::Isolate, L"獨顯",     false);
-        drawQuickBtn(Q.btnMeasure, QuickBarBtnId::Measure, ThemedMenuIcon::Measure, L"尺寸模式", true);
+        drawQuickBtn(Q.btnHide,    QuickBarBtnId::Hide,        ThemedMenuIcon::Hide,        L"隱藏",     false);
+        drawQuickBtn(Q.btnIsolate, QuickBarBtnId::Isolate,     ThemedMenuIcon::Isolate,     L"獨顯",     false);
+        drawQuickBtn(Q.btnTrans,   QuickBarBtnId::ToggleTrans, ThemedMenuIcon::Transparent, allTrans ? L"不透明" : L"半透明", false, allTrans);
+        drawQuickBtn(Q.btnMeasure, QuickBarBtnId::Measure,     ThemedMenuIcon::Measure,     L"尺寸模式", true);
     }
 
     BitBlt(hdc, 0, 0, w, h, memDC, 0, 0, SRCCOPY);
@@ -9009,6 +9563,9 @@ static LRESULT CALLBACK QuickBarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 RepaintTopBarNow();
                 RepaintPartsPanelNow();
                 SchedulePartsVisibilityApply(true, L"獨顯零件");
+            } else if (hit == QuickBarBtnId::ToggleTrans) {
+                HideQuickBar();
+                TogglePartsTransparency(g_app.selectedParts);
             } else if (hit == QuickBarBtnId::Measure) {
                 std::vector<int> targets = g_app.selectedParts;
                 EnterMeasureMode(targets);
@@ -9930,6 +10487,49 @@ static LRESULT CALLBACK TopBarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 // Collapsible Right-Side Creo-Style Hierarchical Model Tree Drawer
 // -----------------------------------------------------------------------------
 
+static WNDPROC s_origPartsSearchProc = nullptr;
+
+static LRESULT CALLBACK PartsSearchEditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_KEYDOWN) {
+        if (wParam == VK_ESCAPE) {
+            SetWindowTextW(hwnd, L"");
+            if (g_app.hwndMain) SetFocus(g_app.hwndMain);
+            return 0;
+        }
+    } else if (msg == WM_CHAR) {
+        if (wParam == 0x1B || wParam == L'\r') {
+            return 0; // Suppress default system beep on Esc/Enter
+        }
+    } else if (msg == WM_SETFOCUS || msg == WM_KILLFOCUS) {
+        LRESULT r = s_origPartsSearchProc ? CallWindowProcW(s_origPartsSearchProc, hwnd, msg, wParam, lParam)
+                                          : DefWindowProcW(hwnd, msg, wParam, lParam);
+        if (g_app.hwndPartsPanel) InvalidateRect(g_app.hwndPartsPanel, nullptr, FALSE);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return r;
+    } else if (msg == WM_PAINT) {
+        LRESULT r = s_origPartsSearchProc ? CallWindowProcW(s_origPartsSearchProc, hwnd, msg, wParam, lParam)
+                                          : DefWindowProcW(hwnd, msg, wParam, lParam);
+        if (GetWindowTextLengthW(hwnd) == 0 && GetFocus() != hwnd) {
+            HDC hdc = GetDC(hwnd);
+            if (hdc) {
+                RECT rc;
+                GetClientRect(hwnd, &rc);
+                HFONT oldF = g_app.hPartsSearchFont ? static_cast<HFONT>(SelectObject(hdc, g_app.hPartsSearchFont)) : nullptr;
+                SetBkMode(hdc, TRANSPARENT);
+                SetTextColor(hdc, RGB(158, 144, 130));
+                DrawTextW(hdc, L"搜尋零件名稱...", -1, &rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                if (oldF) SelectObject(hdc, oldF);
+                ReleaseDC(hwnd, hdc);
+            }
+        }
+        return r;
+    }
+    if (s_origPartsSearchProc) {
+        return CallWindowProcW(s_origPartsSearchProc, hwnd, msg, wParam, lParam);
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
 static void ComputePartsPanelLayout(int w, int h) {
     auto& P = g_app.partsLayout;
     const float pad = Sf(12.0f);
@@ -9943,23 +10543,53 @@ static void ComputePartsPanelLayout(int w, int h) {
     P.btnShowAll = {pad, actY, actW, Sf(26.0f)};
     P.btnHideAll = {pad + actW + actGap, actY, actW, Sf(26.0f)};
 
-    float listTop = actY + Sf(34.0f);
+    // Live Model Tree Search Pill
+    const float searchY = actY + Sf(32.0f);
+    P.searchBox = {pad, searchY, cw, Sf(28.0f)};
+    P.btnSearchClear = {pad + cw - Sf(24.0f), searchY + Sf(4.0f), Sf(20.0f), Sf(20.0f)};
 
-    // Selected-part(s) quick action banner when 1 or more parts are picked
+    // Position native EDIT child inside P.searchBox (avoiding flicker when unchanged)
+    if (g_app.hwndPartsSearch) {
+        const int ex = static_cast<int>(std::lround(P.searchBox.x + Sf(25.0f)));
+        const int ey = static_cast<int>(std::lround(P.searchBox.y + Sf(5.0f)));
+        const int ew = std::max(24, static_cast<int>(std::lround(P.searchBox.w - Sf(52.0f))));
+        const int eh = std::max(14, static_cast<int>(std::lround(P.searchBox.h - Sf(10.0f))));
+        static int s_lastEx = -1, s_lastEy = -1, s_lastEw = -1, s_lastEh = -1;
+        static float s_lastSearchDpi = -1.0f;
+        if (std::fabs(s_lastSearchDpi - g_app.dpiScale) > 0.02f) {
+            s_lastSearchDpi = g_app.dpiScale;
+            if (g_app.hPartsSearchFont) DeleteObject(g_app.hPartsSearchFont);
+            g_app.hPartsSearchFont = CreateFontW(
+                -Si(12.0f), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft JhengHei");
+            SendMessageW(g_app.hwndPartsSearch, WM_SETFONT, reinterpret_cast<WPARAM>(g_app.hPartsSearchFont), TRUE);
+        }
+        if (ex != s_lastEx || ey != s_lastEy || ew != s_lastEw || eh != s_lastEh) {
+            s_lastEx = ex; s_lastEy = ey; s_lastEw = ew; s_lastEh = eh;
+            MoveWindow(g_app.hwndPartsSearch, ex, ey, ew, eh, TRUE);
+        }
+    }
+
+    float listTop = searchY + Sf(35.0f);
+
+    // Selected-part(s) quick action banner when 1 or more parts are picked (隱藏 / 半透明 / 獨顯)
     const bool hasSel = !g_app.selectedParts.empty() && !g_app.parts.empty();
     if (hasSel) {
         const float selH = Sf(60.0f);
         P.selCard = {pad, listTop, cw, selH};
         P.btnSelClear = {pad + cw - Sf(24.0f), listTop + Sf(5.0f), Sf(19.0f), Sf(19.0f)};
-        const float qGap = Sf(6.0f);
-        const float qW = (cw - Sf(16.0f) - qGap) * 0.5f;
+        const float qGap = Sf(5.0f);
+        const float qW = (cw - Sf(16.0f) - qGap * 2.0f) / 3.0f;
         const float qY = listTop + Sf(31.0f);
-        P.btnSelToggleVis = {pad + Sf(8.0f), qY, qW, Sf(22.0f)};
-        P.btnSelIsolate   = {pad + Sf(8.0f) + qW + qGap, qY, qW, Sf(22.0f)};
+        P.btnSelToggleVis   = {pad + Sf(8.0f),                     qY, qW, Sf(22.0f)};
+        P.btnSelToggleTrans = {pad + Sf(8.0f) + qW + qGap,         qY, qW, Sf(22.0f)};
+        P.btnSelIsolate     = {pad + Sf(8.0f) + (qW + qGap) * 2.0f, qY, qW, Sf(22.0f)};
         listTop += selH + Sf(8.0f);
     } else {
         P.selCard = {};
         P.btnSelToggleVis = {};
+        P.btnSelToggleTrans = {};
         P.btnSelIsolate = {};
         P.btnSelClear = {};
     }
@@ -10086,12 +10716,13 @@ static void HandleViewportPartRightClick(int x, int y) {
 
     int hit = PickPartAtViewportPoint(x, y);
 
-    constexpr UINT CMD_LOCATE    = 101;
-    constexpr UINT CMD_HIDE      = 102;
-    constexpr UINT CMD_ISOLATE   = 103;
-    constexpr UINT CMD_CLEAR_SEL = 104;
-    constexpr UINT CMD_SHOW_ALL  = 105;
-    constexpr UINT CMD_MEASURE   = 106;
+    constexpr UINT CMD_LOCATE      = 101;
+    constexpr UINT CMD_HIDE        = 102;
+    constexpr UINT CMD_ISOLATE     = 103;
+    constexpr UINT CMD_CLEAR_SEL   = 104;
+    constexpr UINT CMD_SHOW_ALL    = 105;
+    constexpr UINT CMD_MEASURE     = 106;
+    constexpr UINT CMD_TRANSPARENT = 107;
 
     std::vector<ThemedMenuItem> items;
 
@@ -10111,36 +10742,44 @@ static void HandleViewportPartRightClick(int x, int y) {
         RecompositeFromCache();
 
         const size_t selN = g_app.selectedParts.size();
+        const bool allTrans = (selN > 0 && CountTransparentPartsIn(g_app.selectedParts) == static_cast<int>(selN));
         if (selN > 1) {
-            std::wostringstream sHide, sIso, sMeas;
-            sHide << L"隱藏已選取的 " << selN << L" 個零件";
-            sIso  << L"獨顯已選取的 " << selN << L" 個零件（並自動置中）";
-            sMeas << L"尺寸模式｜量測這 " << selN << L" 個零件";
-            items.push_back({CMD_HIDE,      sHide.str(), ThemedMenuIcon::Hide,     false});
-            items.push_back({CMD_ISOLATE,   sIso.str(),  ThemedMenuIcon::Isolate,  false});
-            items.push_back({CMD_MEASURE,   sMeas.str(), ThemedMenuIcon::Measure,  true});
+            std::wostringstream sHide, sTrans, sIso, sMeas;
+            sHide  << L"隱藏已選取的 " << selN << L" 個零件";
+            sTrans << (allTrans ? L"恢復這 " : L"設為半透明（") << selN << (allTrans ? L" 個零件為不透明" : L" 個零件）");
+            sIso   << L"獨顯已選取的 " << selN << L" 個零件（並自動置中）";
+            sMeas  << L"尺寸模式｜量測這 " << selN << L" 個零件";
+            items.push_back({CMD_HIDE,        sHide.str(),  ThemedMenuIcon::Hide,        false});
+            items.push_back({CMD_TRANSPARENT, sTrans.str(), ThemedMenuIcon::Transparent, false});
+            items.push_back({CMD_ISOLATE,     sIso.str(),   ThemedMenuIcon::Isolate,     false});
+            items.push_back({CMD_MEASURE,     sMeas.str(),  ThemedMenuIcon::Measure,     true});
             items.push_back({0, L"", ThemedMenuIcon::None, false});
             items.push_back({CMD_CLEAR_SEL, L"取消全部選取", ThemedMenuIcon::ClearSel, false});
             items.push_back({CMD_SHOW_ALL,  L"顯示全部零件", ThemedMenuIcon::ShowAll,  false});
         } else {
             const std::wstring& nm = g_app.parts[static_cast<size_t>(hit)].name;
-            items.push_back({CMD_LOCATE,    L"在模型樹中定位：" + nm, ThemedMenuIcon::Locate,  false});
+            items.push_back({CMD_LOCATE,      L"在模型樹中定位：" + nm,                   ThemedMenuIcon::Locate,      false});
             items.push_back({0, L"", ThemedMenuIcon::None, false});
-            items.push_back({CMD_HIDE,      L"隱藏此零件",             ThemedMenuIcon::Hide,    false});
-            items.push_back({CMD_ISOLATE,   L"獨顯此零件（並自動置中）", ThemedMenuIcon::Isolate, false});
-            items.push_back({CMD_MEASURE,   L"尺寸模式（量測此零件）",   ThemedMenuIcon::Measure, true});
+            items.push_back({CMD_HIDE,        L"隱藏此零件",                               ThemedMenuIcon::Hide,        false});
+            items.push_back({CMD_TRANSPARENT, allTrans ? L"恢復此零件不透明" : L"設為半透明（透視內部）",
+                             ThemedMenuIcon::Transparent, false});
+            items.push_back({CMD_ISOLATE,     L"獨顯此零件（並自動置中）",                 ThemedMenuIcon::Isolate,     false});
+            items.push_back({CMD_MEASURE,     L"尺寸模式（量測此零件）",                   ThemedMenuIcon::Measure,     true});
             items.push_back({0, L"", ThemedMenuIcon::None, false});
-            items.push_back({CMD_SHOW_ALL,  L"顯示全部零件",           ThemedMenuIcon::ShowAll, false});
+            items.push_back({CMD_SHOW_ALL,    L"顯示全部零件",                             ThemedMenuIcon::ShowAll,     false});
         }
     } else if (!g_app.selectedParts.empty()) {
         const size_t selN = g_app.selectedParts.size();
-        std::wostringstream sHide, sIso, sMeas;
-        sHide << L"隱藏已選取的 " << selN << L" 個零件";
-        sIso  << L"獨顯已選取的 " << selN << L" 個零件";
-        sMeas << L"尺寸模式｜量測已選取零件";
-        items.push_back({CMD_HIDE,      sHide.str(), ThemedMenuIcon::Hide,     false});
-        items.push_back({CMD_ISOLATE,   sIso.str(),  ThemedMenuIcon::Isolate,  false});
-        items.push_back({CMD_MEASURE,   sMeas.str(), ThemedMenuIcon::Measure,  true});
+        const bool allTrans = (CountTransparentPartsIn(g_app.selectedParts) == static_cast<int>(selN));
+        std::wostringstream sHide, sTrans, sIso, sMeas;
+        sHide  << L"隱藏已選取的 " << selN << L" 個零件";
+        sTrans << (allTrans ? L"恢復已選取零件為不透明" : L"將已選取零件設為半透明");
+        sIso   << L"獨顯已選取的 " << selN << L" 個零件";
+        sMeas  << L"尺寸模式｜量測已選取零件";
+        items.push_back({CMD_HIDE,        sHide.str(),  ThemedMenuIcon::Hide,        false});
+        items.push_back({CMD_TRANSPARENT, sTrans.str(), ThemedMenuIcon::Transparent, false});
+        items.push_back({CMD_ISOLATE,     sIso.str(),   ThemedMenuIcon::Isolate,     false});
+        items.push_back({CMD_MEASURE,     sMeas.str(),  ThemedMenuIcon::Measure,     true});
         items.push_back({0, L"", ThemedMenuIcon::None, false});
         items.push_back({CMD_CLEAR_SEL, L"取消全部選取", ThemedMenuIcon::ClearSel, false});
         items.push_back({CMD_SHOW_ALL,  L"顯示全部零件", ThemedMenuIcon::ShowAll,  false});
@@ -10170,6 +10809,8 @@ static void HandleViewportPartRightClick(int x, int y) {
         RepaintTopBarNow();
         RepaintPartsPanelNow();
         SchedulePartsVisibilityApply(false, L"隱藏零件");
+    } else if (cmd == CMD_TRANSPARENT && !g_app.selectedParts.empty()) {
+        TogglePartsTransparency(g_app.selectedParts);
     } else if (cmd == CMD_ISOLATE && !g_app.selectedParts.empty()) {
         for (int i = 0; i < static_cast<int>(g_app.parts.size()); ++i) {
             g_app.parts[static_cast<size_t>(i)].visible = IsPartSelected(i);
@@ -10337,9 +10978,14 @@ static void HitTestPartsPanel(
     if (P.btnClose.Contains(x, y))        { outAct = PartsActionId::CloseDrawer; return; }
     if (P.btnShowAll.Contains(x, y))      { outAct = PartsActionId::ShowAll; return; }
     if (P.btnHideAll.Contains(x, y))      { outAct = PartsActionId::HideAll; return; }
-    if (P.btnSelClear.Contains(x, y))     { outAct = PartsActionId::SelClear; return; }
-    if (P.btnSelToggleVis.Contains(x, y)) { outAct = PartsActionId::SelToggleVis; return; }
-    if (P.btnSelIsolate.Contains(x, y))   { outAct = PartsActionId::SelIsolate; return; }
+    if (!g_app.partsSearchQuery.empty() && P.btnSearchClear.Contains(x, y)) {
+        outAct = PartsActionId::ClearSearch;
+        return;
+    }
+    if (P.btnSelClear.Contains(x, y))       { outAct = PartsActionId::SelClear; return; }
+    if (P.btnSelToggleVis.Contains(x, y))   { outAct = PartsActionId::SelToggleVis; return; }
+    if (P.btnSelToggleTrans.Contains(x, y)) { outAct = PartsActionId::SelToggleTrans; return; }
+    if (P.btnSelIsolate.Contains(x, y))     { outAct = PartsActionId::SelIsolate; return; }
 
     if (P.listRect.Contains(x, y) && !g_app.visibleTreeRows.empty()) {
         float relY = y - (P.listRect.y + Sf(4.0f)) + g_app.partsScrollY;
@@ -10440,6 +11086,33 @@ static void PaintPartsPanel(HWND hwnd, HDC hdc) {
                        haHov ? kColDark : kColCardBorder,
                        haHov ? kColWhite : kColDark, !haHov);
 
+        // Live Model Tree Search Pill (magnifying glass + native EDIT + clear ✕)
+        if (P.searchBox.h > 1.0f) {
+            const bool searchFocused = (g_app.hwndPartsSearch && GetFocus() == g_app.hwndPartsSearch);
+            FillRoundRect(g, P.searchBox, Sf(10.0f), kColWhite);
+            DrawRoundRectBorder(g, P.searchBox, Sf(10.0f),
+                                searchFocused ? kColOrange : kColCardBorder,
+                                searchFocused ? Sf(1.5f) : Sf(1.2f));
+
+            // Crisp vector magnifying glass icon on left
+            const float gx = P.searchBox.x + Sf(13.0f);
+            const float gy = P.searchBox.y + P.searchBox.h * 0.5f - Sf(1.0f);
+            const float gr = Sf(4.2f);
+            Gdiplus::Pen glassPen(searchFocused ? kColOrange : Gdiplus::Color(255, 142, 128, 114), Sf(1.55f));
+            glassPen.SetStartCap(Gdiplus::LineCapRound);
+            glassPen.SetEndCap(Gdiplus::LineCapRound);
+            g.DrawEllipse(&glassPen, gx - gr, gy - gr, gr * 2.0f, gr * 2.0f);
+            g.DrawLine(&glassPen, gx + gr * 0.72f, gy + gr * 0.72f, gx + gr * 1.45f, gy + gr * 1.45f);
+
+            if (!g_app.partsSearchQuery.empty()) {
+                bool scHov = (g_app.partsActionHover == PartsActionId::ClearSearch);
+                DrawPillButton(g, P.btnSearchClear, L"✕", fMini,
+                               scHov ? kColOrangeSoft : kColSidebarBg,
+                               scHov ? kColOrange : kColCardBorder,
+                               scHov ? kColOrangeText : kColDark, false);
+            }
+        }
+
         // Selected-part(s) quick action card (supports single part, sub-assembly, or Ctrl multi-selection!)
         if (!g_app.selectedParts.empty() && totalP > 0 && P.selCard.h > 1.0f) {
             FillRoundRect(g, P.selCard, Sf(11.0f), kColOrangeSoft);
@@ -10447,6 +11120,8 @@ static void PaintPartsPanel(HWND hwnd, HDC hdc) {
 
             const size_t selN = g_app.selectedParts.size();
             const int visSelN = CountVisibleSelectedParts();
+            const int transSelN = CountTransparentPartsIn(g_app.selectedParts);
+            const bool allTrans = (transSelN == static_cast<int>(selN) && selN > 0);
             std::wstring bannerTitle;
             if (selN == 1 && g_app.selectedParts[0] >= 0 && g_app.selectedParts[0] < totalP) {
                 bannerTitle = g_app.parts[static_cast<size_t>(g_app.selectedParts[0])].name;
@@ -10469,22 +11144,21 @@ static void PaintPartsPanel(HWND hwnd, HDC hdc) {
                            kColOrange, clrHov ? kColWhite : kColOrangeText, !clrHov);
 
             bool tvHov = (g_app.partsActionHover == PartsActionId::SelToggleVis);
+            bool trHov = (g_app.partsActionHover == PartsActionId::SelToggleTrans);
             bool siHov = (g_app.partsActionHover == PartsActionId::SelIsolate);
-            std::wstring tvLbl, isoLbl;
-            if (selN == 1) {
-                tvLbl = (visSelN > 0) ? L"隱藏此零件" : L"顯示此零件";
-                isoLbl = L"獨顯此零件";
-            } else {
-                std::wostringstream sTv, sIso;
-                sTv  << ((visSelN > 0) ? L"隱藏選取 (" : L"顯示選取 (") << selN << L")";
-                sIso << L"獨顯選取 (" << selN << L")";
-                tvLbl = sTv.str();
-                isoLbl = sIso.str();
-            }
+
+            const std::wstring tvLbl = (visSelN > 0) ? L"隱藏" : L"顯示";
+            const std::wstring trLbl = allTrans ? L"不透明" : L"半透明";
+            const std::wstring isoLbl = L"獨顯";
+
             DrawPillButton(g, P.btnSelToggleVis, tvLbl, fMini,
                            tvHov ? kColDark : kColCardBg,
                            tvHov ? kColDark : kColOrange,
                            tvHov ? kColWhite : kColDark, !tvHov);
+            DrawPillButton(g, P.btnSelToggleTrans, trLbl, fMini,
+                           (allTrans || trHov) ? kColDark : kColCardBg,
+                           (allTrans || trHov) ? kColDark : kColOrange,
+                           (allTrans || trHov) ? kColWhite : kColDark, !(allTrans || trHov));
             DrawPillButton(g, P.btnSelIsolate, isoLbl, fMini,
                            siHov ? kColOrangeHover : kColOrange,
                            kColOrange, kColWhite, false);
@@ -10501,7 +11175,8 @@ static void PaintPartsPanel(HWND hwnd, HDC hdc) {
 
         const int totalRows = static_cast<int>(g_app.visibleTreeRows.size());
         if (totalRows == 0) {
-            g.DrawString(L"尚無模型樹資料", -1, &fAsm,
+            const wchar_t* emptyMsg = g_app.partsSearchQuery.empty() ? L"尚無模型樹資料" : L"找不到符合的零件";
+            g.DrawString(emptyMsg, -1, &fAsm,
                          Gdiplus::RectF(P.listRect.x, P.listRect.y, P.listRect.w, Sf(48.0f)),
                          &sfCenter, &mutedBr);
         } else {
@@ -10518,6 +11193,8 @@ static void PaintPartsPanel(HWND hwnd, HDC hdc) {
                 const bool hov = (r == g_app.partsHoverRow);
                 const bool sel = IsTreeNodeSelected(nodeIdx);
                 const int visState = GetTreeNodeVisState(nodeIdx); // 0=hidden, 1=partial, 2=all visible
+                const bool isUserTrans = (!nd.isAssembly && nd.partIdx >= 0 && nd.partIdx < totalP &&
+                                          g_app.parts[static_cast<size_t>(nd.partIdx)].userTransparent);
 
                 bool isIsolated = false;
                 if (!nd.isAssembly && nd.partIdx >= 0 && nd.partIdx < totalP) {
@@ -10613,13 +11290,25 @@ static void PaintPartsPanel(HWND hwnd, HDC hdc) {
                 if (nd.isAssembly) {
                     DrawCreoAssemblyIcon(g, icoX, icoY, icoSz, visState == 0);
                 } else {
-                    DrawCreoPartIcon(g, icoX, icoY, icoSz, visState == 0);
+                    DrawCreoPartIcon(g, icoX, icoY, icoSz, visState == 0 || isUserTrans);
                 }
 
-                // 4. Node Label (Assemblies show compact child part count) + Isolate ("獨顯") mini pill
+                // 4. Node Label + optional translucent badge + Isolate ("獨顯") mini pill
                 UiRect isoRc = GetPartIsolateRect(r);
                 const bool showIso = hov || sel || isIsolated;
-                const float textRight = showIso ? (isoRc.x - Sf(5.0f)) : (P.listRect.x + P.listRect.w - Sf(10.0f));
+                float textRight = showIso ? (isoRc.x - Sf(5.0f)) : (P.listRect.x + P.listRect.w - Sf(10.0f));
+                if (isUserTrans) {
+                    const float trW = Sf(20.0f);
+                    const float trH = Sf(16.0f);
+                    UiRect trBadge = {textRight - trW, ry + (P.rowHeight - trH) * 0.5f, trW, trH};
+                    FillRoundRect(g, trBadge, Sf(5.0f), Gdiplus::Color(255, 232, 240, 248));
+                    DrawRoundRectBorder(g, trBadge, Sf(5.0f), Gdiplus::Color(255, 128, 166, 204), Sf(1.0f));
+                    Gdiplus::SolidBrush trTxtBr(Gdiplus::Color(255, 48, 92, 138));
+                    g.DrawString(L"透", -1, &fMini,
+                                 Gdiplus::RectF(trBadge.x, trBadge.y, trBadge.w, trBadge.h),
+                                 &sfCenter, &trTxtBr);
+                    textRight = trBadge.x - Sf(4.0f);
+                }
                 const float textX = icoX + icoSz + Sf(5.0f);
 
                 std::wstring dispName = nd.name;
@@ -10678,6 +11367,31 @@ static LRESULT CALLBACK PartsPanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
             EndPaint(hwnd, &ps);
             return 0;
         }
+        case WM_CTLCOLOREDIT: {
+            if (reinterpret_cast<HWND>(lParam) == g_app.hwndPartsSearch) {
+                HDC hdcEdit = reinterpret_cast<HDC>(wParam);
+                SetTextColor(hdcEdit, RGB(34, 29, 25));
+                SetBkColor(hdcEdit, RGB(255, 255, 255));
+                return reinterpret_cast<LRESULT>(g_app.hPartsSearchBg);
+            }
+            break;
+        }
+        case WM_COMMAND: {
+            if (LOWORD(wParam) == IDC_PARTS_SEARCH_EDIT && HIWORD(wParam) == EN_CHANGE && g_app.hwndPartsSearch) {
+                wchar_t buf[128] = {};
+                GetWindowTextW(g_app.hwndPartsSearch, buf, 127);
+                std::wstring nextQ(buf);
+                if (nextQ != g_app.partsSearchQuery) {
+                    g_app.partsSearchQuery = nextQ;
+                    RebuildVisibleTreeRows();
+                    g_app.partsScrollY = 0.0f;
+                    g_app.partsHoverRow = -1;
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+                return 0;
+            }
+            break;
+        }
         case WM_MOUSEWHEEL: {
             HandlePartsMouseWheel(wParam);
             return 0;
@@ -10724,6 +11438,88 @@ static LRESULT CALLBACK PartsPanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
+        case WM_RBUTTONDOWN: {
+            if (g_app.isLoading.load()) return 0;
+            HideQuickBar();
+            PartsActionId act;
+            int row;
+            bool iso, cb, chev;
+            const int lx = GET_X_LPARAM(lParam);
+            const int ly = GET_Y_LPARAM(lParam);
+            HitTestPartsPanel(static_cast<float>(lx), static_cast<float>(ly), act, row, iso, cb, chev);
+            if (row < 0 || row >= static_cast<int>(g_app.visibleTreeRows.size())) return 0;
+
+            const int nodeIdx = g_app.visibleTreeRows[static_cast<size_t>(row)];
+            const TreeNode& nd = g_app.treeNodes[static_cast<size_t>(nodeIdx)];
+            std::vector<int> targetIds;
+            CollectDescendantParts(nodeIdx, targetIds);
+            if (targetIds.empty()) return 0;
+
+            if (!IsTreeNodeSelected(nodeIdx)) {
+                g_app.selectedParts = targetIds;
+                g_app.primarySelectedPart = targetIds.front();
+                InvalidateRect(hwnd, nullptr, FALSE);
+                RecompositeFromCache();
+            } else {
+                targetIds = g_app.selectedParts;
+            }
+
+            const int visN = CountVisibleSelectedParts();
+            const int transN = CountTransparentPartsIn(targetIds);
+            const bool allTrans = (transN == static_cast<int>(targetIds.size()));
+
+            constexpr UINT CMD_T_VIS   = 301;
+            constexpr UINT CMD_T_TRANS = 302;
+            constexpr UINT CMD_T_ISO   = 303;
+            constexpr UINT CMD_T_MEAS  = 304;
+            constexpr UINT CMD_T_ALL   = 305;
+
+            std::vector<ThemedMenuItem> items = {
+                {CMD_T_VIS,   (visN > 0) ? L"隱藏選取零件" : L"顯示選取零件", ThemedMenuIcon::Hide, false},
+                {CMD_T_TRANS, allTrans ? L"恢復不透明" : L"設為半透明",       ThemedMenuIcon::Transparent, false},
+                {CMD_T_ISO,   L"獨顯此項目",                                  ThemedMenuIcon::Isolate, false},
+            };
+            if (!g_app.measureMode) {
+                items.push_back({CMD_T_MEAS, L"尺寸模式（量測此項目）", ThemedMenuIcon::Measure, true});
+            }
+            items.push_back({0, L"", ThemedMenuIcon::None, false});
+            items.push_back({CMD_T_ALL, L"顯示全部零件", ThemedMenuIcon::ShowAll, false});
+
+            POINT pt = {lx, ly};
+            ClientToScreen(hwnd, &pt);
+            UINT cmd = ShowThemedPopupMenu(g_app.hwndMain, pt, items, false);
+            if (cmd == CMD_T_VIS) {
+                const bool targetVis = (visN == 0);
+                const int n = static_cast<int>(g_app.parts.size());
+                for (int idx : targetIds) {
+                    if (idx >= 0 && idx < n) g_app.parts[static_cast<size_t>(idx)].visible = targetVis;
+                }
+                InvalidateRect(hwnd, nullptr, FALSE);
+                RepaintTopBarNow();
+                SchedulePartsVisibilityApply(
+                    false, g_app.measureMode ? L"" : (targetVis ? L"顯示零件" : L"隱藏零件"));
+            } else if (cmd == CMD_T_TRANS) {
+                TogglePartsTransparency(targetIds);
+            } else if (cmd == CMD_T_ISO) {
+                for (int i = 0; i < static_cast<int>(g_app.parts.size()); ++i) {
+                    g_app.parts[static_cast<size_t>(i)].visible =
+                        (std::find(targetIds.begin(), targetIds.end(), i) != targetIds.end());
+                }
+                InvalidateRect(hwnd, nullptr, FALSE);
+                RepaintTopBarNow();
+                SchedulePartsVisibilityApply(
+                    !g_app.measureMode,
+                    g_app.measureMode ? L"" : (nd.isAssembly ? L"獨顯組件" : L"獨顯零件"));
+            } else if (cmd == CMD_T_MEAS && !g_app.measureMode) {
+                EnterMeasureMode(targetIds);
+            } else if (cmd == CMD_T_ALL) {
+                for (auto& p : g_app.parts) p.visible = true;
+                InvalidateRect(hwnd, nullptr, FALSE);
+                RepaintTopBarNow();
+                SchedulePartsVisibilityApply(!g_app.measureMode, g_app.measureMode ? L"" : L"顯示全部零件");
+            }
+            return 0;
+        }
         case WM_LBUTTONDBLCLK: {
             if (g_app.isLoading.load()) return 0;
             PartsActionId act;
@@ -10756,6 +11552,15 @@ static LRESULT CALLBACK PartsPanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
                 g_app.showPartsPanel = false;
                 LayoutMainChildWindows();
                 RepaintTopBarNow();
+            } else if (act == PartsActionId::ClearSearch) {
+                if (g_app.hwndPartsSearch) {
+                    SetWindowTextW(g_app.hwndPartsSearch, L"");
+                    SetFocus(g_app.hwndPartsSearch);
+                } else {
+                    g_app.partsSearchQuery.clear();
+                    RebuildVisibleTreeRows();
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
             } else if (act == PartsActionId::ShowAll) {
                 for (auto& p : g_app.parts) p.visible = true;
                 InvalidateRect(hwnd, nullptr, FALSE);
@@ -10783,6 +11588,8 @@ static LRESULT CALLBACK PartsPanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
                 SchedulePartsVisibilityApply(
                     false,
                     g_app.measureMode ? L"" : (targetVis ? L"顯示選取零件" : L"隱藏選取零件"));
+            } else if (act == PartsActionId::SelToggleTrans && !g_app.selectedParts.empty()) {
+                TogglePartsTransparency(g_app.selectedParts);
             } else if (act == PartsActionId::SelIsolate && !g_app.selectedParts.empty()) {
                 for (int i = 0; i < static_cast<int>(g_app.parts.size()); ++i) {
                     g_app.parts[static_cast<size_t>(i)].visible = IsPartSelected(i);
@@ -10964,6 +11771,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             KillTimer(hwnd, TIMER_LOAD_TICK);
             auto* res = reinterpret_cast<LoadedStepResult*>(wParam);
             if (res) {
+                g_app.isMeshOnlyModel = res->isMeshOnly;
                 std::wostringstream oss;
                 oss << L"模型：" << res->fileName << L" ("
                     << std::fixed << std::setprecision(1) << res->elapsedSec << L"s)\n"
@@ -10975,7 +11783,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 if (!res->colors.empty()) {
                     oss << L"｜含 " << res->colors.size() << L" 組上色";
                 }
-                oss << L"\nCtrl+Z/Y 復原重做｜中鍵旋轉｜純瀏覽極速檢視";
+                oss << L"\nCtrl+Z/Y 復原重做｜中鍵旋轉｜支援 STEP/IGES/STL/3MF";
                 DisplayShape(res->shape, res->colors, res->parts, res->treeNodes, res->center, oss.str());
                 delete res;
             }
@@ -10984,10 +11792,41 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         case WM_STEP_FAILED: {
             KillTimer(hwnd, TIMER_LOAD_TICK);
             auto* errPtr = reinterpret_cast<std::wstring*>(wParam);
-            std::wstring errMsg = errPtr ? *errPtr : L"無法讀取此 STEP 檔案。";
+            std::wstring errMsg = errPtr ? *errPtr : L"無法讀取此 3D 檔案。";
             delete errPtr;
             SetStatusBadge(false, L"載入失敗", true);
-            ShowThemedNoticeDialog(hwnd, L"ID LineViewer OCCT", L"STEP 檔案載入失敗", errMsg, true);
+            ShowThemedNoticeDialog(hwnd, L"ID LineViewer OCCT", L"3D 檔案載入失敗", errMsg, true);
+            return 0;
+        }
+        case WM_VECTOR_EXPORT_DONE: {
+            auto* done = reinterpret_cast<VectorExportDoneResult*>(wParam);
+            if (done) {
+                const wchar_t* fmtName =
+                    (done->fmt == idlv::VectorExportFormat::SVG) ? L"SVG" :
+                    (done->fmt == idlv::VectorExportFormat::PDF) ? L"PDF" : L"DXF";
+                if (done->ok) {
+                    std::wstring fname = std::filesystem::path(done->filePath).filename().wstring();
+                    std::wostringstream badge;
+                    badge << L"已匯出 " << fmtName << L"｜" << done->segCount << L" 線段";
+                    SetStatusBadge(false, badge.str(), true);
+
+                    std::wostringstream msg;
+                    msg << L"檔案：" << fname << L"\n"
+                        << L"格式：" << fmtName << L" 真向量線稿（外輪廓 + 特徵線雙圖層）\n"
+                        << L"線段數：" << done->segCount << L" 段｜耗時 "
+                        << std::fixed << std::setprecision(2) << done->elapsedSec << L" 秒\n\n"
+                        << L"可直接匯入 Illustrator / Figma / AutoCAD / Creo 編輯！";
+                    ShowThemedNoticeDialog(hwnd, L"ID LineViewer OCCT",
+                                           std::wstring(fmtName) + L" 向量線稿匯出成功", msg.str(), false);
+                } else {
+                    SetStatusBadge(false, L"向量匯出失敗", true);
+                    ShowThemedNoticeDialog(hwnd, L"ID LineViewer OCCT",
+                                           std::wstring(fmtName) + L" 向量線稿匯出失敗",
+                                           done->errorMsg.empty() ? L"無法產生向量線稿。" : done->errorMsg,
+                                           true);
+                }
+                delete done;
+            }
             return 0;
         }
         case WM_DPICHANGED: {
@@ -11007,6 +11846,19 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             return 0;
         }
         case WM_DESTROY: {
+            idlv::UserPreferences prefs;
+            prefs.lineArtMode       = g_app.lineArtMode;
+            prefs.outerWidth        = g_app.outerWidth;
+            prefs.innerWidth        = g_app.innerWidth;
+            prefs.outerStyle        = static_cast<int>(g_app.outerStyle);
+            prefs.showStepColors    = g_app.showStepColors;
+            prefs.enableShading     = g_app.enableShading;
+            prefs.usePerspective    = g_app.usePerspective;
+            prefs.bgPreset          = static_cast<int>(g_app.bgPreset);
+            prefs.transparentExport = g_app.transparentExport;
+            prefs.pureLineArtExport = g_app.pureLineArtExport;
+            idlv::SaveUserPreferences(prefs);
+
             g_app.isClosing = true;
             PostQuitMessage(0);
             return 0;
@@ -11023,6 +11875,24 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     Gdiplus::GdiplusStartupInput gdipIn;
     Gdiplus::GdiplusStartup(&g_app.gdiplusToken, &gdipIn, nullptr);
     LoadEmbeddedCatSprite();
+
+    // Restore persisted user preferences & check double-click file association status
+    {
+        idlv::UserPreferences prefs;
+        if (idlv::LoadUserPreferences(prefs)) {
+            g_app.lineArtMode       = prefs.lineArtMode;
+            g_app.outerWidth        = std::clamp(prefs.outerWidth, 0.0f, 12.0f);
+            g_app.innerWidth        = std::clamp(prefs.innerWidth, 0.0f, 5.0f);
+            g_app.outerStyle        = static_cast<OuterLineStyle>(std::clamp(prefs.outerStyle, 0, 3));
+            g_app.showStepColors    = prefs.showStepColors;
+            g_app.enableShading     = prefs.enableShading;
+            g_app.usePerspective    = prefs.usePerspective;
+            g_app.bgPreset          = static_cast<ViewportBgPreset>(std::clamp(prefs.bgPreset, 0, kViewportBgCount - 1));
+            g_app.transparentExport = prefs.transparentExport;
+            g_app.pureLineArtExport = prefs.pureLineArtExport;
+        }
+        g_app.fileAssocEnabled = idlv::IsFileAssocRegistered();
+    }
 
     g_app.baseDpiScale = QuerySystemDpiScale();
     g_app.dpiScale = g_app.baseDpiScale;
@@ -11151,9 +12021,28 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
 
     g_app.hwndPartsPanel = CreateWindowExW(
         0, L"IDLineViewerPartsPanel", L"",
-        WS_CHILD | WS_CLIPSIBLINGS,
+        WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
         0, 0, g_app.partsPanelWidth, 600,
         g_app.hwndMain, nullptr, hInstance, nullptr);
+
+    // Native live search input inside Model Tree drawer
+    g_app.hPartsSearchBg = CreateSolidBrush(RGB(255, 255, 255));
+    g_app.hwndPartsSearch = CreateWindowExW(
+        0, L"EDIT", L"",
+        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+        Si(34.0f), Si(76.0f), Si(200.0f), Si(18.0f),
+        g_app.hwndPartsPanel, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PARTS_SEARCH_EDIT)),
+        hInstance, nullptr);
+    if (g_app.hwndPartsSearch) {
+        g_app.hPartsSearchFont = CreateFontW(
+            -Si(12.0f), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft JhengHei");
+        SendMessageW(g_app.hwndPartsSearch, WM_SETFONT, reinterpret_cast<WPARAM>(g_app.hPartsSearchFont), TRUE);
+        SendMessageW(g_app.hwndPartsSearch, EM_LIMITTEXT, 80, 0);
+        s_origPartsSearchProc = reinterpret_cast<WNDPROC>(
+            SetWindowLongPtrW(g_app.hwndPartsSearch, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(PartsSearchEditProc)));
+    }
 
     g_app.hwndViewGL = CreateWindowExW(
         0, L"IDLineViewerOCCTView", L"",
@@ -11178,7 +12067,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     g_app.hwndQuickBar = CreateWindowExW(
         0, L"IDLineViewerQuickBar", L"",
         WS_CHILD | WS_CLIPSIBLINGS,
-        g_app.panelWidth + Si(40.0f), g_app.topBarHeight + Si(40.0f), Si(230.0f), Si(34.0f),
+        g_app.panelWidth + Si(40.0f), g_app.topBarHeight + Si(40.0f), Si(320.0f), Si(38.0f),
         g_app.hwndMain, nullptr, hInstance, nullptr);
 
     g_app.hwndMeasureCard = CreateWindowExW(
@@ -11212,6 +12101,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         ApplyViewportBackground(false);
         g_app.view->SetShadingModel(
             g_app.enableShading ? Graphic3d_TypeOfShadingModel_Phong : Graphic3d_TypeOfShadingModel_Unlit);
+        if (!g_app.view->Camera().IsNull()) {
+            g_app.view->Camera()->SetProjectionType(
+                g_app.usePerspective
+                    ? Graphic3d_Camera::Projection_Perspective
+                    : Graphic3d_Camera::Projection_Orthographic);
+        }
 
         auto& rParams = g_app.view->ChangeRenderingParams();
         rParams.NbMsaaSamples = 4;
@@ -11232,11 +12127,11 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         std::vector<TreeNode> demoTree;
         TopoDS_Shape demo = BuildDefaultDemoShape(demoCenter, demoColors, demoParts, demoTree);
         DisplayShape(demo, demoColors, demoParts, demoTree, demoCenter,
-                     L"模型：貓咪頭範例（支援拖放 STEP 與 Creo 模型樹）\n"
-                     L"Ctrl+Z / Ctrl+Y 復原參數與隱藏顯示｜不影響視角\n"
-                     L"中鍵旋轉｜Shift+中鍵平移｜滾輪縮放｜點擊 px 輸入");
+                     L"模型：貓咪頭範例（支援 STEP / IGES / STL / 3MF）\n"
+                     L"Ctrl+Z / Ctrl+Y 復原｜SVG/PDF/DXF 向量匯出\n"
+                     L"中鍵旋轉｜Shift+中鍵平移｜滾輪縮放");
 
-        // Auto-open STEP file if dropped onto ID_LineViewer.exe or passed via command line
+        // Auto-open 3D file if dropped onto ID_LineViewer.exe or double-clicked via file association
         int argc = 0;
         LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
         if (argv) {
@@ -11252,8 +12147,11 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0)) {
-        const bool editingPx = (g_app.hwndInlineEdit != nullptr && GetFocus() == g_app.hwndInlineEdit);
-        if (!editingPx && msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+        const HWND hFocus = GetFocus();
+        const bool editingPx = (g_app.hwndInlineEdit != nullptr && hFocus == g_app.hwndInlineEdit);
+        const bool editingSearch = (g_app.hwndPartsSearch != nullptr && hFocus == g_app.hwndPartsSearch);
+        const bool editingText = editingPx || editingSearch;
+        if (!editingText && msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
             if (g_app.measureMode) {
                 ExitMeasureMode(true);
             } else {
@@ -11266,7 +12164,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
             }
             continue;
         }
-        if (!editingPx && msg.message == WM_KEYDOWN && msg.wParam == 'Z' &&
+        if (!editingText && msg.message == WM_KEYDOWN && msg.wParam == 'Z' &&
             (GetKeyState(VK_CONTROL) < 0) && (GetKeyState(VK_MENU) >= 0)) {
             if (GetKeyState(VK_SHIFT) < 0) {
                 RedoHistory();
@@ -11275,19 +12173,19 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
             }
             continue;
         }
-        if (!editingPx && msg.message == WM_KEYDOWN && msg.wParam == 'Y' &&
+        if (!editingText && msg.message == WM_KEYDOWN && msg.wParam == 'Y' &&
             (GetKeyState(VK_CONTROL) < 0) && (GetKeyState(VK_MENU) >= 0)) {
             RedoHistory();
             continue;
         }
-        if (!editingPx && msg.message == WM_KEYDOWN && msg.wParam == 'F' &&
+        if (!editingText && msg.message == WM_KEYDOWN && msg.wParam == 'F' &&
             (GetKeyState(VK_CONTROL) >= 0) && (GetKeyState(VK_MENU) >= 0)) {
             if (!g_app.isLoading.load()) {
                 SafeInvoke([&]() { ResetAndFitView(); });
             }
             continue;
         }
-        if (!editingPx && msg.message == WM_KEYDOWN && msg.wParam == 'C' &&
+        if (!editingText && msg.message == WM_KEYDOWN && msg.wParam == 'C' &&
             (GetKeyState(VK_CONTROL) < 0) && (GetKeyState(VK_MENU) >= 0)) {
             CopyMode cm = g_app.pureLineArtExport
                               ? CopyMode::PureLineArt
@@ -11319,6 +12217,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
 
     if (g_app.hInlineEditFont) { DeleteObject(g_app.hInlineEditFont); g_app.hInlineEditFont = nullptr; }
     if (g_app.hInlineEditBg) { DeleteObject(g_app.hInlineEditBg); g_app.hInlineEditBg = nullptr; }
+    if (g_app.hPartsSearchFont) { DeleteObject(g_app.hPartsSearchFont); g_app.hPartsSearchFont = nullptr; }
+    if (g_app.hPartsSearchBg) { DeleteObject(g_app.hPartsSearchBg); g_app.hPartsSearchBg = nullptr; }
     FreeEmbeddedCatSprite();
     if (g_app.gdiplusToken) {
         Gdiplus::GdiplusShutdown(g_app.gdiplusToken);

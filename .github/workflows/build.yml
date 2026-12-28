@@ -4,6 +4,9 @@ on:
   push:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: windows-latest
@@ -56,6 +59,11 @@ jobs:
         run: |
           cmake --build build --config Release
 
+      - name: Run Unit Tests
+        shell: pwsh
+        run: |
+          .\build\Release\ID_LineViewer_Tests.exe
+
       - name: Package Clean Distribution
         shell: pwsh
         run: |
@@ -63,9 +71,22 @@ jobs:
           Copy-Item "build\Release\ID_LineViewer.exe" "dist\ID_LineViewer.exe"
           Copy-Item "build\Release\ID_LineViewer_Core.exe" "dist\lib\ID_LineViewer_Core.exe"
           Copy-Item "build\Release\*.dll" "dist\lib\" -ErrorAction SilentlyContinue
+          if (Test-Path "README.md") {
+            Copy-Item "README.md" "dist\README.md"
+          }
 
       - name: Upload EXE Artifact
         uses: actions/upload-artifact@v4
         with:
           name: ID_LineViewer_OCCT_Win64
           path: dist/
+
+      - name: Publish GitHub Release on Version Tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          Compress-Archive -Path "dist\*" -DestinationPath "ID_LineViewer_OCCT_Win64_${tag}.zip" -Force
+          gh release create "$tag" "ID_LineViewer_OCCT_Win64_${tag}.zip" --title "ID LineViewer OCCT $tag" --generate-notes
