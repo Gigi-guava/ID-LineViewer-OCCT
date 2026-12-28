@@ -63,12 +63,16 @@ using std::min;
 #include <BRepExtrema_DistShapeShape.hxx>
 #include <BRepFilletAPI_MakeFillet.hxx>
 #include <BRepGProp.hxx>
+#include <BRepLProp_CLProps.hxx>
+#include <BRepLProp_SLProps.hxx>
 #include <BRepLib_FindSurface.hxx>
 #include <BRepMesh_IncrementalMesh.hxx>
 #include <BRepPrimAPI_MakeBox.hxx>
 #include <BRepPrimAPI_MakeCylinder.hxx>
 #include <BRepPrimAPI_MakePrism.hxx>
 #include <BRepPrimAPI_MakeSphere.hxx>
+#include <BRepTools.hxx>
+#include <BRepTopAdaptor_FClass2d.hxx>
 #include <BRep_Builder.hxx>
 #include <BRep_Tool.hxx>
 #include <Bnd_Box.hxx>
@@ -77,8 +81,13 @@ using std::min;
 #include <GeomAbs_CurveType.hxx>
 #include <GeomAbs_Shape.hxx>
 #include <GeomAbs_SurfaceType.hxx>
+#include <GeomConvert_SurfToAnaSurf.hxx>
 #include <Geom_CartesianPoint.hxx>
+#include <Geom_CylindricalSurface.hxx>
 #include <Geom_Plane.hxx>
+#include <Geom_SphericalSurface.hxx>
+#include <Geom_ToroidalSurface.hxx>
+#include <gp_Pnt2d.hxx>
 #include <Graphic3d_AspectFillArea3d.hxx>
 #include <Graphic3d_BufferType.hxx>
 #include <Graphic3d_Camera.hxx>
@@ -3754,10 +3763,18 @@ static bool PickMeasureSubShape(int x, int y, TopoDS_Shape& outShape) {
                 else if (!bestE.IsNull()) outShape = bestE;
                 else if (!bestF.IsNull()) outShape = bestF;
                 break;
-            case MeasureTool::Radius:
-                if (!bestE.IsNull()) outShape = bestE;
+            case MeasureTool::Radius: {
+                bool edgeIsStraight = false;
+                if (!bestE.IsNull()) {
+                    try {
+                        BRepAdaptor_Curve ec(TopoDS::Edge(bestE));
+                        edgeIsStraight = (ec.GetType() == GeomAbs_Line);
+                    } catch (...) {}
+                }
+                if (!bestE.IsNull() && (!edgeIsStraight || bestF.IsNull())) outShape = bestE;
                 else if (!bestF.IsNull()) outShape = bestF;
                 break;
+            }
             case MeasureTool::Length:
                 if (!bestE.IsNull()) outShape = bestE;
                 break;
@@ -3964,6 +3981,35 @@ static void ExecuteActiveMeasurement() {
             }
         } else if (g_app.measureTool == MeasureTool::Radius) {
             bool measured = false;
+            const double maxVisRad = std::max(50.0, GetMeasurePartDiag() * 1.5);
+
+            auto showRadiusOverlay = [&](const gp_Pnt& surfPt,
+                                         bool hasCenter,
+                                         const gp_Pnt& centerPt,
+                                         const std::string& labelText,
+                                         double radVal) {
+                const bool drawVec = hasCenter && radVal > 1e-4 && radVal <= maxVisRad &&
+                                     surfPt.Distance(centerPt) > 1e-4;
+                if (drawVec) {
+                    auto spC = CreateMeasurePointMarker(centerPt, dimCol, false);
+                    auto radLine = CreateMeasureLineSegment(centerPt, surfPt, dimCol, 2.5f, Aspect_TOL_SOLID, true);
+                    g_app.context->Display(spC, 0, -1, Standard_False);
+                    g_app.measureAnnotAis.push_back(spC);
+                    if (!radLine.IsNull()) {
+                        g_app.context->Display(radLine, AIS_WireFrame, -1, Standard_False);
+                        g_app.measureAnnotAis.push_back(radLine);
+                    }
+                }
+                const gp_Pnt lblPos = drawVec
+                                          ? gp_Pnt((centerPt.X() + surfPt.X()) * 0.5,
+                                                   (centerPt.Y() + surfPt.Y()) * 0.5,
+                                                   (centerPt.Z() + surfPt.Z()) * 0.5)
+                                          : surfPt;
+                auto lbl = CreateMeasureTextLabel(lblPos, labelText, pillBg, 16.0);
+                g_app.context->Display(lbl, 0, -1, Standard_False);
+                g_app.measureAnnotAis.push_back(lbl);
+            };
+
             if (g_app.measurePick1.ShapeType() == TopAbs_EDGE) {
                 BRepAdaptor_Curve c(TopoDS::Edge(g_app.measurePick1));
                 const double u0 = c.FirstParameter(), u1 = c.LastParameter();
@@ -3971,116 +4017,460 @@ static void ExecuteActiveMeasurement() {
                 if (c.GetType() == GeomAbs_Circle) {
                     const double R = c.Circle().Radius();
                     const gp_Pnt cen = c.Circle().Location();
-                    auto spC = CreateMeasurePointMarker(cen, dimCol, false);
-                    auto radLine = CreateMeasureLineSegment(cen, mid, dimCol, 2.5f, Aspect_TOL_SOLID, true);
-                    auto lbl = CreateMeasureTextLabel(
-                        gp_Pnt((cen.X() + mid.X()) * 0.5, (cen.Y() + mid.Y()) * 0.5, (cen.Z() + mid.Z()) * 0.5),
-                        "R " + FormatMmAscii(R) + " / D " + FormatMmAscii(R * 2.0) + " mm", pillBg, 16.0);
-                    g_app.context->Display(spC, 0, -1, Standard_False);
-                    g_app.measureAnnotAis.push_back(spC);
-                    if (!radLine.IsNull()) {
-                        g_app.context->Display(radLine, AIS_WireFrame, -1, Standard_False);
-                        g_app.measureAnnotAis.push_back(radLine);
-                    }
-                    g_app.context->Display(lbl, 0, -1, Standard_False);
-                    g_app.measureAnnotAis.push_back(lbl);
-
-                    g_app.measureResultPrimary = L"半徑 R = " + FormatMm(R) + L" mm  |  直徑 Ø = " + FormatMm(R * 2.0) + L" mm";
+                    showRadiusOverlay(mid, true, cen,
+                                      "R " + FormatMmAscii(R) + " / D " + FormatMmAscii(R * 2.0) + " mm", R);
+                    g_app.measureResultPrimary = L"圓弧邊線｜半徑 R = " + FormatMm(R) + L" mm  |  直徑 Ø = " + FormatMm(R * 2.0) + L" mm";
                     g_app.measureResultDetail = L"圓心 (" + FormatMm(cen.X(), 1) + L", " + FormatMm(cen.Y(), 1) + L", " + FormatMm(cen.Z(), 1) + L")";
                     g_app.measureCopyText = L"R" + FormatMm(R) + L" mm (Ø" + FormatMm(R * 2.0) + L" mm)";
                     measured = true;
                 } else if (c.GetType() == GeomAbs_Line) {
-                    GProp_GProps lp;
-                    BRepGProp::LinearProperties(g_app.measurePick1, lp);
-                    double len = lp.Mass();
-                    auto lbl = CreateMeasureTextLabel(mid, "L = " + FormatMmAscii(len) + " mm", pillBg, 15.5);
-                    g_app.context->Display(lbl, 0, -1, Standard_False);
-                    g_app.measureAnnotAis.push_back(lbl);
-                    g_app.measureResultPrimary = L"此邊線為直線｜長度 L = " + FormatMm(len) + L" mm";
-                    g_app.measureResultDetail = L"請點選圓弧、圓孔或圓角以量測半徑 R";
-                    g_app.measureCopyText = FormatMm(len) + L" mm";
+                    g_app.measureResultPrimary = L"此邊線為直線｜無半徑 (R = ∞)";
+                    g_app.measureResultDetail = L"請點選圓弧邊、圓柱孔或圓角 (R角) 曲面（欲量長度請切換「長度」工具）";
+                    g_app.measureCopyText.clear();
                     measured = true;
                 } else {
-                    // 3-point osculating circle radius estimation for NURBS-converted STEP fillets
-                    gp_Pnt pa = c.Value(u0 + (u1 - u0) * 0.25);
-                    gp_Pnt pb = mid;
-                    gp_Pnt pc = c.Value(u0 + (u1 - u0) * 0.75);
-                    gp_Vec ab(pa, pb), bc(pb, pc), ca(pc, pa);
-                    double area2 = ab.Crossed(bc).Magnitude();
-                    double denom = 2.0 * area2;
-                    if (denom > 1e-6) {
-                        double estR = (ab.Magnitude() * bc.Magnitude() * ca.Magnitude()) / denom;
-                        if (estR > 0.01 && estR < 50000.0) {
-                            auto lbl = CreateMeasureTextLabel(mid, "R ~ " + FormatMmAscii(estR) + " mm", pillBg, 15.5);
-                            g_app.context->Display(lbl, 0, -1, Standard_False);
-                            g_app.measureAnnotAis.push_back(lbl);
-                            g_app.measureResultPrimary = L"曲線近似半徑 R ≈ " + FormatMm(estR) + L" mm";
-                            g_app.measureResultDetail = L"近似直徑 Ø ≈ " + FormatMm(estR * 2.0) + L" mm（自由曲線取樣）";
-                            g_app.measureCopyText = L"R" + FormatMm(estR) + L" mm";
-                            measured = true;
+                    // Exact differential curvature sampling via BRepLProp_CLProps for NURBS/BSpline fillet edges
+                    std::vector<double> rSamples;
+                    rSamples.reserve(7);
+                    int validCurvPts = 0;
+                    bool hasMidCen = false;
+                    gp_Pnt midCen = mid;
+                    try {
+                        BRepLProp_CLProps clp(c, 2, 1e-7);
+                        for (int k = 0; k < 7; ++k) {
+                            const double u = u0 + (u1 - u0) * (0.08 + 0.84 * (static_cast<double>(k) / 6.0));
+                            clp.SetParameter(u);
+                            const double kappa = clp.Curvature();
+                            if (std::isfinite(kappa)) {
+                                ++validCurvPts;
+                                if (kappa > 1e-4 && kappa < 1e4) {
+                                    rSamples.push_back(1.0 / kappa);
+                                    if (k == 3) {
+                                        gp_Pnt cc;
+                                        clp.CentreOfCurvature(cc);
+                                        if (std::isfinite(cc.X()) && std::isfinite(cc.Y()) && std::isfinite(cc.Z())) {
+                                            midCen = cc;
+                                            hasMidCen = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } catch (...) {}
+
+                    if (rSamples.size() >= 3) {
+                        std::sort(rSamples.begin(), rSamples.end());
+                        const double rLo = rSamples.front();
+                        const double rMed = rSamples[rSamples.size() / 2];
+                        const double rHi = rSamples.back();
+                        const bool isConstR = (rHi - rLo) <= std::max(0.03, rMed * 0.025);
+                        if (isConstR) {
+                            showRadiusOverlay(mid, hasMidCen, midCen,
+                                              "R " + FormatMmAscii(rMed) + " / D " + FormatMmAscii(rMed * 2.0) + " mm", rMed);
+                            g_app.measureResultPrimary = L"圓弧邊線｜半徑 R = " + FormatMm(rMed) + L" mm  |  直徑 Ø = " + FormatMm(rMed * 2.0) + L" mm";
+                            g_app.measureResultDetail = hasMidCen
+                                                            ? (L"曲率中心 (" + FormatMm(midCen.X(), 1) + L", " + FormatMm(midCen.Y(), 1) + L", " + FormatMm(midCen.Z(), 1) + L")")
+                                                            : L"等半徑圓弧曲線";
+                            g_app.measureCopyText = L"R" + FormatMm(rMed) + L" mm (Ø" + FormatMm(rMed * 2.0) + L" mm)";
+                        } else {
+                            showRadiusOverlay(mid, false, mid,
+                                              "R " + FormatMmAscii(rLo) + " ~ " + FormatMmAscii(rHi) + " mm", rMed);
+                            g_app.measureResultPrimary = L"變半徑邊線｜半徑 R = " + FormatMm(rLo) + L" ~ " + FormatMm(rHi) + L" mm";
+                            g_app.measureResultDetail = L"中位數半徑 R ≈ " + FormatMm(rMed) + L" mm  |  近似直徑 Ø ≈ " + FormatMm(rMed * 2.0) + L" mm";
+                            g_app.measureCopyText = L"R" + FormatMm(rMed) + L" mm (R" + FormatMm(rLo) + L"~" + FormatMm(rHi) + L" mm)";
+                        }
+                        measured = true;
+                    } else if (validCurvPts > 0 && rSamples.empty()) {
+                        g_app.measureResultPrimary = L"此邊線為直線｜無半徑 (R = ∞)";
+                        g_app.measureResultDetail = L"請點選圓弧邊、圓柱孔或圓角 (R角) 曲面";
+                        g_app.measureCopyText.clear();
+                        measured = true;
+                    } else {
+                        // 3-point osculating circle fallback if curve is only C1/piecewise
+                        gp_Pnt pa = c.Value(u0 + (u1 - u0) * 0.25);
+                        gp_Pnt pb = mid;
+                        gp_Pnt pc = c.Value(u0 + (u1 - u0) * 0.75);
+                        gp_Vec ab(pa, pb), bc(pb, pc), ca(pc, pa);
+                        double area2 = ab.Crossed(bc).Magnitude();
+                        double denom = 2.0 * area2;
+                        if (denom > 1e-6) {
+                            double estR = (ab.Magnitude() * bc.Magnitude() * ca.Magnitude()) / denom;
+                            if (estR > 0.01 && estR < 10000.0) {
+                                showRadiusOverlay(mid, false, mid, "R ~ " + FormatMmAscii(estR) + " mm", estR);
+                                g_app.measureResultPrimary = L"曲線半徑｜R ≈ " + FormatMm(estR) + L" mm  |  Ø ≈ " + FormatMm(estR * 2.0) + L" mm";
+                                g_app.measureResultDetail = L"自由曲線三點擬合半徑";
+                                g_app.measureCopyText = L"R" + FormatMm(estR) + L" mm";
+                                measured = true;
+                            }
                         }
                     }
                 }
             } else if (g_app.measurePick1.ShapeType() == TopAbs_FACE) {
-                BRepAdaptor_Surface sf(TopoDS::Face(g_app.measurePick1));
-                const double uMid = (sf.FirstUParameter() + sf.LastUParameter()) * 0.5;
-                const double vMid = (sf.FirstVParameter() + sf.LastVParameter()) * 0.5;
-                const gp_Pnt mid = sf.Value(uMid, vMid);
-                if (sf.GetType() == GeomAbs_Cylinder) {
-                    const double R = sf.Cylinder().Radius();
-                    const gp_Ax1 ax = sf.Cylinder().Axis();
+                const TopoDS_Face face = TopoDS::Face(g_app.measurePick1);
+                BRepAdaptor_Surface sf(face);
+
+                // Use trimmed face UV bounds (not untrimmed base surface bounds!) and find a true interior point
+                Standard_Real u0 = 0.0, u1 = 0.0, v0 = 0.0, v1 = 0.0;
+                BRepTools::UVBounds(face, u0, u1, v0, v1);
+                if (!std::isfinite(u0) || !std::isfinite(u1) || std::fabs(u1 - u0) < 1e-9) {
+                    u0 = sf.FirstUParameter();
+                    u1 = sf.LastUParameter();
+                }
+                if (!std::isfinite(v0) || !std::isfinite(v1) || std::fabs(v1 - v0) < 1e-9) {
+                    v0 = sf.FirstVParameter();
+                    v1 = sf.LastVParameter();
+                }
+                double uMid = (u0 + u1) * 0.5;
+                double vMid = (v0 + v1) * 0.5;
+                gp_Pnt mid = sf.Value(uMid, vMid);
+
+                // Validate midpoint lies inside trimmed face (important for cutouts / L-shaped trimmed faces)
+                try {
+                    BRepTopAdaptor_FClass2d fClass(face, 1e-5);
+                    if (fClass.Perform(gp_Pnt2d(uMid, vMid)) == TopAbs_OUT) {
+                        double bestDist2 = 1e30;
+                        for (int iu = 1; iu <= 5; ++iu) {
+                            const double tu = static_cast<double>(iu) / 6.0;
+                            const double u = u0 + (u1 - u0) * tu;
+                            for (int iv = 1; iv <= 5; ++iv) {
+                                const double tv = static_cast<double>(iv) / 6.0;
+                                const double v = v0 + (v1 - v0) * tv;
+                                if (fClass.Perform(gp_Pnt2d(u, v)) != TopAbs_OUT) {
+                                    const double d2 = (tu - 0.5) * (tu - 0.5) + (tv - 0.5) * (tv - 0.5);
+                                    if (d2 < bestDist2) {
+                                        bestDist2 = d2;
+                                        uMid = u;
+                                        vMid = v;
+                                        mid = sf.Value(u, v);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } catch (...) {}
+
+                auto emitCylinder = [&](const gp_Cylinder& cyl, const wchar_t* kindLabel) {
+                    const double R = cyl.Radius();
+                    const gp_Ax1 ax = cyl.Axis();
                     const double tProj = gp_Vec(ax.Location(), mid).Dot(gp_Vec(ax.Direction()));
                     const gp_Pnt axisPt = ax.Location().Translated(gp_Vec(ax.Direction()) * tProj);
-                    auto spC = CreateMeasurePointMarker(axisPt, dimCol, false);
-                    auto radLine = CreateMeasureLineSegment(axisPt, mid, dimCol, 2.5f, Aspect_TOL_SOLID, true);
-                    auto lbl = CreateMeasureTextLabel(mid, "R " + FormatMmAscii(R) + " / D " + FormatMmAscii(R * 2.0) + " mm", pillBg, 16.0);
-                    g_app.context->Display(spC, 0, -1, Standard_False);
-                    g_app.measureAnnotAis.push_back(spC);
-                    if (!radLine.IsNull()) {
-                        g_app.context->Display(radLine, AIS_WireFrame, -1, Standard_False);
-                        g_app.measureAnnotAis.push_back(radLine);
-                    }
-                    g_app.context->Display(lbl, 0, -1, Standard_False);
-                    g_app.measureAnnotAis.push_back(lbl);
-                    g_app.measureResultPrimary = L"圓柱面｜半徑 R = " + FormatMm(R) + L" mm  |  直徑 Ø = " + FormatMm(R * 2.0) + L" mm";
-                    g_app.measureResultDetail = L"軸心座標 (" + FormatMm(axisPt.X(), 1) + L", " + FormatMm(axisPt.Y(), 1) + L", " + FormatMm(axisPt.Z(), 1) + L")";
+                    showRadiusOverlay(mid, true, axisPt,
+                                      "R " + FormatMmAscii(R) + " / D " + FormatMmAscii(R * 2.0) + " mm", R);
+                    g_app.measureResultPrimary = std::wstring(kindLabel) + L"｜半徑 R = " + FormatMm(R) +
+                                                 L" mm  |  直徑 Ø = " + FormatMm(R * 2.0) + L" mm";
+                    g_app.measureResultDetail = L"軸心座標 (" + FormatMm(axisPt.X(), 1) + L", " +
+                                                FormatMm(axisPt.Y(), 1) + L", " + FormatMm(axisPt.Z(), 1) + L")";
                     g_app.measureCopyText = L"R" + FormatMm(R) + L" mm (Ø" + FormatMm(R * 2.0) + L" mm)";
                     measured = true;
-                } else if (sf.GetType() == GeomAbs_Sphere) {
-                    const double R = sf.Sphere().Radius();
-                    auto lbl = CreateMeasureTextLabel(mid, "SR " + FormatMmAscii(R) + " mm", pillBg, 16.0);
-                    g_app.context->Display(lbl, 0, -1, Standard_False);
-                    g_app.measureAnnotAis.push_back(lbl);
+                };
+
+                auto emitSphere = [&](const gp_Sphere& sph) {
+                    const double R = sph.Radius();
+                    const gp_Pnt cen = sph.Location();
+                    showRadiusOverlay(mid, true, cen,
+                                      "SR " + FormatMmAscii(R) + " / D " + FormatMmAscii(R * 2.0) + " mm", R);
                     g_app.measureResultPrimary = L"球面｜半徑 SR = " + FormatMm(R) + L" mm  |  直徑 Ø = " + FormatMm(R * 2.0) + L" mm";
-                    g_app.measureResultDetail = L"球心座標 (" + FormatMm(sf.Sphere().Location().X(), 1) + L", " +
-                                                FormatMm(sf.Sphere().Location().Y(), 1) + L", " +
-                                                FormatMm(sf.Sphere().Location().Z(), 1) + L")";
-                    g_app.measureCopyText = L"SR" + FormatMm(R) + L" mm";
+                    g_app.measureResultDetail = L"球心座標 (" + FormatMm(cen.X(), 1) + L", " +
+                                                FormatMm(cen.Y(), 1) + L", " + FormatMm(cen.Z(), 1) + L")";
+                    g_app.measureCopyText = L"SR" + FormatMm(R) + L" mm (Ø" + FormatMm(R * 2.0) + L" mm)";
                     measured = true;
-                } else if (sf.GetType() == GeomAbs_Torus) {
-                    const double rMin = sf.Torus().MinorRadius();
-                    const double rMaj = sf.Torus().MajorRadius();
-                    auto lbl = CreateMeasureTextLabel(mid, "R " + FormatMmAscii(rMin) + " mm", pillBg, 16.0);
-                    g_app.context->Display(lbl, 0, -1, Standard_False);
-                    g_app.measureAnnotAis.push_back(lbl);
-                    g_app.measureResultPrimary = L"圓環圓角｜小半徑 R = " + FormatMm(rMin) + L" mm";
-                    g_app.measureResultDetail = L"大半徑 = " + FormatMm(rMaj) + L" mm";
-                    g_app.measureCopyText = L"R" + FormatMm(rMin) + L" mm";
+                };
+
+                auto emitTorus = [&](const gp_Torus& tor) {
+                    const double rMin = tor.MinorRadius();
+                    const double rMaj = tor.MajorRadius();
+                    const gp_Ax1 ax = tor.Axis();
+                    gp_Vec rel(tor.Location(), mid);
+                    gp_Vec axDir(ax.Direction());
+                    gp_Vec planar = rel - axDir * rel.Dot(axDir);
+                    bool hasTubeCen = false;
+                    gp_Pnt tubeCen = mid;
+                    if (planar.Magnitude() > 1e-6) {
+                        tubeCen = tor.Location().Translated(planar.Normalized() * rMaj);
+                        hasTubeCen = true;
+                    }
+                    showRadiusOverlay(mid, hasTubeCen, tubeCen,
+                                      "R " + FormatMmAscii(rMin) + " / D " + FormatMmAscii(rMin * 2.0) + " mm", rMin);
+                    g_app.measureResultPrimary = L"圓角曲面｜半徑 R = " + FormatMm(rMin) + L" mm  |  直徑 Ø = " + FormatMm(rMin * 2.0) + L" mm";
+                    g_app.measureResultDetail = L"圓環圓角｜掃掠大半徑 = " + FormatMm(rMaj) + L" mm";
+                    g_app.measureCopyText = L"R" + FormatMm(rMin) + L" mm (Ø" + FormatMm(rMin * 2.0) + L" mm)";
+                    measured = true;
+                };
+
+                const GeomAbs_SurfaceType stype = sf.GetType();
+                if (stype == GeomAbs_Cylinder) {
+                    emitCylinder(sf.Cylinder(), L"圓柱面");
+                } else if (stype == GeomAbs_Sphere) {
+                    emitSphere(sf.Sphere());
+                } else if (stype == GeomAbs_Torus) {
+                    emitTorus(sf.Torus());
+                } else if (stype == GeomAbs_Plane) {
+                    g_app.measureResultPrimary = L"此面為平面｜無半徑 (R = ∞)";
+                    g_app.measureResultDetail = L"請點選圓弧邊、圓柱孔或圓角 (R角) 曲面";
+                    g_app.measureCopyText.clear();
+                    measured = true;
+                } else if (stype == GeomAbs_Cone) {
+                    const gp_Cone cone = sf.Cone();
+                    const gp_Ax1 ax = cone.Axis();
+                    const gp_Lin axLin(ax);
+                    const double rA = axLin.Distance(sf.Value(uMid, v0));
+                    const double rM = axLin.Distance(mid);
+                    const double rB = axLin.Distance(sf.Value(uMid, v1));
+                    const double rLo = std::min(rA, rB);
+                    const double rHi = std::max(rA, rB);
+                    const double tProj = gp_Vec(ax.Location(), mid).Dot(gp_Vec(ax.Direction()));
+                    const gp_Pnt axisPt = ax.Location().Translated(gp_Vec(ax.Direction()) * tProj);
+                    const double semiDeg = std::fabs(cone.SemiAngle()) * (180.0 / 3.14159265358979323846);
+                    if (rHi - rLo <= 0.02) {
+                        showRadiusOverlay(mid, true, axisPt,
+                                          "R " + FormatMmAscii(rM) + " / D " + FormatMmAscii(rM * 2.0) + " mm", rM);
+                        g_app.measureResultPrimary = L"圓錐面｜半徑 R = " + FormatMm(rM) + L" mm  |  直徑 Ø = " + FormatMm(rM * 2.0) + L" mm";
+                        g_app.measureResultDetail = L"半錐角 " + FormatMm(semiDeg, 1) + L"°";
+                        g_app.measureCopyText = L"R" + FormatMm(rM) + L" mm (Ø" + FormatMm(rM * 2.0) + L" mm)";
+                    } else {
+                        showRadiusOverlay(mid, true, axisPt,
+                                          "R " + FormatMmAscii(rLo) + " ~ " + FormatMmAscii(rHi) + " mm", rM);
+                        g_app.measureResultPrimary = L"圓錐面｜半徑 R = " + FormatMm(rLo) + L" ~ " + FormatMm(rHi) + L" mm";
+                        g_app.measureResultDetail = L"中段半徑 R = " + FormatMm(rM) + L" mm（Ø " + FormatMm(rM * 2.0) + L" mm）| 半錐角 " + FormatMm(semiDeg, 1) + L"°";
+                        g_app.measureCopyText = L"R" + FormatMm(rM) + L" mm (R" + FormatMm(rLo) + L"~" + FormatMm(rHi) + L" mm)";
+                    }
                     measured = true;
                 } else {
-                    GProp_GProps sp;
-                    BRepGProp::SurfaceProperties(g_app.measurePick1, sp);
-                    double area = sp.Mass();
-                    g_app.measureResultPrimary = (sf.GetType() == GeomAbs_Plane ? L"此面為平面｜面積 " : L"自由曲面｜面積 ") +
-                                                 FormatMm(area) + L" mm²";
-                    g_app.measureResultDetail = L"可改點選圓弧邊線或圓柱孔量測半徑 R";
-                    g_app.measureCopyText = FormatMm(area) + L" mm²";
-                    measured = true;
+                    // General / Creo STEP rolling-ball fillet surface (BSpline, Revolution, Extrusion, Offset...)
+                    // Step 1: Filter out truly planar B-Spline faces first
+                    bool isPlanarBSpline = false;
+                    try {
+                        BRepLib_FindSurface finder(face, 0.01, Standard_True);
+                        if (finder.Found() && !finder.Surface().IsNull()) {
+                            isPlanarBSpline = true;
+                        }
+                    } catch (...) {}
+
+                    if (isPlanarBSpline) {
+                        g_app.measureResultPrimary = L"此面為平面｜無半徑 (R = ∞)";
+                        g_app.measureResultDetail = L"請點選圓弧邊、圓柱孔或圓角 (R角) 曲面";
+                        g_app.measureCopyText.clear();
+                        measured = true;
+                    }
+
+                    // Step 2: Try exact analytical surface recognition (BSpline -> Cylinder / Sphere / Torus)
+                    if (!measured) {
+                        try {
+                            TopLoc_Location loc;
+                            Handle(Geom_Surface) baseSurf = BRep_Tool::Surface(face, loc);
+                            const gp_Trsf trsf = loc.Transformation();
+                            if (!baseSurf.IsNull() && std::fabs(trsf.ScaleFactor() - 1.0) <= 1e-6) {
+                                GeomConvert_SurfToAnaSurf anaConv(baseSurf);
+                                Handle(Geom_Surface) anaSurf = anaConv.ConvertToAnalytical(0.01);
+                                if (!anaSurf.IsNull()) {
+                                    if (auto cylS = Handle(Geom_CylindricalSurface)::DownCast(anaSurf); !cylS.IsNull()) {
+                                        gp_Cylinder cyl = cylS->Cylinder();
+                                        cyl.Transform(trsf);
+                                        emitCylinder(cyl, L"圓角曲面");
+                                    } else if (auto sphS = Handle(Geom_SphericalSurface)::DownCast(anaSurf); !sphS.IsNull()) {
+                                        gp_Sphere sph = sphS->Sphere();
+                                        sph.Transform(trsf);
+                                        emitSphere(sph);
+                                    } else if (auto torS = Handle(Geom_ToroidalSurface)::DownCast(anaSurf); !torS.IsNull()) {
+                                        gp_Torus tor = torS->Torus();
+                                        tor.Transform(trsf);
+                                        emitTorus(tor);
+                                    }
+                                }
+                            }
+                        } catch (...) {}
+                    }
+
+                    // Step 3: Exact 7x7 interior principal curvature analysis (Creo rolling-ball R角 engine!)
+                    // For any swept/drafted/corner-wrapping fillet, the dominant principal curvature kDom = 1/R_fillet!
+                    if (!measured) {
+                        std::vector<double> rDomSamples;
+                        std::vector<double> rSecSamples;
+                        rDomSamples.reserve(49);
+                        rSecSamples.reserve(49);
+                        int validCurvPts = 0;
+
+                        double bestMidDist2 = 1e30;
+                        double bestU = uMid, bestV = vMid;
+                        gp_Pnt bestPt = mid;
+                        bool hasBestNormal = false;
+                        gp_Dir bestNormal(0.0, 0.0, 1.0);
+
+                        auto runCurvatureGrid = [&](bool enforceInside) {
+                            rDomSamples.clear();
+                            rSecSamples.clear();
+                            validCurvPts = 0;
+                            bestMidDist2 = 1e30;
+                            hasBestNormal = false;
+                            try {
+                                BRepTopAdaptor_FClass2d fClass(face, 1e-5);
+                                BRepLProp_SLProps slp(sf, 2, 1e-7);
+                                for (int iu = 0; iu < 7; ++iu) {
+                                    const double tu = 0.08 + 0.84 * (static_cast<double>(iu) / 6.0);
+                                    const double u = u0 + (u1 - u0) * tu;
+                                    for (int iv = 0; iv < 7; ++iv) {
+                                        const double tv = 0.08 + 0.84 * (static_cast<double>(iv) / 6.0);
+                                        const double v = v0 + (v1 - v0) * tv;
+                                        if (enforceInside && fClass.Perform(gp_Pnt2d(u, v)) == TopAbs_OUT) {
+                                            continue;
+                                        }
+                                        slp.SetParameters(u, v);
+                                        if (!slp.IsCurvatureDefined()) continue;
+                                        const double k1 = slp.MaxCurvature();
+                                        const double k2 = slp.MinCurvature();
+                                        if (!std::isfinite(k1) || !std::isfinite(k2)) continue;
+                                        ++validCurvPts;
+
+                                        const double a1 = std::fabs(k1);
+                                        const double a2 = std::fabs(k2);
+                                        const double kDom = std::max(a1, a2);
+                                        const double kSec = std::min(a1, a2);
+                                        if (kDom > 1e-4 && kDom < 1e4) {
+                                            rDomSamples.push_back(1.0 / kDom);
+                                            if (kSec > 1e-4 && kSec < 1e4) {
+                                                rSecSamples.push_back(1.0 / kSec);
+                                            }
+                                            const double d2 = (tu - 0.5) * (tu - 0.5) + (tv - 0.5) * (tv - 0.5);
+                                            if (d2 < bestMidDist2) {
+                                                bestMidDist2 = d2;
+                                                bestU = u;
+                                                bestV = v;
+                                                bestPt = slp.Value();
+                                                if (slp.IsNormalDefined()) {
+                                                    bestNormal = slp.Normal();
+                                                    hasBestNormal = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } catch (...) {}
+                        };
+
+                        runCurvatureGrid(true);
+                        if (validCurvPts < 3) {
+                            runCurvatureGrid(false);
+                        }
+
+                        if (rDomSamples.size() >= 3) {
+                            std::sort(rDomSamples.begin(), rDomSamples.end());
+                            const size_t n = rDomSamples.size();
+                            double rMed = rDomSamples[n / 2];
+                            const double rP10 = rDomSamples[n / 10];
+                            const double rP90 = rDomSamples[(n * 9) / 10];
+                            const bool isConstR = (rP90 - rP10) <= std::max(0.03, rMed * 0.025);
+
+                            if (isConstR) {
+                                // Cross-check with exact circular cross-section boundary edges for crisp CAD exactness
+                                try {
+                                    for (TopExp_Explorer exp(face, TopAbs_EDGE); exp.More(); exp.Next()) {
+                                        BRepAdaptor_Curve ec(TopoDS::Edge(exp.Current()));
+                                        if (ec.GetType() == GeomAbs_Circle) {
+                                            const double ecR = ec.Circle().Radius();
+                                            if (std::fabs(ecR - rMed) <= std::max(0.02, rMed * 0.015)) {
+                                                rMed = ecR;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                } catch (...) {}
+
+                                // Geometrically determine the concave side for center-of-curvature (orientation-invariant!)
+                                bool hasCurvCen = false;
+                                gp_Pnt curvCen = bestPt;
+                                if (hasBestNormal) {
+                                    const double du = (u1 - u0) * 0.02;
+                                    const double dv = (v1 - v0) * 0.02;
+                                    const gp_Pnt puP = sf.Value(std::clamp(bestU + du, u0, u1), bestV);
+                                    const gp_Pnt puM = sf.Value(std::clamp(bestU - du, u0, u1), bestV);
+                                    const gp_Pnt pvP = sf.Value(bestU, std::clamp(bestV + dv, v0, v1));
+                                    const gp_Pnt pvM = sf.Value(bestU, std::clamp(bestV - dv, v0, v1));
+                                    const gp_Vec nVec(bestNormal);
+                                    const double sU = (gp_Vec(bestPt, puP) + gp_Vec(bestPt, puM)).Dot(nVec);
+                                    const double sV = (gp_Vec(bestPt, pvP) + gp_Vec(bestPt, pvM)).Dot(nVec);
+                                    const double domSign = (std::fabs(sU) >= std::fabs(sV)) ? sU : sV;
+                                    if (std::fabs(domSign) > 1e-9) {
+                                        const double dirSign = (domSign > 0.0) ? 1.0 : -1.0;
+                                        curvCen = bestPt.Translated(nVec * (dirSign * rMed));
+                                        hasCurvCen = true;
+                                    }
+                                }
+
+                                showRadiusOverlay(bestPt, hasCurvCen, curvCen,
+                                                  "R " + FormatMmAscii(rMed) + " / D " + FormatMmAscii(rMed * 2.0) + " mm", rMed);
+                                g_app.measureResultPrimary = L"圓角曲面｜半徑 R = " + FormatMm(rMed) +
+                                                             L" mm  |  直徑 Ø = " + FormatMm(rMed * 2.0) + L" mm";
+
+                                bool showedSecondary = false;
+                                if (rSecSamples.size() >= n / 2) {
+                                    std::sort(rSecSamples.begin(), rSecSamples.end());
+                                    const double rSecMed = rSecSamples[rSecSamples.size() / 2];
+                                    if (rSecMed > rMed * 1.05 && rSecMed < 5000.0) {
+                                        g_app.measureResultDetail = L"R角半徑 R = " + FormatMm(rMed) +
+                                                                    L" mm  |  沿路徑曲率半徑 ≈ " + FormatMm(rSecMed) + L" mm";
+                                        showedSecondary = true;
+                                    }
+                                }
+                                if (!showedSecondary) {
+                                    g_app.measureResultDetail = hasCurvCen
+                                                                    ? (L"曲率中心 (" + FormatMm(curvCen.X(), 1) + L", " + FormatMm(curvCen.Y(), 1) + L", " + FormatMm(curvCen.Z(), 1) + L")")
+                                                                    : L"等半徑圓角 (R角) 曲面";
+                                }
+                                g_app.measureCopyText = L"R" + FormatMm(rMed) + L" mm (Ø" + FormatMm(rMed * 2.0) + L" mm)";
+                                measured = true;
+                            } else {
+                                showRadiusOverlay(bestPt, false, bestPt,
+                                                  "R " + FormatMmAscii(rP10) + " ~ " + FormatMmAscii(rP90) + " mm", rMed);
+                                g_app.measureResultPrimary = L"變半徑圓角｜半徑 R = " + FormatMm(rP10) + L" ~ " + FormatMm(rP90) + L" mm";
+                                g_app.measureResultDetail = L"中位數半徑 R ≈ " + FormatMm(rMed) + L" mm  |  近似直徑 Ø ≈ " + FormatMm(rMed * 2.0) + L" mm";
+                                g_app.measureCopyText = L"R" + FormatMm(rMed) + L" mm (R" + FormatMm(rP10) + L"~" + FormatMm(rP90) + L" mm)";
+                                measured = true;
+                            }
+                        } else if (validCurvPts > 0 && rDomSamples.empty()) {
+                            g_app.measureResultPrimary = L"此面為平面｜無半徑 (R = ∞)";
+                            g_app.measureResultDetail = L"請點選圓弧邊、圓柱孔或圓角 (R角) 曲面";
+                            g_app.measureCopyText.clear();
+                            measured = true;
+                        }
+                    }
+
+                    // Step 4: Last-resort fallback — smallest exact circular boundary edge on the face
+                    if (!measured) {
+                        double bestEdgeR = 1e30;
+                        gp_Pnt bestEdgeCen = mid;
+                        gp_Pnt bestEdgeMid = mid;
+                        bool foundEdgeCircle = false;
+                        try {
+                            for (TopExp_Explorer exp(face, TopAbs_EDGE); exp.More(); exp.Next()) {
+                                BRepAdaptor_Curve ec(TopoDS::Edge(exp.Current()));
+                                if (ec.GetType() == GeomAbs_Circle) {
+                                    const double r = ec.Circle().Radius();
+                                    if (r > 0.005 && r < bestEdgeR) {
+                                        bestEdgeR = r;
+                                        bestEdgeCen = ec.Circle().Location();
+                                        bestEdgeMid = ec.Value((ec.FirstParameter() + ec.LastParameter()) * 0.5);
+                                        foundEdgeCircle = true;
+                                    }
+                                }
+                            }
+                        } catch (...) {}
+
+                        if (foundEdgeCircle) {
+                            showRadiusOverlay(bestEdgeMid, true, bestEdgeCen,
+                                              "R " + FormatMmAscii(bestEdgeR) + " / D " + FormatMmAscii(bestEdgeR * 2.0) + " mm", bestEdgeR);
+                            g_app.measureResultPrimary = L"圓角曲面｜半徑 R = " + FormatMm(bestEdgeR) +
+                                                         L" mm  |  直徑 Ø = " + FormatMm(bestEdgeR * 2.0) + L" mm";
+                            g_app.measureResultDetail = L"由圓角截面圓弧邊界取得";
+                            g_app.measureCopyText = L"R" + FormatMm(bestEdgeR) + L" mm (Ø" + FormatMm(bestEdgeR * 2.0) + L" mm)";
+                            measured = true;
+                        }
+                    }
                 }
             }
             if (!measured) {
                 g_app.measureResultPrimary = L"無法辨識此幾何半徑";
-                g_app.measureResultDetail = L"請點選圓弧邊線、圓孔或圓角曲面";
+                g_app.measureResultDetail = L"請點選圓弧邊線、圓柱孔或圓角 (R角) 曲面";
+                g_app.measureCopyText.clear();
             }
         } else if (g_app.measureTool == MeasureTool::Length && g_app.measurePick1.ShapeType() == TopAbs_EDGE) {
             GProp_GProps lp;
