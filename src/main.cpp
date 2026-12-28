@@ -6556,8 +6556,9 @@ static void HandleViewMouseWheel(WPARAM wParam, int clientX, int clientY) {
     if (step == 0) step = (totalDelta > 0) ? 4 : -4;
     step = std::clamp(step, -160, 160);
 
+    // Match PTC Creo Parametric mouse wheel zoom direction
     g_app.view->StartZoomAtPoint(clientX, clientY);
-    g_app.view->ZoomAtPoint(0, 0, 0, step);
+    g_app.view->ZoomAtPoint(0, 0, 0, -step);
     if (enteringLive) {
         g_app.view->ZFitAll(2.0);
     }
