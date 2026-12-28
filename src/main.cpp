@@ -100,6 +100,7 @@ using std::min;
 #include <Prs3d_PointAspect.hxx>
 #include <Prs3d_ShadingAspect.hxx>
 #include <Quantity_Color.hxx>
+#include <Quantity_ColorRGBA.hxx>
 #include <Interface_InterfaceModel.hxx>
 #include <STEPCAFControl_Reader.hxx>
 #include <STEPConstruct.hxx>
@@ -1934,13 +1935,17 @@ static bool CaptureBeautyAndDepthNormal(
             }
         }
     }
-    const bool hasValidAlphaMask = (alphaMaskCount > 16 && alphaMaskCount + 16 < total);
+    // Only consider Pass 1 alpha mask usable as a fallback when Phong shading is active;
+    // OCCT's Unlit shader can output alpha=0 on faces while writing alpha=255 on B-Rep lines!
+    const bool hasValidAlphaMask = g_app.enableShading && (alphaMaskCount > 16 && alphaMaskCount + 16 < total);
 
     // Pass 2: Single-batch Hardware Depth Buffer (GrayF 32-bit float, with Gray16 16-bit fallback)
-    // ZERO sRGB gamma distortion, ZERO 1/255 bit-carry diagonal contour artifacts, ZERO shape swapping!
+    // Authoritative primary object mask AND depth map: 100% invariant to Phong vs Unlit shading,
+    // STEP colors, pure-white surfaces, and custom viewport backgrounds!
     outDepth01.assign(total, 1.0f);
     outNormalZ.assign(total, 1.0f);
     outHasValidDepth = false;
+    bool gotDepthMask = false;
 
     auto tryReadHardwareDepth = [&](Image_Format fmt) -> bool {
         Image_PixMap depthImg;
@@ -1997,22 +2002,27 @@ static bool CaptureBeautyAndDepthNormal(
             }
         }
 
-        if (nonBg > 16 && nonBg + 16 < total && (zMax - zMin) > 1e-6f) {
-            outDepth01 = std::move(tmpDepth);
-            if (!hasValidAlphaMask) {
-                outObjMask = std::move(tmpMask);
+        const bool hasDepthRange = (zMax - zMin) > 1e-6f;
+        const bool depthHealthy = (nonBg > 0) && !(nonBg == total && !hasDepthRange);
+        if (depthHealthy) {
+            outObjMask = std::move(tmpMask);
+            gotDepthMask = true;
+            if (nonBg > 16 && nonBg + 16 < total && hasDepthRange) {
+                outDepth01 = std::move(tmpDepth);
+                outHasValidDepth = true;
             }
             return true;
         }
         return false;
     };
 
-    if (tryReadHardwareDepth(Image_Format_GrayF) || tryReadHardwareDepth(Image_Format_Gray16)) {
-        outHasValidDepth = true;
+    if (!tryReadHardwareDepth(Image_Format_GrayF)) {
+        tryReadHardwareDepth(Image_Format_Gray16);
     }
 
-    // Pass 3: Self-calibrating explicit sRGB chroma-key fallback ONLY if both Alpha AND Depth failed
-    if (!hasValidAlphaMask && !outHasValidDepth) {
+    // Pass 3: Self-calibrating explicit sRGB chroma-key fallback ONLY if Hardware Depth failed
+    // (and Pass 1 alpha cannot be trusted, e.g. Unlit shading or opaque-alpha driver)
+    if (!gotDepthMask && !hasValidAlphaMask) {
         outObjMask.assign(total, 0);
         SafeInvoke([&]() {
             // Explicit Quantity_TOC_sRGB vivid magenta (sRGB ~242, 20, 242): ZERO linear/sRGB mismatch!
@@ -2405,7 +2415,7 @@ static void SyncLiveSelectionHighlight(bool redrawView = true) {
             g_app.context->Remove(g_app.highlightShape, Standard_False);
             g_app.highlightShape.Nullify();
         }
-        if (!g_app.lineArtMode && !g_app.selectedParts.empty() && !g_app.parts.empty()) {
+        if (!g_app.lineArtMode && !g_app.measureMode && !g_app.selectedParts.empty() && !g_app.parts.empty()) {
             BRep_Builder b;
             TopoDS_Compound selComp;
             b.MakeCompound(selComp);
@@ -2693,8 +2703,9 @@ static void ConfigureAspectSurface(const Handle(Graphic3d_AspectFillArea3d)& asp
     // InteriorColor. Always set BOTH InteriorColor/BackInteriorColor AND clean neutral Plastered materials
     // in ALL modes so Brass brown can NEVER leak through when toggling STEP colors or soft shading!
     asp->SetDistinguishOff();
-    asp->SetInteriorColor(col);
-    asp->SetBackInteriorColor(col);
+    const Quantity_ColorRGBA colRgba(col, 1.0f);
+    asp->SetInteriorColor(colRgba);
+    asp->SetBackInteriorColor(colRgba);
 
     Graphic3d_MaterialAspect mat(Graphic3d_NameOfMaterial_Plastered);
     mat.SetMaterialType(Graphic3d_MATERIAL_ASPECT);
@@ -2702,6 +2713,7 @@ static void ConfigureAspectSurface(const Handle(Graphic3d_AspectFillArea3d)& asp
     mat.SetDiffuseColor(Quantity_Color(1.0, 1.0, 1.0, Quantity_TOC_RGB));
     mat.SetSpecularColor(Quantity_Color(0.14, 0.14, 0.14, Quantity_TOC_RGB));
     mat.SetEmissiveColor(Quantity_Color(0.0, 0.0, 0.0, Quantity_TOC_RGB));
+    mat.SetTransparency(0.0f);
     mat.SetShininess(0.18f);
     asp->SetFrontMaterial(mat);
     asp->SetBackMaterial(mat);
@@ -2777,7 +2789,7 @@ static void ConfigurePartAppearance(PartEntry& p, bool& outNeedRedisplay, bool i
 
     const Quantity_Color whiteCol(kCanvasR / 255.0, kCanvasG / 255.0, kCanvasB / 255.0, Quantity_TOC_RGB);
     const Quantity_Color clayWhite(0.95, 0.94, 0.92, Quantity_TOC_RGB);
-    const Quantity_Color ghostCol(0.74, 0.77, 0.82, Quantity_TOC_RGB);
+    const Quantity_Color ghostCol(0.66, 0.70, 0.76, Quantity_TOC_RGB);
     const Quantity_Color& fallbackCol = g_app.enableShading ? clayWhite : whiteCol;
     const Quantity_Color& partBaseCol = isGhostContext
                                             ? ghostCol
@@ -2823,8 +2835,8 @@ static void ConfigurePartAppearance(PartEntry& p, bool& outNeedRedisplay, bool i
 
     const double curTrans = p.aisShape->Transparency();
     if (isGhostContext) {
-        if (std::fabs(curTrans - 0.82) > 0.02) {
-            p.aisShape->SetTransparency(0.82);
+        if (std::fabs(curTrans - 0.68) > 0.02) {
+            p.aisShape->SetTransparency(0.68);
             outNeedRedisplay = true;
         }
     } else if (curTrans > 0.005) {
@@ -3013,6 +3025,8 @@ static int CountVisibleParts() {
 }
 
 static void PushHistorySnapshot(const std::wstring& label);
+static bool IsMeasureTargetPart(int partIdx);
+static void ActivateMeasureSelectionModes();
 
 // O(K_changed) instant visibility toggle: zero BRepBndLib, zero compound rebuild, zero VBO re-upload!
 static void SyncPartsVisibilityFast(
@@ -3031,16 +3045,18 @@ static void SyncPartsVisibilityFast(
         const int totalParts = static_cast<int>(g_app.parts.size());
         int visCount = 0;
 
-        for (auto& p : g_app.parts) {
+        for (int i = 0; i < totalParts; ++i) {
+            auto& p = g_app.parts[static_cast<size_t>(i)];
             if (p.visible) ++visCount;
             if (p.aisShape.IsNull()) continue;
 
             if (p.visible && !p.displayed) {
+                const bool isGhost = g_app.measureMode && !IsMeasureTargetPart(i);
                 bool needRedisp = false;
-                if (p.appearanceDirty) {
-                    ConfigurePartAppearance(p, needRedisp);
+                if (p.appearanceDirty || g_app.measureMode) {
+                    ConfigurePartAppearance(p, needRedisp, isGhost);
                 }
-                g_app.context->Display(p.aisShape, AIS_Shaded, 0, Standard_False);
+                g_app.context->Display(p.aisShape, AIS_Shaded, g_app.measureMode ? -1 : 0, Standard_False);
                 p.displayed = true;
                 if (needRedisp) {
                     g_app.context->Redisplay(p.aisShape, Standard_False);
@@ -3049,6 +3065,10 @@ static void SyncPartsVisibilityFast(
                 g_app.context->Erase(p.aisShape, Standard_False);
                 p.displayed = false;
             }
+        }
+
+        if (g_app.measureMode) {
+            ActivateMeasureSelectionModes();
         }
 
         if (refitCamera && visCount > 0) {
@@ -8201,10 +8221,38 @@ static LRESULT CALLBACK ViewGLWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
+static void FillViewportBgSlice(Gdiplus::Graphics& g, HWND childHwnd, int w, int h) {
+    const ViewportBgSpec& sp = GetViewportBgSpec(g_app.bgPreset);
+    if (!sp.isGradient || !g_app.hwndViewGL || !childHwnd) {
+        g.Clear(Gdiplus::Color(255, sp.topR, sp.topG, sp.topB));
+        return;
+    }
+    RECT vRc = {}, cRc = {};
+    if (!GetWindowRect(g_app.hwndViewGL, &vRc) || !GetWindowRect(childHwnd, &cRc)) {
+        g.Clear(Gdiplus::Color(255, sp.topR, sp.topG, sp.topB));
+        return;
+    }
+    const float viewH = std::max(2.0f, static_cast<float>(vRc.bottom - vRc.top));
+    const float invHm1 = 1.0f / (viewH - 1.0f);
+    const float t0 = std::clamp(static_cast<float>(cRc.top - vRc.top) * invHm1, 0.0f, 1.0f);
+    const float t1 = std::clamp(static_cast<float>(cRc.bottom - vRc.top) * invHm1, 0.0f, 1.0f);
+    auto lerpU8 = [](uint8_t a, uint8_t b, float t) -> uint8_t {
+        return static_cast<uint8_t>(std::clamp<int>(
+            static_cast<int>(std::lround(static_cast<float>(a) + static_cast<float>(b - a) * t)), 0, 255));
+    };
+    Gdiplus::Color colTop(255, lerpU8(sp.topR, sp.botR, t0), lerpU8(sp.topG, sp.botG, t0), lerpU8(sp.topB, sp.botB, t0));
+    Gdiplus::Color colBot(255, lerpU8(sp.topR, sp.botR, t1), lerpU8(sp.topG, sp.botG, t1), lerpU8(sp.topB, sp.botB, t1));
+    Gdiplus::LinearGradientBrush bgBr(
+        Gdiplus::PointF(0.0f, 0.0f),
+        Gdiplus::PointF(0.0f, static_cast<float>(h)),
+        colTop, colBot);
+    g.FillRectangle(&bgBr, -1, -1, w + 2, h + 2);
+}
+
 static UiRect GetBgBarSwatchRect(int idx, int barH) {
     const float sz = Sf(18.0f);
     const float gap = Sf(7.0f);
-    const float startX = Sf(44.0f);
+    const float startX = Sf(47.0f);
     const float sy = (static_cast<float>(barH) - sz) * 0.5f;
     return {startX + static_cast<float>(idx) * (sz + gap), sy, sz, sz};
 }
@@ -8233,18 +8281,19 @@ static void PaintBgBar(HWND hwnd, HDC hdc) {
 
     {
         Gdiplus::Graphics g(memDC);
-        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
         g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
 
-        // Pre-fill with exact top viewport background color so rounded edges blend seamlessly with zero black dots!
-        const ViewportBgSpec& curBg = GetViewportBgSpec(g_app.bgPreset);
-        g.Clear(Gdiplus::Color(255, curBg.topR, curBg.topG, curBg.topB));
+        // Pre-fill with the exact viewport background gradient slice at this Y position, and inset the
+        // drawn pill concentrically by 3px so the 1-bit window region NEVER touches or clips the AA border!
+        FillViewportBgSlice(g, hwnd, w, h);
 
-        // Rounded warm-cream floating pill inset by 1px inside region for silky smooth antialiasing
-        UiRect pillRc = {1.0f, 1.0f, static_cast<float>(w) - 2.0f, static_cast<float>(h) - 2.0f};
+        const float inset = 3.0f;
+        UiRect pillRc = {inset, inset, static_cast<float>(w) - inset * 2.0f, static_cast<float>(h) - inset * 2.0f};
         const float pillRad = pillRc.h * 0.5f;
         FillRoundRect(g, pillRc, pillRad, kColCardBg);
-        DrawRoundRectBorder(g, pillRc, pillRad, kColCardBorder, Sf(1.25f));
+        DrawRoundRectBorder(g, pillRc, pillRad, kColCardBorder, Sf(1.15f));
 
         Gdiplus::FontFamily ff(L"Microsoft JhengHei");
         Gdiplus::Font fLbl(&ff, Sf(11.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
@@ -8256,7 +8305,7 @@ static void PaintBgBar(HWND hwnd, HDC hdc) {
 
         Gdiplus::SolidBrush secBr(kColSection);
         g.DrawString(L"背景", -1, &fLbl,
-                     Gdiplus::RectF(Sf(12.0f), 0.0f, Sf(32.0f), static_cast<float>(h)),
+                     Gdiplus::RectF(Sf(15.0f), 0.0f, Sf(32.0f), static_cast<float>(h)),
                      &sfL, &secBr);
 
         const int activeIdx = static_cast<int>(g_app.bgPreset);
@@ -8288,9 +8337,9 @@ static void PaintBgBar(HWND hwnd, HDC hdc) {
         }
 
         // Subtle vertical divider + hovered/active background preset name
-        const float divX = Sf(44.0f) + static_cast<float>(kViewportBgCount) * Sf(25.0f) + Sf(2.0f);
+        const float divX = Sf(47.0f) + static_cast<float>(kViewportBgCount) * Sf(25.0f) + Sf(2.0f);
         Gdiplus::Pen divPen(kColDivider, Sf(1.0f));
-        g.DrawLine(&divPen, divX, Sf(8.0f), divX, static_cast<float>(h) - Sf(8.0f));
+        g.DrawLine(&divPen, divX, Sf(10.0f), divX, static_cast<float>(h) - Sf(10.0f));
 
         const int showIdx = (g_app.bgBarHoverIdx >= 0 && g_app.bgBarHoverIdx < kViewportBgCount)
                                 ? g_app.bgBarHoverIdx
@@ -8795,19 +8844,20 @@ static void PaintMeasureCard(HWND hwnd, HDC hdc) {
 
     {
         Gdiplus::Graphics g(memDC);
-        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
         g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
 
-        const ViewportBgSpec& curBg = GetViewportBgSpec(g_app.bgPreset);
-        g.Clear(Gdiplus::Color(255, curBg.botR, curBg.botG, curBg.botB));
+        FillViewportBgSlice(g, hwnd, w, h);
 
+        const float inset = 2.5f;
         const float rad = Sf(13.0f);
-        UiRect cardRc = {1.0f, 1.0f, static_cast<float>(w) - 2.0f, static_cast<float>(h) - 2.0f};
+        UiRect cardRc = {inset, inset, static_cast<float>(w) - inset * 2.0f, static_cast<float>(h) - inset * 2.0f};
         FillRoundRect(g, cardRc, rad, kColCardBg);
-        DrawRoundRectBorder(g, cardRc, rad, kColCardBorder, Sf(1.3f));
+        DrawRoundRectBorder(g, cardRc, rad, kColCardBorder, Sf(1.2f));
 
         // Left vertical signature orange accent bar
-        UiRect accentBar = {Sf(8.0f), Sf(10.0f), Sf(4.0f), static_cast<float>(h) - Sf(20.0f)};
+        UiRect accentBar = {Sf(10.0f), Sf(12.0f), Sf(4.0f), static_cast<float>(h) - Sf(24.0f)};
         FillRoundRect(g, accentBar, Sf(2.0f), kColOrange);
 
         Gdiplus::FontFamily ff(L"Microsoft JhengHei");
@@ -8823,22 +8873,22 @@ static void PaintMeasureCard(HWND hwnd, HDC hdc) {
 
         const UiRect copyRc = GetMeasureCardCopyRect(w, h);
         const float textW = g_app.measureCopyText.empty()
-                                ? (static_cast<float>(w) - Sf(30.0f))
-                                : (copyRc.x - Sf(26.0f));
+                                ? (static_cast<float>(w) - Sf(34.0f))
+                                : (copyRc.x - Sf(28.0f));
 
         Gdiplus::SolidBrush mainBr(kColOrangeText);
         g.DrawString(g_app.measureResultPrimary.c_str(), -1, &fMain,
-                     Gdiplus::RectF(Sf(19.0f), Sf(7.0f), textW, Sf(22.0f)),
+                     Gdiplus::RectF(Sf(21.0f), Sf(9.0f), textW, Sf(22.0f)),
                      &sfL, &mainBr);
 
         Gdiplus::SolidBrush subBr(kColSection);
         g.DrawString(g_app.measureResultDetail.c_str(), -1, &fSub,
-                     Gdiplus::RectF(Sf(19.0f), Sf(29.0f), static_cast<float>(w) - Sf(30.0f), Sf(18.0f)),
+                     Gdiplus::RectF(Sf(21.0f), Sf(31.0f), static_cast<float>(w) - Sf(34.0f), Sf(18.0f)),
                      &sfL, &subBr);
 
         // Outer Bounding Envelope bar (L x W x H mm): shown ONLY when user enables 整體尺寸!
         if (g_app.measureShowBBox && g_app.measureHasBBox) {
-            UiRect envRc = {Sf(19.0f), Sf(51.0f), static_cast<float>(w) - Sf(30.0f), Sf(22.0f)};
+            UiRect envRc = {Sf(21.0f), Sf(53.0f), static_cast<float>(w) - Sf(34.0f), Sf(22.0f)};
             FillRoundRect(g, envRc, Sf(6.0f), kColFooterBg);
             std::wostringstream envText;
             envText << L"整體尺寸 (L×W×H)：X " << FormatMm(g_app.measureBBoxDX)
@@ -9000,10 +9050,10 @@ static void LayoutMainChildWindows() {
         MoveWindow(g_app.hwndViewComp, leftW, viewTop, viewW, viewH, TRUE);
     }
     if (g_app.hwndBgBar) {
-        const int bgW = Si(236.0f);
-        const int bgH = Si(34.0f);
-        if (viewW >= bgW + Si(24.0f) && viewH >= bgH + Si(20.0f)) {
-            MoveWindow(g_app.hwndBgBar, leftW + Si(12.0f), viewTop + Si(10.0f), bgW, bgH, TRUE);
+        const int bgW = Si(242.0f);
+        const int bgH = Si(38.0f);
+        if (viewW >= bgW + Si(20.0f) && viewH >= bgH + Si(16.0f)) {
+            MoveWindow(g_app.hwndBgBar, leftW + Si(10.0f), viewTop + Si(8.0f), bgW, bgH, TRUE);
             HRGN rgn = CreateRoundRectRgn(0, 0, bgW + 1, bgH + 1, bgH, bgH);
             SetWindowRgn(g_app.hwndBgBar, rgn, TRUE);
             SetWindowPos(g_app.hwndBgBar, HWND_TOP, 0, 0, 0, 0,
@@ -9015,11 +9065,11 @@ static void LayoutMainChildWindows() {
     }
     if (g_app.hwndMeasureCard) {
         const bool showEnvRow = (g_app.measureShowBBox && g_app.measureHasBBox);
-        const int mcW = std::min(Si(470.0f), std::max(Si(280.0f), viewW - Si(24.0f)));
-        const int mcH = showEnvRow ? Si(82.0f) : Si(56.0f);
+        const int mcW = std::min(Si(474.0f), std::max(Si(284.0f), viewW - Si(20.0f)));
+        const int mcH = showEnvRow ? Si(86.0f) : Si(60.0f);
         if (g_app.measureMode && viewW >= Si(300.0f) && viewH >= mcH + Si(72.0f)) {
-            MoveWindow(g_app.hwndMeasureCard, leftW + Si(12.0f), viewTop + viewH - mcH - Si(12.0f), mcW, mcH, TRUE);
-            const int rPx = Si(26.0f);
+            MoveWindow(g_app.hwndMeasureCard, leftW + Si(10.0f), viewTop + viewH - mcH - Si(10.0f), mcW, mcH, TRUE);
+            const int rPx = Si(31.0f);
             HRGN rgn = CreateRoundRectRgn(0, 0, mcW + 1, mcH + 1, rPx, rPx);
             SetWindowRgn(g_app.hwndMeasureCard, rgn, TRUE);
             SetWindowPos(g_app.hwndMeasureCard, HWND_TOP, 0, 0, 0, 0,
@@ -10316,23 +10366,20 @@ static LRESULT CALLBACK PartsPanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
                 LayoutMainChildWindows();
                 RepaintTopBarNow();
             } else if (act == PartsActionId::ShowAll) {
-                if (g_app.measureMode) ExitMeasureMode(false);
                 for (auto& p : g_app.parts) p.visible = true;
                 InvalidateRect(hwnd, nullptr, FALSE);
                 RepaintTopBarNow();
-                SchedulePartsVisibilityApply(true, L"顯示全部零件");
+                SchedulePartsVisibilityApply(!g_app.measureMode, g_app.measureMode ? L"" : L"顯示全部零件");
             } else if (act == PartsActionId::HideAll) {
-                if (g_app.measureMode) ExitMeasureMode(false);
                 for (auto& p : g_app.parts) p.visible = false;
                 InvalidateRect(hwnd, nullptr, FALSE);
                 RepaintTopBarNow();
-                SchedulePartsVisibilityApply(false, L"隱藏全部零件");
+                SchedulePartsVisibilityApply(false, g_app.measureMode ? L"" : L"隱藏全部零件");
             } else if (act == PartsActionId::SelClear) {
                 ClearSelectedParts();
                 InvalidateRect(hwnd, nullptr, FALSE);
                 RecompositeFromCache(L"已取消選取零件");
             } else if (act == PartsActionId::SelToggleVis && !g_app.selectedParts.empty()) {
-                if (g_app.measureMode) ExitMeasureMode(false);
                 const bool targetVis = (CountVisibleSelectedParts() == 0);
                 const int n = static_cast<int>(g_app.parts.size());
                 for (int idx : g_app.selectedParts) {
@@ -10342,15 +10389,16 @@ static LRESULT CALLBACK PartsPanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
                 }
                 InvalidateRect(hwnd, nullptr, FALSE);
                 RepaintTopBarNow();
-                SchedulePartsVisibilityApply(false, targetVis ? L"顯示選取零件" : L"隱藏選取零件");
+                SchedulePartsVisibilityApply(
+                    false,
+                    g_app.measureMode ? L"" : (targetVis ? L"顯示選取零件" : L"隱藏選取零件"));
             } else if (act == PartsActionId::SelIsolate && !g_app.selectedParts.empty()) {
-                if (g_app.measureMode) ExitMeasureMode(false);
                 for (int i = 0; i < static_cast<int>(g_app.parts.size()); ++i) {
                     g_app.parts[static_cast<size_t>(i)].visible = IsPartSelected(i);
                 }
                 InvalidateRect(hwnd, nullptr, FALSE);
                 RepaintTopBarNow();
-                SchedulePartsVisibilityApply(true, L"獨顯選取零件");
+                SchedulePartsVisibilityApply(!g_app.measureMode, g_app.measureMode ? L"" : L"獨顯選取零件");
             } else if (row >= 0 && row < static_cast<int>(g_app.visibleTreeRows.size())) {
                 const int nodeIdx = g_app.visibleTreeRows[static_cast<size_t>(row)];
                 TreeNode& nd = g_app.treeNodes[static_cast<size_t>(nodeIdx)];
@@ -10362,23 +10410,26 @@ static LRESULT CALLBACK PartsPanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
                     RebuildVisibleTreeRows();
                     InvalidateRect(hwnd, nullptr, FALSE);
                 } else if (iso) {
-                    if (g_app.measureMode) ExitMeasureMode(false);
-                    // Isolate single part OR entire sub-assembly and auto-zoom right to it!
+                    // Isolate single part OR entire sub-assembly (and auto-zoom when outside Measure Mode)
                     std::vector<int> targetIds;
                     CollectDescendantParts(nodeIdx, targetIds);
                     if (!targetIds.empty()) {
-                        g_app.selectedParts = targetIds;
-                        g_app.primarySelectedPart = targetIds.front();
+                        if (!g_app.measureMode) {
+                            g_app.selectedParts = targetIds;
+                            g_app.primarySelectedPart = targetIds.front();
+                        }
                         for (int i = 0; i < static_cast<int>(g_app.parts.size()); ++i) {
-                            g_app.parts[static_cast<size_t>(i)].visible = IsPartSelected(i);
+                            g_app.parts[static_cast<size_t>(i)].visible =
+                                (std::find(targetIds.begin(), targetIds.end(), i) != targetIds.end());
                         }
                         InvalidateRect(hwnd, nullptr, FALSE);
                         RepaintTopBarNow();
-                        SchedulePartsVisibilityApply(true, nd.isAssembly ? L"獨顯組件" : L"獨顯零件");
+                        SchedulePartsVisibilityApply(
+                            !g_app.measureMode,
+                            g_app.measureMode ? L"" : (nd.isAssembly ? L"獨顯組件" : L"獨顯零件"));
                     }
                 } else if (cb) {
-                    if (g_app.measureMode) ExitMeasureMode(false);
-                    // Checkbox toggles single part OR entire sub-assembly
+                    // Checkbox toggles single part OR entire sub-assembly without interrupting Measure Mode!
                     std::vector<int> targetIds;
                     CollectDescendantParts(nodeIdx, targetIds);
                     if (!targetIds.empty()) {
@@ -10387,12 +10438,14 @@ static LRESULT CALLBACK PartsPanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
                         for (int pid : targetIds) {
                             g_app.parts[static_cast<size_t>(pid)].visible = targetVis;
                         }
-                        if (!nd.isAssembly && nd.partIdx >= 0 && !IsPartSelected(nd.partIdx)) {
+                        if (!g_app.measureMode && !nd.isAssembly && nd.partIdx >= 0 && !IsPartSelected(nd.partIdx)) {
                             SetSingleSelectedPart(nd.partIdx);
                         }
                         InvalidateRect(hwnd, nullptr, FALSE);
                         RepaintTopBarNow();
-                        SchedulePartsVisibilityApply(false, targetVis ? L"顯示零件" : L"隱藏零件");
+                        SchedulePartsVisibilityApply(
+                            false,
+                            g_app.measureMode ? L"" : (targetVis ? L"顯示零件" : L"隱藏零件"));
                     }
                 } else {
                     // Clicking row label: selects part or all parts in sub-assembly (with Ctrl/Shift support!)
