@@ -717,6 +717,7 @@ struct AppState {
     float cachedCapturedInnerW = 1.0f;     // Inner line width natively rendered by GPU
     bool hasComposite = false;
     bool cachedUsedColorOrShade = false;
+    bool cachedBeautyHasActualBg = false;
     std::vector<uint8_t> cachedBeautyRGB;  // RW * RH * 3 (full beauty color/shaded + B-Rep edges)
     std::vector<float> cachedInnerInk;     // RW * RH [0..1] (pure white mode exact B-Rep ink)
     std::vector<float> cachedInnerDist;    // RW * RH EDT of inner lines
@@ -743,6 +744,19 @@ static AppState g_app;
 static bool IsPartSelected(int idx) {
     if (idx < 0) return false;
     return std::find(g_app.selectedParts.begin(), g_app.selectedParts.end(), idx) != g_app.selectedParts.end();
+}
+
+static bool HasVisibleTranslucentPart() {
+    for (int i = 0; i < static_cast<int>(g_app.parts.size()); ++i) {
+        const auto& p = g_app.parts[static_cast<size_t>(i)];
+        if (!p.visible) continue;
+        if (p.userTransparent) return true;
+        if (g_app.measureMode &&
+            std::find(g_app.measureTargetParts.begin(), g_app.measureTargetParts.end(), i) == g_app.measureTargetParts.end()) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static void ClearSelectedParts() {
@@ -1503,7 +1517,9 @@ static void CompositeLineArtBGRA(
     float capturedInnerWidthPx,
     bool transparentBg,
     std::vector<uint8_t>& outBGRA,
-    bool pureLineArtTransparent = false)
+    bool pureLineArtTransparent = false,
+    bool beautyHasActualBg = false,
+    const std::vector<uint8_t>* translucentAlpha = nullptr)
 {
     const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
     outBGRA.resize(total * 4);
@@ -1524,6 +1540,7 @@ static void CompositeLineArtBGRA(
     const ViewportBgSpec& bgSpec = GetViewportBgSpec(g_app.bgPreset);
     const bool hasCustomBg = (!transparentBg && !pureLineArtTransparent && g_app.bgPreset != ViewportBgPreset::White);
     const bool hasObjMask = (objMask.size() == total);
+    const bool hasTransAlpha = (translucentAlpha != nullptr && translucentAlpha->size() == total);
     const float invHm1 = (h > 1) ? (1.0f / static_cast<float>(h - 1)) : 0.0f;
 
     for (size_t i = 0; i < total; ++i) {
@@ -1560,7 +1577,7 @@ static void CompositeLineArtBGRA(
         float lineInk = std::max(outInk, silInk);
         const bool isInsideObj = hasObjMask ? (objMask[i] != 0) : true;
 
-        if (hasCustomBg && !isInsideObj) {
+        if (hasCustomBg && !isInsideObj && !beautyHasActualBg) {
             const float ty = static_cast<float>(i / static_cast<size_t>(w)) * invHm1;
             baseR = static_cast<float>(bgSpec.topR) + static_cast<float>(bgSpec.botR - bgSpec.topR) * ty;
             baseG = static_cast<float>(bgSpec.topG) + static_cast<float>(bgSpec.botG - bgSpec.topG) * ty;
@@ -1616,6 +1633,25 @@ static void CompositeLineArtBGRA(
                 outBGRA[i * 4 + 1] = finalG;
                 outBGRA[i * 4 + 2] = finalR;
                 outBGRA[i * 4 + 3] = 255;
+            } else if (hasTransAlpha && (*translucentAlpha)[i] > 0) {
+                // Porter-Duff "over": dark line ink over unpremultiplied translucent shell pixel
+                const float aGlass = static_cast<float>((*translucentAlpha)[i]) / 255.0f;
+                const float aOut = lineInk + aGlass * (1.0f - lineInk);
+                if (aOut > 1e-4f) {
+                    const float wGlass = aGlass * (1.0f - lineInk);
+                    const float outR = (14.0f * lineInk + baseR * wGlass) / aOut;
+                    const float outG = (14.0f * lineInk + baseG * wGlass) / aOut;
+                    const float outB = (16.0f * lineInk + baseB * wGlass) / aOut;
+                    outBGRA[i * 4 + 0] = static_cast<uint8_t>(std::clamp(std::lround(outB), 0l, 255l));
+                    outBGRA[i * 4 + 1] = static_cast<uint8_t>(std::clamp(std::lround(outG), 0l, 255l));
+                    outBGRA[i * 4 + 2] = static_cast<uint8_t>(std::clamp(std::lround(outR), 0l, 255l));
+                    outBGRA[i * 4 + 3] = static_cast<uint8_t>(std::clamp(std::lround(aOut * 255.0f), 0l, 255l));
+                } else {
+                    outBGRA[i * 4 + 0] = 0;
+                    outBGRA[i * 4 + 1] = 0;
+                    outBGRA[i * 4 + 2] = 0;
+                    outBGRA[i * 4 + 3] = 0;
+                }
             } else {
                 uint8_t a = static_cast<uint8_t>(std::lround(255.0f * lineInk));
                 outBGRA[i * 4 + 0] = 16;
@@ -1905,7 +1941,9 @@ static bool CaptureBeautyAndDepthNormal(
     std::vector<uint8_t>& outObjMask,
     std::vector<float>& outDepth01,
     std::vector<float>& outNormalZ,
-    bool& outHasValidDepth)
+    bool& outHasValidDepth,
+    bool keepViewportBgForTranslucent = false,
+    std::vector<uint8_t>* outTranslucentAlpha = nullptr)
 {
     if (g_app.view.IsNull() || g_app.context.IsNull() || g_app.graphicDriver.IsNull() || w <= 2 || h <= 2) {
         return false;
@@ -1927,16 +1965,22 @@ static bool CaptureBeautyAndDepthNormal(
     bool prevOpaqueAlpha = g_app.graphicDriver->ChangeOptions().buffersOpaqueAlpha;
 
     const float scaledScale = std::max(1.0f, renderScale);
+    const unsigned int beautyRes = std::max(72u, static_cast<unsigned int>(std::lround(static_cast<float>(prevRes) * scaledScale)));
+    const float beautyFeather = 1.25f * scaledScale;
 
     // Pass 1: Beauty RGBA Pass (4x MSAA + OCCT native GPU anti-aliased wide-line shader in ALL modes!)
-    // Setting buffersOpaqueAlpha=false clears background to alpha=0 while every rendered model pixel
-    // (even pure-white curved faces on pure-white background!) writes alpha=255.
+    // When translucent parts are visible on an opaque viewport background, render directly onto the
+    // real viewport background so OpenGL alpha-blends semi-transparent shells identically to Pure Viewer!
     g_app.graphicDriver->ChangeOptions().buffersOpaqueAlpha = false;
-    g_app.view->SetBgGradientStyle(Aspect_GFM_NONE, Standard_False);
-    g_app.view->SetBackgroundColor(whiteBg);
+    if (keepViewportBgForTranslucent) {
+        ApplyViewportBackground(false);
+    } else {
+        g_app.view->SetBgGradientStyle(Aspect_GFM_NONE, Standard_False);
+        g_app.view->SetBackgroundColor(whiteBg);
+    }
     rParams.NbMsaaSamples = 4;
-    rParams.Resolution = std::max(72u, static_cast<unsigned int>(std::lround(static_cast<float>(prevRes) * scaledScale)));
-    rParams.LineFeather = 1.25f * scaledScale;
+    rParams.Resolution = beautyRes;
+    rParams.LineFeather = beautyFeather;
 
     Image_PixMap colorImg;
     if (!colorImg.InitZero(Image_Format_RGBA, static_cast<size_t>(w), static_cast<size_t>(h))) {
@@ -2073,6 +2117,59 @@ static bool CaptureBeautyAndDepthNormal(
         tryReadHardwareDepth(Image_Format_Gray16);
     }
 
+    // Pass 2b: Exact Black-and-White Difference Matting for transparent-PNG export when translucent parts exist
+    if (outTranslucentAlpha) {
+        outTranslucentAlpha->clear();
+        if (!keepViewportBgForTranslucent && HasVisibleTranslucentPart()) {
+            SafeInvoke([&]() {
+                Quantity_Color blackBg(0.0, 0.0, 0.0, Quantity_TOC_sRGB);
+                g_app.view->SetBgGradientStyle(Aspect_GFM_NONE, Standard_False);
+                g_app.view->SetBackgroundColor(blackBg);
+                rParams.NbMsaaSamples = 4;
+                rParams.Resolution = beautyRes;
+                rParams.LineFeather = beautyFeather;
+
+                Image_PixMap blackImg;
+                if (blackImg.InitZero(Image_Format_RGB, static_cast<size_t>(w), static_cast<size_t>(h))) {
+                    blackImg.SetTopDown(false);
+                    V3d_ImageDumpOptions optsB;
+                    optsB.Width = w;
+                    optsB.Height = h;
+                    optsB.BufferType = Graphic3d_BT_RGB;
+                    optsB.ToAdjustAspect = true;
+                    if (g_app.view->ToPixMap(blackImg, optsB)) {
+                        outTranslucentAlpha->assign(total, 0);
+                        for (int y = 0; y < h; ++y) {
+                            const uint8_t* bRow = blackImg.Row(static_cast<size_t>(y));
+                            const size_t base = static_cast<size_t>(y) * static_cast<size_t>(w);
+                            for (int x = 0; x < w; ++x) {
+                                const size_t idx = base + static_cast<size_t>(x);
+                                if (outObjMask[idx] != 0) {
+                                    (*outTranslucentAlpha)[idx] = 255;
+                                    continue;
+                                }
+                                const float wr = static_cast<float>(outBeautyRGB[idx * 3 + 0]);
+                                const float wg = static_cast<float>(outBeautyRGB[idx * 3 + 1]);
+                                const float wb = static_cast<float>(outBeautyRGB[idx * 3 + 2]);
+                                const float br = static_cast<float>(bRow[x * 3 + 0]);
+                                const float bg = static_cast<float>(bRow[x * 3 + 1]);
+                                const float bb = static_cast<float>(bRow[x * 3 + 2]);
+                                const float diff = ((wr - br) + (wg - bg) + (wb - bb)) / 3.0f;
+                                const float alpha = std::clamp(1.0f - diff / 255.0f, 0.0f, 1.0f);
+                                if (alpha > 0.015f) {
+                                    (*outTranslucentAlpha)[idx] = static_cast<uint8_t>(std::lround(alpha * 255.0f));
+                                    outBeautyRGB[idx * 3 + 0] = static_cast<uint8_t>(std::clamp(std::lround(br / alpha), 0l, 255l));
+                                    outBeautyRGB[idx * 3 + 1] = static_cast<uint8_t>(std::clamp(std::lround(bg / alpha), 0l, 255l));
+                                    outBeautyRGB[idx * 3 + 2] = static_cast<uint8_t>(std::clamp(std::lround(bb / alpha), 0l, 255l));
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
+
     // Pass 3: Self-calibrating explicit sRGB chroma-key fallback ONLY if Hardware Depth failed
     // (and Pass 1 alpha cannot be trusted, e.g. Unlit shading or opaque-alpha driver)
     if (!gotDepthMask && !hasValidAlphaMask) {
@@ -2080,6 +2177,7 @@ static bool CaptureBeautyAndDepthNormal(
         SafeInvoke([&]() {
             // Explicit Quantity_TOC_sRGB vivid magenta (sRGB ~242, 20, 242): ZERO linear/sRGB mismatch!
             Quantity_Color keyBg(0.95, 0.08, 0.95, Quantity_TOC_sRGB);
+            g_app.view->SetBgGradientStyle(Aspect_GFM_NONE, Standard_False);
             g_app.view->SetBackgroundColor(keyBg);
             rParams.NbMsaaSamples = 0;
             rParams.Resolution = 10u;
@@ -2576,7 +2674,9 @@ static void RecompositeFromCache(const std::wstring& doneLabel = L"") {
             false, g_app.cachedIntSilDist,
             g_app.outerWidth * ssF, g_app.innerWidth * ssF,
             1.0f,
-            false, hiBGRA);
+            false, hiBGRA,
+            false,
+            g_app.cachedBeautyHasActualBg);
         DownsampleBGRA2x(g_app.compWidth, g_app.compHeight, hiBGRA, g_app.compBGRA);
     } else {
         CompositeLineArtBGRA(
@@ -2589,7 +2689,9 @@ static void RecompositeFromCache(const std::wstring& doneLabel = L"") {
             false, g_app.cachedIntSilDist,
             g_app.outerWidth, g_app.innerWidth,
             1.0f,
-            false, g_app.compBGRA);
+            false, g_app.compBGRA,
+            false,
+            g_app.cachedBeautyHasActualBg);
     }
 
     // Viewport-only warm orange highlight for all selected 3D parts (never baked into PNG/Copy!)
@@ -2660,13 +2762,15 @@ static void UpdateCompositeView() {
         SetStatusBadge(true, L"正在運算高畫質輪廓...", true);
     }
 
+    const bool anyTrans = HasVisibleTranslucentPart();
     bool captured = false;
     bool safeOk = SafeInvoke([&]() {
         captured = CaptureBeautyAndDepthNormal(
             rw, rh, static_cast<float>(ss),
             g_app.cachedBeautyRGB, g_app.cachedInnerInk,
             g_app.cachedObjMask, g_app.cachedDepth01, g_app.cachedNormalZ,
-            g_app.cachedHasValidDepth);
+            g_app.cachedHasValidDepth,
+            anyTrans);
     });
 
     // Safe 1x fallback if VRAM is tight on an unusually huge viewport
@@ -2679,7 +2783,8 @@ static void UpdateCompositeView() {
                 rw, rh, 1.0f,
                 g_app.cachedBeautyRGB, g_app.cachedInnerInk,
                 g_app.cachedObjMask, g_app.cachedDepth01, g_app.cachedNormalZ,
-                g_app.cachedHasValidDepth);
+                g_app.cachedHasValidDepth,
+                anyTrans);
         });
     }
 
@@ -2701,6 +2806,7 @@ static void UpdateCompositeView() {
     g_app.cachedSS = ss;
     g_app.cachedCapturedInnerW = g_app.innerWidth;
     g_app.cachedUsedColorOrShade = true;
+    g_app.cachedBeautyHasActualBg = anyTrans;
     g_app.cachedOuterDist.clear();
     g_app.cachedOuterWeightValid = false;
     g_app.cachedInnerDist.clear();
@@ -2843,7 +2949,10 @@ static void ConfigurePartAppearance(PartEntry& p, bool& outNeedRedisplay, bool i
     const Quantity_Color whiteCol(kCanvasR / 255.0, kCanvasG / 255.0, kCanvasB / 255.0, Quantity_TOC_RGB);
     const Quantity_Color clayWhite(0.95, 0.94, 0.92, Quantity_TOC_RGB);
     const Quantity_Color ghostCol(0.66, 0.70, 0.76, Quantity_TOC_RGB);
-    const Quantity_Color& fallbackCol = g_app.enableShading ? clayWhite : whiteCol;
+    const Quantity_Color glassCol(0.75, 0.80, 0.86, Quantity_TOC_RGB);
+    const Quantity_Color& fallbackCol = p.userTransparent
+                                            ? glassCol
+                                            : (g_app.enableShading ? clayWhite : whiteCol);
     const Quantity_Color& partBaseCol = isGhostContext
                                             ? ghostCol
                                             : ((g_app.showStepColors && p.hasBaseColor) ? p.baseColor : fallbackCol);
@@ -2889,7 +2998,7 @@ static void ConfigurePartAppearance(PartEntry& p, bool& outNeedRedisplay, bool i
     }
 
     const double curTrans = p.aisShape->Transparency();
-    const double targetTrans = isGhostContext ? 0.68 : (p.userTransparent ? 0.62 : 0.0);
+    const double targetTrans = isGhostContext ? 0.68 : (p.userTransparent ? 0.58 : 0.0);
     if (targetTrans > 0.005) {
         if (std::fabs(curTrans - targetTrans) > 0.02) {
             p.aisShape->SetTransparency(targetTrans);
@@ -3351,6 +3460,8 @@ static void RestoreHistorySnapshot(const AppSnapshot& target, const std::wstring
             SyncPartsVisibilityFast(false, false);
         } else if (appChanged) {
             ApplyShapeAppearance(false, true);
+        } else if (bgChanged && g_app.lineArtMode && (g_app.cachedBeautyHasActualBg || HasVisibleTranslucentPart())) {
+            UpdateCompositeView();
         } else {
             RecompositeFromCache();
         }
@@ -3438,7 +3549,12 @@ static void SetViewportBgPreset(ViewportBgPreset preset, bool recordHistory = tr
         UpdateWindow(g_app.hwndMeasureCard);
     }
     if (g_app.lineArtMode) {
-        RecompositeFromCache(std::wstring(L"背景｜") + sp.label);
+        if (g_app.cachedBeautyHasActualBg || HasVisibleTranslucentPart()) {
+            UpdateCompositeView();
+            SetStatusBadge(false, std::wstring(L"背景｜") + sp.label, true);
+        } else {
+            RecompositeFromCache(std::wstring(L"背景｜") + sp.label);
+        }
     } else {
         SetStatusBadge(false, std::wstring(L"背景｜") + sp.label, true);
     }
@@ -6643,7 +6759,12 @@ static void SaveScreenshotDialog() {
     std::vector<uint8_t> expObjMask;
     std::vector<float> expDepth;
     std::vector<float> expNormZ;
+    std::vector<uint8_t> expTransAlpha;
     bool expHasDepth = false;
+
+    const bool wantTransBg = g_app.transparentExport || doPureLineArt;
+    const bool anyTrans = HasVisibleTranslucentPart();
+    const bool keepRealBg = anyTrans && !wantTransBg;
 
     bool okCap = false;
     bool okSave = false;
@@ -6656,7 +6777,8 @@ static void SaveScreenshotDialog() {
         }
 
         okCap = CaptureBeautyAndDepthNormal(
-            expW, expH, scale, expBeauty, expInnerInk, expObjMask, expDepth, expNormZ, expHasDepth);
+            expW, expH, scale, expBeauty, expInnerInk, expObjMask, expDepth, expNormZ, expHasDepth,
+            keepRealBg, (anyTrans && wantTransBg && !doPureLineArt) ? &expTransAlpha : nullptr);
 
         if (needTempPureWhite) {
             g_app.showStepColors = savedStepColors;
@@ -6689,9 +6811,11 @@ static void SaveScreenshotDialog() {
             false, expIntSilDist,
             effOuterW * scale, effInnerW * scale,
             1.0f,
-            g_app.transparentExport || doPureLineArt,
+            wantTransBg,
             expBGRA,
-            doPureLineArt);
+            doPureLineArt,
+            keepRealBg,
+            expTransAlpha.empty() ? nullptr : &expTransAlpha);
 
         okSave = SaveBGRAtoPNG(filename, expW, expH, expBGRA.data());
     }, &expErr);
@@ -6771,8 +6895,10 @@ static void CopyCurrentViewToClipboard(CopyMode mode = CopyMode::Current) {
     std::wstring err;
 
     bool safeOk = SafeInvoke([&]() {
-        // Fast path: reuse cached 2x2 SSAA buffers directly when in Line-Art mode and no appearance switch needed
+        const bool anyTrans = HasVisibleTranslucentPart();
+        // Fast path: reuse cached 2x2 SSAA buffers directly when in Line-Art mode and compatible
         if (g_app.lineArtMode && !needTempPureWhite &&
+            !(doTransparent && (g_app.cachedBeautyHasActualBg || anyTrans)) &&
             g_app.hasComposite && g_app.cachedSS == 2 &&
             !g_app.cachedBeautyRGB.empty() && !g_app.cachedObjMask.empty() &&
             g_app.cachedRenderW > 0 && g_app.cachedRenderH > 0)
@@ -6792,7 +6918,8 @@ static void CopyCurrentViewToClipboard(CopyMode mode = CopyMode::Current) {
                 1.0f,
                 doTransparent,
                 hiBGRA,
-                doPureLineArt);
+                doPureLineArt,
+                g_app.cachedBeautyHasActualBg);
             okCopy = CopyBGRAtoClipboardForPPT(g_app.hwndMain, copyW, copyH, hiBGRA.data());
             return;
         }
@@ -6811,12 +6938,14 @@ static void CopyCurrentViewToClipboard(CopyMode mode = CopyMode::Current) {
             ApplyShapeAppearance(true, false);
         }
 
-        std::vector<uint8_t> expBeauty, expObjMask, expBGRA;
+        std::vector<uint8_t> expBeauty, expObjMask, expBGRA, expTransAlpha;
         std::vector<float> expInnerInk, expDepth, expNormZ;
         bool expHasDepth = false;
+        const bool keepRealBg = anyTrans && !doTransparent;
 
         bool capOk = CaptureBeautyAndDepthNormal(
-            copyW, copyH, scale, expBeauty, expInnerInk, expObjMask, expDepth, expNormZ, expHasDepth);
+            copyW, copyH, scale, expBeauty, expInnerInk, expObjMask, expDepth, expNormZ, expHasDepth,
+            keepRealBg, (anyTrans && doTransparent && !doPureLineArt) ? &expTransAlpha : nullptr);
 
         if (needTempPureWhite) {
             g_app.showStepColors = savedStepColors;
@@ -6845,7 +6974,9 @@ static void CopyCurrentViewToClipboard(CopyMode mode = CopyMode::Current) {
             1.0f,
             doTransparent,
             expBGRA,
-            doPureLineArt);
+            doPureLineArt,
+            keepRealBg,
+            expTransAlpha.empty() ? nullptr : &expTransAlpha);
 
         okCopy = CopyBGRAtoClipboardForPPT(g_app.hwndMain, copyW, copyH, expBGRA.data());
     }, &err);

@@ -199,9 +199,62 @@ static void Test3MFParserAndZip() {
     std::cout << "[PASS] 3MF ZIP (STORED + DEFLATE) & XML transform/unit/color parser verified\n";
 }
 
+static void TestSoftwareZBufferHLR() {
+    // Front solid plate at z = +10 covering x in [-20, +20], y in [-20, +20]
+    std::vector<idlv::MeshTri3d> tris = {
+        {{-20, -20, 10}, { 20, -20, 10}, { 20,  20, 10}},
+        {{-20, -20, 10}, { 20,  20, 10}, {-20,  20, 10}},
+    };
+
+    // 1. Fully occluded back edge at z = -10 inside [-10, +10]
+    // 2. Partially occluded long back edge at z = -10 spanning [-40, +40] (should split into 2 visible wings!)
+    // 3. Visible front border edges on the front plate at z = +10
+    std::vector<idlv::EdgeSeg3d> edges = {
+        {{-10,   0, -10}, { 10,   0, -10}, false}, // hidden behind front plate
+        {{-40,   0, -10}, { 40,   0, -10}, false}, // left & right wings visible, middle hidden
+        {{-20, -20,  10}, { 20, -20,  10}, true},  // front silhouette edge
+        {{ 20, -20,  10}, { 20,  20,  10}, true},  // front silhouette edge
+        {{ 20,  20,  10}, {-20,  20,  10}, true},  // front silhouette edge
+        {{-20,  20,  10}, {-20, -20,  10}, true},  // front silhouette edge
+    };
+
+    for (bool persp : {false, true}) {
+        idlv::CameraSnapshot cam;
+        cam.eyeX = 0.0; cam.eyeY = 0.0; cam.eyeZ = 300.0;
+        cam.cenX = 0.0; cam.cenY = 0.0; cam.cenZ = 0.0;
+        cam.upX  = 0.0; cam.upY  = 1.0; cam.upZ  = 0.0;
+        cam.isPerspective = persp;
+        cam.focusDist = 300.0;
+
+        idlv::VectorScene scene;
+        assert(idlv::BuildHiddenLineVectorFromMesh(tris, edges, cam, scene, 512));
+        assert(!scene.outerPaths.empty());
+        assert(scene.innerPaths.size() == 2); // Only the 2 visible wings of edge #2; hidden edge #1 is completely culled!
+
+        // Verify none of the inner path endpoints fall deep inside the occluded center (-15..+15)
+        for (const auto& pl : scene.innerPaths) {
+            assert(pl.pts.size() == 2);
+            const double midX = 0.5 * (pl.pts[0].x + pl.pts[1].x);
+            assert(std::fabs(midX) > 20.0);
+        }
+
+        std::string svg, pdf, dxf;
+        idlv::VectorExportOptions opts;
+        assert(idlv::WriteVectorSVG(scene, opts, svg));
+        assert(idlv::WriteVectorPDF(scene, opts, pdf));
+        assert(idlv::WriteVectorDXF(scene, opts, dxf));
+        assert(svg.find("outer-silhouette") != std::string::npos);
+        assert(svg.find("feature-edges") != std::string::npos);
+        assert(dxf.find("OUTER_SILHOUETTE") != std::string::npos);
+    }
+
+    std::cout << "[PASS] Software Z-Buffer HLR (occlusion, split edges, ortho+persp) verified\n";
+}
+
 int main() {
     TestVectorExporters();
     Test3MFParserAndZip();
+    TestSoftwareZBufferHLR();
     std::cout << "ALL HEADLESS UNIT TESTS PASSED!\n";
     return 0;
 }
