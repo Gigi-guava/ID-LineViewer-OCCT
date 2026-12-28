@@ -207,15 +207,17 @@ static void TestSoftwareZBufferHLR() {
     };
 
     // 1. Fully occluded back edge at z = -10 inside [-10, +10]
-    // 2. Partially occluded long back edge at z = -10 spanning [-40, +40] (should split into 2 visible wings!)
-    // 3. Visible front border edges on the front plate at z = +10
+    // 2. Thin-shell regression: internal bracket just 0.15% of zSpan behind front shell (z = +9.95 vs +10.0)
+    // 3. Partially occluded long back edge at z = -10 spanning [-40, +40] (should split into 2 visible wings!)
+    // 4. Visible front border edges on the front plate at z = +10
     std::vector<idlv::EdgeSeg3d> edges = {
-        {{-10,   0, -10}, { 10,   0, -10}, false}, // hidden behind front plate
-        {{-40,   0, -10}, { 40,   0, -10}, false}, // left & right wings visible, middle hidden
-        {{-20, -20,  10}, { 20, -20,  10}, true},  // front silhouette edge
-        {{ 20, -20,  10}, { 20,  20,  10}, true},  // front silhouette edge
-        {{ 20,  20,  10}, {-20,  20,  10}, true},  // front silhouette edge
-        {{-20,  20,  10}, {-20, -20,  10}, true},  // front silhouette edge
+        {{-10,   0, -10.0}, { 10,   0, -10.0}, false}, // deep hidden behind front plate
+        {{-10,   5,  9.95}, { 10,   5,  9.95}, false}, // internal bracket right behind thin outer shell -> MUST be hidden!
+        {{-40,   0, -10.0}, { 40,   0, -10.0}, false}, // left & right wings visible, middle hidden
+        {{-20, -20,  10.0}, { 20, -20,  10.0}, true},  // front silhouette edge
+        {{ 20, -20,  10.0}, { 20,  20,  10.0}, true},  // front silhouette edge
+        {{ 20,  20,  10.0}, {-20,  20,  10.0}, true},  // front silhouette edge
+        {{-20,  20,  10.0}, {-20, -20,  10.0}, true},  // front silhouette edge
     };
 
     for (bool persp : {false, true}) {
@@ -229,13 +231,13 @@ static void TestSoftwareZBufferHLR() {
         idlv::VectorScene scene;
         assert(idlv::BuildHiddenLineVectorFromMesh(tris, edges, cam, scene, 512));
         assert(!scene.outerPaths.empty());
-        assert(scene.innerPaths.size() == 2); // Only the 2 visible wings of edge #2; hidden edge #1 is completely culled!
+        // Only the 2 visible wings of edge #3; both deep hidden edge #1 AND thin-shell bracket #2 are 100% culled!
+        assert(scene.innerPaths.size() == 2);
 
-        // Verify none of the inner path endpoints fall deep inside the occluded center (-15..+15)
         for (const auto& pl : scene.innerPaths) {
             assert(pl.pts.size() == 2);
-            const double midX = 0.5 * (pl.pts[0].x + pl.pts[1].x);
-            assert(std::fabs(midX) > 20.0);
+            assert(std::fabs(0.5 * (pl.pts[0].x + pl.pts[1].x)) > 20.0);
+            (void)pl;
         }
 
         std::string svg, pdf, dxf;
@@ -248,7 +250,7 @@ static void TestSoftwareZBufferHLR() {
         assert(dxf.find("OUTER_SILHOUETTE") != std::string::npos);
     }
 
-    std::cout << "[PASS] Software Z-Buffer HLR (occlusion, split edges, ortho+persp) verified\n";
+    std::cout << "[PASS] Software Z-Buffer HLR (thin-shell occlusion, split edges, ortho+persp) verified\n";
 }
 
 int main() {

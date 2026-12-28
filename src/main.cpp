@@ -1628,7 +1628,8 @@ static void CompositeLineArtBGRA(
             outBGRA[i * 4 + 3] = 255;
         } else {
             bool inside = hasObjMask ? (objMask[i] != 0) : (lineInk > 0.0f);
-            if (inside) {
+            bool isOpaqueObj = hasTransAlpha ? ((*translucentAlpha)[i] == 255) : inside;
+            if (isOpaqueObj) {
                 outBGRA[i * 4 + 0] = finalB;
                 outBGRA[i * 4 + 1] = finalG;
                 outBGRA[i * 4 + 2] = finalR;
@@ -2113,57 +2114,100 @@ static bool CaptureBeautyAndDepthNormal(
         return false;
     };
 
-    if (!tryReadHardwareDepth(Image_Format_GrayF)) {
-        tryReadHardwareDepth(Image_Format_Gray16);
-    }
+    const bool anyVisibleTrans = HasVisibleTranslucentPart();
+    const bool needTransMatting = (outTranslucentAlpha != nullptr && !keepViewportBgForTranslucent && anyVisibleTrans);
+    if (outTranslucentAlpha) outTranslucentAlpha->clear();
 
-    // Pass 2b: Exact Black-and-White Difference Matting for transparent-PNG export when translucent parts exist
-    if (outTranslucentAlpha) {
-        outTranslucentAlpha->clear();
-        if (!keepViewportBgForTranslucent && HasVisibleTranslucentPart()) {
-            SafeInvoke([&]() {
-                Quantity_Color blackBg(0.0, 0.0, 0.0, Quantity_TOC_sRGB);
-                g_app.view->SetBgGradientStyle(Aspect_GFM_NONE, Standard_False);
-                g_app.view->SetBackgroundColor(blackBg);
-                rParams.NbMsaaSamples = 4;
-                rParams.Resolution = beautyRes;
-                rParams.LineFeather = beautyFeather;
+    // Pass 2a + 2b (ONLY for transparent-PNG export when translucent parts exist):
+    // Read opaque-only depth BEFORE unsetting transparency, then run Black-and-White Difference Matting
+    // so transparent PNGs preserve true semi-transparent glass alpha underneath the bold outer contour!
+    if (needTransMatting) {
+        if (!tryReadHardwareDepth(Image_Format_GrayF)) {
+            tryReadHardwareDepth(Image_Format_Gray16);
+        }
+        const std::vector<uint8_t> opaqueOnlyMask = outObjMask;
+        SafeInvoke([&]() {
+            Quantity_Color blackBg(0.0, 0.0, 0.0, Quantity_TOC_sRGB);
+            g_app.view->SetBgGradientStyle(Aspect_GFM_NONE, Standard_False);
+            g_app.view->SetBackgroundColor(blackBg);
+            rParams.NbMsaaSamples = 4;
+            rParams.Resolution = beautyRes;
+            rParams.LineFeather = beautyFeather;
 
-                Image_PixMap blackImg;
-                if (blackImg.InitZero(Image_Format_RGB, static_cast<size_t>(w), static_cast<size_t>(h))) {
-                    blackImg.SetTopDown(false);
-                    V3d_ImageDumpOptions optsB;
-                    optsB.Width = w;
-                    optsB.Height = h;
-                    optsB.BufferType = Graphic3d_BT_RGB;
-                    optsB.ToAdjustAspect = true;
-                    if (g_app.view->ToPixMap(blackImg, optsB)) {
-                        outTranslucentAlpha->assign(total, 0);
-                        for (int y = 0; y < h; ++y) {
-                            const uint8_t* bRow = blackImg.Row(static_cast<size_t>(y));
-                            const size_t base = static_cast<size_t>(y) * static_cast<size_t>(w);
-                            for (int x = 0; x < w; ++x) {
-                                const size_t idx = base + static_cast<size_t>(x);
-                                if (outObjMask[idx] != 0) {
-                                    (*outTranslucentAlpha)[idx] = 255;
-                                    continue;
-                                }
-                                const float wr = static_cast<float>(outBeautyRGB[idx * 3 + 0]);
-                                const float wg = static_cast<float>(outBeautyRGB[idx * 3 + 1]);
-                                const float wb = static_cast<float>(outBeautyRGB[idx * 3 + 2]);
-                                const float br = static_cast<float>(bRow[x * 3 + 0]);
-                                const float bg = static_cast<float>(bRow[x * 3 + 1]);
-                                const float bb = static_cast<float>(bRow[x * 3 + 2]);
-                                const float diff = ((wr - br) + (wg - bg) + (wb - bb)) / 3.0f;
-                                const float alpha = std::clamp(1.0f - diff / 255.0f, 0.0f, 1.0f);
-                                if (alpha > 0.015f) {
-                                    (*outTranslucentAlpha)[idx] = static_cast<uint8_t>(std::lround(alpha * 255.0f));
-                                    outBeautyRGB[idx * 3 + 0] = static_cast<uint8_t>(std::clamp(std::lround(br / alpha), 0l, 255l));
-                                    outBeautyRGB[idx * 3 + 1] = static_cast<uint8_t>(std::clamp(std::lround(bg / alpha), 0l, 255l));
-                                    outBeautyRGB[idx * 3 + 2] = static_cast<uint8_t>(std::clamp(std::lround(bb / alpha), 0l, 255l));
-                                }
+            Image_PixMap blackImg;
+            if (blackImg.InitZero(Image_Format_RGB, static_cast<size_t>(w), static_cast<size_t>(h))) {
+                blackImg.SetTopDown(false);
+                V3d_ImageDumpOptions optsB;
+                optsB.Width = w;
+                optsB.Height = h;
+                optsB.BufferType = Graphic3d_BT_RGB;
+                optsB.ToAdjustAspect = true;
+                if (g_app.view->ToPixMap(blackImg, optsB)) {
+                    outTranslucentAlpha->assign(total, 0);
+                    for (int y = 0; y < h; ++y) {
+                        const uint8_t* bRow = blackImg.Row(static_cast<size_t>(y));
+                        const size_t base = static_cast<size_t>(y) * static_cast<size_t>(w);
+                        for (int x = 0; x < w; ++x) {
+                            const size_t idx = base + static_cast<size_t>(x);
+                            if (opaqueOnlyMask[idx] != 0) {
+                                (*outTranslucentAlpha)[idx] = 255;
+                                continue;
+                            }
+                            const float wr = static_cast<float>(outBeautyRGB[idx * 3 + 0]);
+                            const float wg = static_cast<float>(outBeautyRGB[idx * 3 + 1]);
+                            const float wb = static_cast<float>(outBeautyRGB[idx * 3 + 2]);
+                            const float br = static_cast<float>(bRow[x * 3 + 0]);
+                            const float bg = static_cast<float>(bRow[x * 3 + 1]);
+                            const float bb = static_cast<float>(bRow[x * 3 + 2]);
+                            const float diff = ((wr - br) + (wg - bg) + (wb - bb)) / 3.0f;
+                            const float alpha = std::clamp(1.0f - diff / 255.0f, 0.0f, 1.0f);
+                            if (alpha > 0.015f) {
+                                (*outTranslucentAlpha)[idx] = static_cast<uint8_t>(std::lround(alpha * 255.0f));
+                                outBeautyRGB[idx * 3 + 0] = static_cast<uint8_t>(std::clamp(std::lround(br / alpha), 0l, 255l));
+                                outBeautyRGB[idx * 3 + 1] = static_cast<uint8_t>(std::clamp(std::lround(bg / alpha), 0l, 255l));
+                                outBeautyRGB[idx * 3 + 2] = static_cast<uint8_t>(std::clamp(std::lround(bb / alpha), 0l, 255l));
                             }
                         }
+                    }
+                }
+            }
+        });
+    }
+
+    // Pass 2: Full-model Hardware Depth Buffer INCLUDING translucent parts!
+    // OpenGL transparent objects normally skip depth writes; temporarily forcing O(1) opaque aspect
+    // during this offscreen depth-only pass guarantees outer silhouette lines wrap around semi-transparent
+    // parts too (translucent != hidden!).
+    {
+        struct SavedTransRec {
+            Handle(AIS_ColoredShape) ais;
+            double trans = 0.0;
+        };
+        std::vector<SavedTransRec> tempOpaqueList;
+        if (anyVisibleTrans) {
+            SafeInvoke([&]() {
+                for (auto& p : g_app.parts) {
+                    if (!p.visible || p.aisShape.IsNull()) continue;
+                    const double t = p.aisShape->Transparency();
+                    if (t > 0.005) {
+                        tempOpaqueList.push_back({p.aisShape, t});
+                        g_app.context->UnsetTransparency(p.aisShape, Standard_False);
+                    }
+                }
+            });
+        }
+
+        gotDepthMask = false;
+        outHasValidDepth = false;
+        if (!tryReadHardwareDepth(Image_Format_GrayF)) {
+            tryReadHardwareDepth(Image_Format_Gray16);
+        }
+
+        if (!tempOpaqueList.empty()) {
+            SafeInvoke([&]() {
+                for (const auto& rec : tempOpaqueList) {
+                    if (!rec.ais.IsNull()) {
+                        g_app.context->SetTransparency(rec.ais, rec.trans, Standard_False);
                     }
                 }
             });

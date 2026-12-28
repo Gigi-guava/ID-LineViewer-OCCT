@@ -491,9 +491,12 @@ bool BuildHiddenLineVectorFromMesh(
     auto toPixX = [&](double u) -> double { return (u - minU) * scale + static_cast<double>(margin); };
     auto toPixY = [&](double v) -> double { return (v - minV) * scale + static_cast<double>(margin); };
 
-    // 2. Rasterize all triangles into software float Z-buffer (smaller z = closer)
+    // 2. Rasterize all triangles into software float Z-buffer + per-pixel exact depth-slope buffer
     constexpr float kInfZ = std::numeric_limits<float>::infinity();
-    std::vector<float> zbuf(static_cast<size_t>(W) * static_cast<size_t>(H), kInfZ);
+    const size_t nPix = static_cast<size_t>(W) * static_cast<size_t>(H);
+    std::vector<float> zbuf(nPix, kInfZ);
+    std::vector<float> zSlopeBuf(nPix, 0.0f);
+    const double maxSlopeCap = std::max(zSpan * 0.0025, 1e-4);
 
     for (const auto& tri : triangles) {
         const ProjPt p0 = project(tri.p0);
@@ -515,6 +518,17 @@ bool BuildHiddenLineVectorFromMesh(
         const int by1 = std::min(H - 1, static_cast<int>(std::ceil(std::max({y0, y1, y2}))));
         if (bx0 > bx1 || by0 > by1) continue;
 
+        // Exact screen-space depth gradient |dz/dx| + |dz/dy| of this triangle (tight per-pixel bias!)
+        const double dw0dx = (y1 - y2) * invArea;
+        const double dw0dy = (x2 - x1) * invArea;
+        const double dw1dx = (y2 - y0) * invArea;
+        const double dw1dy = (x0 - x2) * invArea;
+        const double dw2dx = -(dw0dx + dw1dx);
+        const double dw2dy = -(dw0dy + dw1dy);
+        const double dzdx = dw0dx * p0.z + dw1dx * p1.z + dw2dx * p2.z;
+        const double dzdy = dw0dy * p0.z + dw1dy * p1.z + dw2dy * p2.z;
+        const float triSlope = static_cast<float>(std::min(std::fabs(dzdx) + std::fabs(dzdy), maxSlopeCap));
+
         const double z0 = isPersp ? (1.0 / std::max(1e-6, p0.z)) : p0.z;
         const double z1 = isPersp ? (1.0 / std::max(1e-6, p1.z)) : p1.z;
         const double z2 = isPersp ? (1.0 / std::max(1e-6, p2.z)) : p2.z;
@@ -527,40 +541,33 @@ bool BuildHiddenLineVectorFromMesh(
                 const double w0 = ((x1 - cx) * (y2 - cy) - (x2 - cx) * (y1 - cy)) * invArea;
                 const double w1 = ((x2 - cx) * (y0 - cy) - (x0 - cx) * (y2 - cy)) * invArea;
                 const double w2 = 1.0 - w0 - w1;
-                if (w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4) {
+                if (w0 >= -1.5e-3 && w1 >= -1.5e-3 && w2 >= -1.5e-3) {
                     const double interp = w0 * z0 + w1 * z1 + w2 * z2;
                     const float zVal = isPersp
                                            ? static_cast<float>(1.0 / std::max(1e-9, interp))
                                            : static_cast<float>(interp);
-                    float& dst = zbuf[rowOff + static_cast<size_t>(px)];
-                    if (zVal < dst) dst = zVal;
+                    const size_t pidx = rowOff + static_cast<size_t>(px);
+                    if (zVal < zbuf[pidx]) {
+                        zbuf[pidx] = zVal;
+                        zSlopeBuf[pidx] = triSlope;
+                    }
                 }
             }
         }
     }
 
-    // 3. Test every 3D edge against the Z-buffer, emitting crisp visible 2D vector segments
-    const float zBias = static_cast<float>(std::max(zSpan * 0.0045, 1e-4));
+    // 3. Test every 3D edge against the Z-buffer using exact per-pixel slope bias (zero behind-shell leak!)
+    const float baseEps = static_cast<float>(std::max(zSpan * 0.00025, 1e-4));
 
     auto isSampleVisible = [&](double px, double py, double z) -> bool {
         const int ix = static_cast<int>(std::floor(px));
         const int iy = static_cast<int>(std::floor(py));
         if (ix < 0 || ix >= W || iy < 0 || iy >= H) return true;
-        const float zEdge = static_cast<float>(z) - zBias;
-        const float zb = zbuf[static_cast<size_t>(iy) * static_cast<size_t>(W) + static_cast<size_t>(ix)];
-        if (zEdge <= zb) return true;
-        // 4-neighbor micro-tolerance for edges sitting exactly on a triangle pixel boundary
-        static constexpr int kDx[4] = {-1, 1, 0, 0};
-        static constexpr int kDy[4] = {0, 0, -1, 1};
-        for (int k = 0; k < 4; ++k) {
-            const int nx = ix + kDx[k];
-            const int ny = iy + kDy[k];
-            if (nx >= 0 && nx < W && ny >= 0 && ny < H) {
-                const float nzb = zbuf[static_cast<size_t>(ny) * static_cast<size_t>(W) + static_cast<size_t>(nx)];
-                if (zEdge <= nzb) return true;
-            }
-        }
-        return false;
+        const size_t pidx = static_cast<size_t>(iy) * static_cast<size_t>(W) + static_cast<size_t>(ix);
+        const float zb = zbuf[pidx];
+        if (!std::isfinite(zb)) return true;
+        const float localBias = baseEps + 0.70f * zSlopeBuf[pidx];
+        return static_cast<float>(z) <= zb + localBias;
     };
 
     auto touchesBackground = [&](double px, double py) -> bool {
@@ -947,19 +954,20 @@ static bool RunSoftwareZBufferHlrBody(void* raw) {
                 }
             }
 
-            // Emit silhouette & open-boundary edges of this part
+            // 2. Gather crisp B-Rep edges (preferring existing mesh PolygonOnTriangulation / Polygon3D for speed)
+            TopTools_IndexedDataMapOfShapeListOfShape edgeFaces;
+            TopExp::MapShapesAndAncestors(shape, TopAbs_EDGE, TopAbs_FACE, edgeFaces);
+            const bool hasBRepEdges = (edgeFaces.Extent() > 0);
+
+            // Emit smooth-surface horizon silhouette edges (and open mesh boundaries ONLY on pure-mesh STL/3MF shapes)
             for (const auto& kv : silEdges) {
                 const SilEdgeRec& rec = kv.second;
-                if ((rec.hasFront && rec.hasBack) || rec.count == 1) {
+                if ((rec.hasFront && rec.hasBack) || (!hasBRepEdges && rec.count == 1)) {
                     const int a = static_cast<int>(kv.first >> 32);
                     const int b = static_cast<int>(kv.first & 0xFFFFFFFFu);
                     edges.push_back({weldedPts[static_cast<size_t>(a)], weldedPts[static_cast<size_t>(b)], true});
                 }
             }
-
-            // 2. Gather crisp B-Rep edges (preferring existing mesh PolygonOnTriangulation / Polygon3D for speed)
-            TopTools_IndexedDataMapOfShapeListOfShape edgeFaces;
-            TopExp::MapShapesAndAncestors(shape, TopAbs_EDGE, TopAbs_FACE, edgeFaces);
 
             for (int ei = 1; ei <= edgeFaces.Extent(); ++ei) {
                 try {
@@ -1040,7 +1048,7 @@ static bool RunSoftwareZBufferHlrBody(void* raw) {
         }
 
         if (edges.empty()) return false;
-        return BuildHiddenLineVectorFromMesh(triangles, edges, cam, *(ctx->outScene), 2048);
+        return BuildHiddenLineVectorFromMesh(triangles, edges, cam, *(ctx->outScene), 2560);
     } catch (...) {
         *(ctx->outScene) = VectorScene{};
         return false;
