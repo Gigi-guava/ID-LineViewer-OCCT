@@ -2561,7 +2561,7 @@ static void ConfigureSectionCapAppearance(const Handle(Graphic3d_ClipPlane)& pla
     plane->SetCappingHatchOff();
     plane->SetUseObjectMaterial(false);
 
-    Graphic3d_MaterialAspect capMat(Graphic3d_NameOfMaterial_Plaster);
+    Graphic3d_MaterialAspect capMat(Graphic3d_NameOfMaterial_Plastered);
     capMat.SetMaterialType(Graphic3d_MATERIAL_ASPECT);
     capMat.SetAmbientColor(Quantity_Color(0.28, 0.28, 0.28, Quantity_TOC_RGB));
     capMat.SetSpecularColor(Quantity_Color(0.05, 0.05, 0.05, Quantity_TOC_RGB));
