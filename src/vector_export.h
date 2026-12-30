@@ -1,6 +1,8 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -16,6 +18,8 @@ enum class VectorExportFormat {
     PDF,
     DXF
 };
+
+using VectorProgressFn = std::function<void(double progress01, const wchar_t* stage)>;
 
 struct Vec2d {
     double x = 0.0;
@@ -63,9 +67,17 @@ struct VectorScene {
     bool hasBounds = false;
 
     void ComputeBounds();
+    void Optimize(double snapTol = -1.0, double simplifyEps = -1.0);
     bool Empty() const { return outerPaths.empty() && innerPaths.empty(); }
     size_t TotalSegments() const;
 };
+
+// Deduplicates overlapping segments, chains connected segments into smooth continuous polylines,
+// and applies Ramer-Douglas-Peucker collinear simplification for clean Illustrator/Figma/CAD paths.
+void OptimizeVectorPolylines(
+    std::vector<VectorPolyline>& paths,
+    double snapTol,
+    double simplifyEps);
 
 struct VectorExportOptions {
     float outerWidthPx = 3.2f;       // Stroke width for outer silhouette layer
@@ -89,7 +101,10 @@ bool BuildHiddenLineVectorFromMesh(
     const std::vector<EdgeSeg3d>& edges,
     const CameraSnapshot& camSnap,
     VectorScene& outScene,
-    int zBufRes = 2048);
+    int zBufRes = 2048,
+    const VectorProgressFn& progressFn = nullptr,
+    const std::atomic<bool>* cancelFlag = nullptr,
+    bool* outCanceled = nullptr);
 
 bool SaveVectorToFile(
     const std::wstring& wpath,
@@ -110,7 +125,10 @@ bool ExtractVectorSceneHLR(
     const CameraSnapshot& camSnap,
     bool preferPolyAlgo,
     VectorScene& outScene,
-    std::wstring& outError);
+    std::wstring& outError,
+    const VectorProgressFn& progressFn = nullptr,
+    const std::atomic<bool>* cancelFlag = nullptr,
+    bool* outCanceled = nullptr);
 #endif
 
 } // namespace idlv

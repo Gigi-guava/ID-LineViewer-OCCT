@@ -17,15 +17,16 @@
   - 內建 5 種專業工作區背景（純白、棚拍淺灰、Creo 藍灰、暖灰畫紙、深灰工作區）。
 - **高解析 PNG 與真向量線稿匯出（SVG / PDF / DXF）**
   - 高解析點陣匯出支援「去背透明底」與「純線稿無底色」，並支援一鍵複製進剪貼簿（直接貼入 PPT / Figma / Photoshop）。
-  - 透過 OpenCASCADE **HLR 隱藏線消除**演算法匯出真向量線稿，自動分離 **外輪廓（`OUTER_SILHOUETTE`）** 與 **內部特徵線（`FEATURE_EDGES`）** 雙圖層：
-    - **SVG**：直接匯入 Illustrator / Figma 編輯線寬與上色。
+  - 透過 3 層 SEH 容錯隱藏線引擎（OCCT HLR ＋ 軟體高精度 Z-Buffer）匯出真向量線稿，內建**連續曲線縫合（Polyline Chaining）＋ 共線簡化（Douglas-Peucker）**，自動分離 **外輪廓（`OUTER_SILHOUETTE`）** 與 **內部特徵線（`FEATURE_EDGES`）** 雙圖層，並提供**即時進度條與中途取消按鈕**：
+    - **SVG**：連續閉合 `<path>` 曲線，直接匯入 Illustrator / Figma 編輯線寬與上色。
     - **PDF**：純向量簡報與提案列印。
-    - **DXF (R12 mm)**：1:1 公釐尺寸直接匯入 AutoCAD / Creo / 雷射切割。
+    - **DXF (R12 mm)**：1:1 公釐尺寸連續 `POLYLINE`，直接匯入 AutoCAD / Creo / 雷射切割。
 - **Creo 風格互動模型樹與單獨零件透明化**
-  - 階層式組件 / 零件樹狀結構、**即時關鍵字搜尋框**、Ctrl / Shift 多選與右鍵快速選單。
+  - 階層式組件 / 零件樹狀結構、**即時關鍵字搜尋框**、可拖曳調整寬度、Ctrl / Shift 多選與右鍵快速選單。
   - 支援**單獨零件半透明化（透視外殼看內部機構）**，可從懸浮快捷列、模型樹選取卡、或右鍵選單一鍵切換，完整支援 `Ctrl+Z` / `Ctrl+Y` 復原。
+  - 自動記憶上次關閉的**視窗位置、大小、最大化狀態與模型樹寬度**（支援多螢幕邊界保護）。
 - **Creo 風格精密量測模式**
-  - 點選零件開啟尺寸模式（其餘零件自動半透明顯示，且量測途中仍可透過右側模型樹自由隱藏干擾件）。
+  - 支援從上方工具列直接開啟**全組件（ASM）即時尺寸模式**，或點選單一零件進入聚焦量測（其餘零件自動半透明顯示，且量測途中仍可透過右側模型樹自由隱藏干擾件）。
   - 支援 **距離（點/線/面，按住 Ctrl 選第二參考）**、**半徑/直徑（含圓弧邊、圓柱面、圓錐面與 R 角倒圓曲面曲率反推）**、**長度/面積**、**角度（任意兩平面）** 與 **整體尺寸（L × W × H 包絡框）**。
 
 ---
@@ -53,14 +54,20 @@
 ```text
 ID-LineViewer-OCCT/
 ├── src/
-│   ├── main.cpp           # Win32 / GDI+ 介面、OCCT 視窗渲染、模型樹與 Creo 量測引擎
-│   ├── vector_export.h/cpp# OCCT HLR 隱藏線向量萃取與純 C++ SVG / PDF / DXF 寫出器
+│   ├── app_internal.h     # 共用應用程式狀態（AppState）、暖橘主題常數與跨模組介面宣告
+│   ├── main.cpp           # 程式進入點（WinMain）、主視窗訊息迴圈、視窗版面持久化與 SEH 保護
+│   ├── lineart_engine.cpp # 2x 超取樣線稿引擎、EDT/Voronoi 輪廓粗細、光影與 Undo/Redo 引擎
+│   ├── measure_engine.cpp # Creo 3D 精密量測引擎（單零件聚焦 + 全組件兩階段延遲選取）
+│   ├── model_loader.cpp   # STEP/IGES/STL/3MF 非同步載入、向量/PNG 匯出執行緒與 Creo 相機操作
+│   ├── model_tree.cpp     # 可調寬度 Creo 模型樹抽屜、即時搜尋、半透明與視口零件點選
+│   ├── ui_panels.cpp      # 暖橘奶油風 GDI+ 自繪側邊欄、上方工具列、量測列與客製彈窗選單
+│   ├── vector_export.h/cpp# 3 層容錯 HLR 引擎、曲線縫合簡化與純 C++ SVG / PDF / DXF 寫出器
 │   ├── mesh_3mf.h/cpp     # 自包含 ZIP (zlib) / 3MF XML 解析與 STL/3MF 銳邊特徵建構器
-│   ├── file_assoc.h/cpp   # Windows HKCU 免權限雙擊開檔關聯與偏好設定持久化
+│   ├── file_assoc.h/cpp   # Windows HKCU 免權限雙擊開檔關聯、偏好與視窗版面持久化
 │   ├── launcher.cpp       # 根目錄乾淨啟動器（自動轉發命令列參數至 lib/ID_LineViewer_Core.exe）
 │   └── cat_sprite.h       # 內嵌像素貓圖示資源
 ├── tests/
-│   └── unit_tests.cpp     # 無頭（Headless）C++17 單元測試（SVG/PDF/DXF 與 3MF 解析驗證）
+│   └── unit_tests.cpp     # 無頭（Headless）C++17 單元測試（向量縫合簡化、HLR、取消與 3MF 解析）
 ├── assets/                # Windows 圖示與資源檔
 ├── CMakeLists.txt         # CMake 建置設定（支援 OpenCASCADE + ZLIB + 測試目標）
 ├── vcpkg.json             # 依賴宣告（OpenCASCADE）

@@ -37,11 +37,13 @@
 #include <Poly_Polygon3D.hxx>
 #include <Poly_PolygonOnTriangulation.hxx>
 #include <Poly_Triangulation.hxx>
+#include <NCollection_IndexedDataMap.hxx>
+#include <NCollection_List.hxx>
 #include <TopAbs_ShapeEnum.hxx>
 #include <TopExp.hxx>
 #include <TopExp_Explorer.hxx>
 #include <TopLoc_Location.hxx>
-#include <TopTools_IndexedDataMapOfShapeListOfShape.hxx>
+#include <TopTools_ShapeMapHasher.hxx>
 #include <TopoDS.hxx>
 #include <TopoDS_Compound.hxx>
 #include <TopoDS_Edge.hxx>
@@ -87,6 +89,331 @@ void VectorScene::ComputeBounds() {
         minX = minY = maxX = maxY = 0.0;
         hasBounds = false;
     }
+}
+
+static double PointToSegmentDistSq(const Vec2d& p, const Vec2d& a, const Vec2d& b) {
+    const double dx = b.x - a.x;
+    const double dy = b.y - a.y;
+    const double len2 = dx * dx + dy * dy;
+    if (len2 <= 1e-18) {
+        const double ex = p.x - a.x;
+        const double ey = p.y - a.y;
+        return ex * ex + ey * ey;
+    }
+    const double t = std::clamp(((p.x - a.x) * dx + (p.y - a.y) * dy) / len2, 0.0, 1.0);
+    const double projX = a.x + t * dx;
+    const double projY = a.y + t * dy;
+    const double ex = p.x - projX;
+    const double ey = p.y - projY;
+    return ex * ex + ey * ey;
+}
+
+static void SimplifyOpenRDP(const std::vector<Vec2d>& inPts, double eps, std::vector<Vec2d>& outPts) {
+    outPts.clear();
+    if (inPts.size() <= 2 || eps <= 0.0) {
+        outPts = inPts;
+        return;
+    }
+    const size_t n = inPts.size();
+    const double eps2 = eps * eps;
+    std::vector<uint8_t> keep(n, 0);
+    keep[0] = 1;
+    keep[n - 1] = 1;
+
+    std::vector<std::pair<size_t, size_t>> stack;
+    stack.reserve(64);
+    stack.push_back({0, n - 1});
+
+    while (!stack.empty()) {
+        const auto [lo, hi] = stack.back();
+        stack.pop_back();
+        if (hi <= lo + 1) continue;
+
+        double maxD2 = -1.0;
+        size_t maxIdx = lo;
+        const Vec2d& a = inPts[lo];
+        const Vec2d& b = inPts[hi];
+        for (size_t i = lo + 1; i < hi; ++i) {
+            const double d2 = PointToSegmentDistSq(inPts[i], a, b);
+            if (d2 > maxD2) {
+                maxD2 = d2;
+                maxIdx = i;
+            }
+        }
+        if (maxD2 > eps2 && maxIdx > lo && maxIdx < hi) {
+            keep[maxIdx] = 1;
+            stack.push_back({lo, maxIdx});
+            stack.push_back({maxIdx, hi});
+        }
+    }
+
+    outPts.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        if (keep[i]) outPts.push_back(inPts[i]);
+    }
+}
+
+void OptimizeVectorPolylines(
+    std::vector<VectorPolyline>& paths,
+    double snapTol,
+    double simplifyEps)
+{
+    if (paths.empty()) return;
+
+    const double tol = std::max(snapTol, 1e-6);
+    const double tol2 = tol * tol;
+    const double minStep2 = (tol * 0.25) * (tol * 0.25);
+
+    // 1. Clean consecutive duplicates and deduplicate identical/reversed 2-point segments
+    struct SegKey {
+        int64_t x0, y0, x1, y1;
+        bool operator==(const SegKey& o) const {
+            return x0 == o.x0 && y0 == o.y0 && x1 == o.x1 && y1 == o.y1;
+        }
+    };
+    struct SegKeyHash {
+        size_t operator()(const SegKey& k) const {
+            size_t h = static_cast<size_t>(k.x0) * 73856093u;
+            h ^= static_cast<size_t>(k.y0) * 19349663u;
+            h ^= static_cast<size_t>(k.x1) * 83492791u;
+            h ^= static_cast<size_t>(k.y1) * 2654435761u;
+            return h;
+        }
+    };
+
+    const double invQ = 1.0 / tol;
+    auto quant = [invQ](double v) -> int64_t {
+        return static_cast<int64_t>(std::llround(v * invQ));
+    };
+
+    std::unordered_map<SegKey, uint8_t, SegKeyHash> seenSegs;
+    seenSegs.reserve(paths.size());
+
+    std::vector<VectorPolyline> cleaned;
+    cleaned.reserve(paths.size());
+
+    for (const auto& rawPl : paths) {
+        if (rawPl.pts.size() < 2) continue;
+        VectorPolyline pl;
+        pl.pts.reserve(rawPl.pts.size());
+        for (const auto& p : rawPl.pts) {
+            if (!std::isfinite(p.x) || !std::isfinite(p.y)) continue;
+            if (!pl.pts.empty()) {
+                const double dx = p.x - pl.pts.back().x;
+                const double dy = p.y - pl.pts.back().y;
+                if (dx * dx + dy * dy <= minStep2) continue;
+            }
+            pl.pts.push_back(p);
+        }
+        if (pl.pts.size() < 2) continue;
+
+        if (pl.pts.size() == 2) {
+            int64_t ax = quant(pl.pts[0].x), ay = quant(pl.pts[0].y);
+            int64_t bx = quant(pl.pts[1].x), by = quant(pl.pts[1].y);
+            if (ax == bx && ay == by) continue;
+            if (ax > bx || (ax == bx && ay > by)) {
+                std::swap(ax, bx);
+                std::swap(ay, by);
+            }
+            SegKey key{ax, ay, bx, by};
+            if (!seenSegs.emplace(key, 1).second) continue; // Duplicate or reversed segment
+        }
+        cleaned.push_back(std::move(pl));
+    }
+
+    if (cleaned.empty()) {
+        paths.clear();
+        return;
+    }
+
+    // 2. Spatial-hashed greedy endpoint chaining (angle-continuity preferring at junctions)
+    struct CellKey {
+        int64_t cx, cy;
+        bool operator==(const CellKey& o) const { return cx == o.cx && cy == o.cy; }
+    };
+    struct CellKeyHash {
+        size_t operator()(const CellKey& k) const {
+            return (static_cast<size_t>(k.cx) * 73856093u) ^ (static_cast<size_t>(k.cy) * 19349663u);
+        }
+    };
+    struct EndpointRef {
+        size_t polyIdx = 0;
+        bool isBack = false;
+    };
+
+    const double cellSize = std::max(tol * 2.0, 1e-5);
+    const double invCell = 1.0 / cellSize;
+    auto toCell = [invCell](const Vec2d& p) -> CellKey {
+        return {
+            static_cast<int64_t>(std::floor(p.x * invCell)),
+            static_cast<int64_t>(std::floor(p.y * invCell))
+        };
+    };
+
+    std::unordered_map<CellKey, std::vector<EndpointRef>, CellKeyHash> grid;
+    grid.reserve(cleaned.size() * 2);
+    for (size_t i = 0; i < cleaned.size(); ++i) {
+        grid[toCell(cleaned[i].pts.front())].push_back({i, false});
+        grid[toCell(cleaned[i].pts.back())].push_back({i, true});
+    }
+
+    auto unitDir = [](const Vec2d& from, const Vec2d& to) -> Vec2d {
+        const double dx = to.x - from.x;
+        const double dy = to.y - from.y;
+        const double m = std::hypot(dx, dy);
+        return (m > 1e-12) ? Vec2d{dx / m, dy / m} : Vec2d{0.0, 0.0};
+    };
+
+    std::vector<uint8_t> used(cleaned.size(), 0);
+    std::vector<VectorPolyline> chained;
+    chained.reserve(cleaned.size() / 2 + 1);
+
+    auto findBestNext = [&](const Vec2d& endPt, const Vec2d& curDir, size_t& outIdx, bool& outReverse) -> bool {
+        const CellKey base = toCell(endPt);
+        bool found = false;
+        double bestScore = -1e18;
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                auto it = grid.find({base.cx + dx, base.cy + dy});
+                if (it == grid.end()) continue;
+                for (const auto& ref : it->second) {
+                    if (used[ref.polyIdx]) continue;
+                    const auto& cand = cleaned[ref.polyIdx].pts;
+                    const Vec2d& matchPt = ref.isBack ? cand.back() : cand.front();
+                    const double ex = matchPt.x - endPt.x;
+                    const double ey = matchPt.y - endPt.y;
+                    const double d2 = ex * ex + ey * ey;
+                    if (d2 > tol2) continue;
+
+                    const Vec2d& nextPt = ref.isBack ? cand[cand.size() - 2] : cand[1];
+                    const Vec2d outDir = unitDir(matchPt, nextPt);
+                    const double align = curDir.x * outDir.x + curDir.y * outDir.y;
+                    // Strongly prefer smooth tangent continuation, tie-break by exact coincidence
+                    const double score = align - 0.15 * (d2 / tol2);
+                    if (!found || score > bestScore) {
+                        found = true;
+                        bestScore = score;
+                        outIdx = ref.polyIdx;
+                        outReverse = ref.isBack;
+                    }
+                }
+            }
+        }
+        return found;
+    };
+
+    auto extendTail = [&](std::vector<Vec2d>& pts) {
+        while (pts.size() >= 2) {
+            const Vec2d& tail = pts.back();
+            const Vec2d& prev = pts[pts.size() - 2];
+            const Vec2d dir = unitDir(prev, tail);
+            size_t nextIdx = 0;
+            bool needRev = false;
+            if (!findBestNext(tail, dir, nextIdx, needRev)) break;
+
+            used[nextIdx] = 1;
+            const auto& src = cleaned[nextIdx].pts;
+            if (!needRev) {
+                pts.insert(pts.end(), src.begin() + 1, src.end());
+            } else {
+                for (size_t k = src.size() - 1; k > 0; --k) {
+                    pts.push_back(src[k - 1]);
+                }
+            }
+
+            // Stop extending once we cleanly close a loop!
+            if (pts.size() >= 4) {
+                const double cx = pts.back().x - pts.front().x;
+                const double cy = pts.back().y - pts.front().y;
+                if (cx * cx + cy * cy <= tol2) {
+                    pts.back() = pts.front();
+                    break;
+                }
+            }
+        }
+    };
+
+    for (size_t i = 0; i < cleaned.size(); ++i) {
+        if (used[i]) continue;
+        used[i] = 1;
+        std::vector<Vec2d> pts = cleaned[i].pts;
+
+        // Extend forward from tail
+        extendTail(pts);
+
+        // If not already closed, reverse and extend from original head as well!
+        bool isClosed = false;
+        if (pts.size() >= 4) {
+            const double cx = pts.back().x - pts.front().x;
+            const double cy = pts.back().y - pts.front().y;
+            if (cx * cx + cy * cy <= tol2) {
+                pts.back() = pts.front();
+                isClosed = true;
+            }
+        }
+        if (!isClosed) {
+            std::reverse(pts.begin(), pts.end());
+            extendTail(pts);
+            if (pts.size() >= 4) {
+                const double cx = pts.back().x - pts.front().x;
+                const double cy = pts.back().y - pts.front().y;
+                if (cx * cx + cy * cy <= tol2) {
+                    pts.back() = pts.front();
+                    isClosed = true;
+                }
+            }
+        }
+
+        // 3. Ramer-Douglas-Peucker collinear simplification (preserving corners & closed loops!)
+        if (simplifyEps > 0.0 && pts.size() > 2) {
+            if (isClosed && pts.size() >= 4) {
+                // Split closed loop at the vertex farthest from pts[0] so corners never collapse
+                size_t splitIdx = 1;
+                double maxDist2 = -1.0;
+                for (size_t k = 1; k + 1 < pts.size(); ++k) {
+                    const double dx = pts[k].x - pts[0].x;
+                    const double dy = pts[k].y - pts[0].y;
+                    const double d2 = dx * dx + dy * dy;
+                    if (d2 > maxDist2) {
+                        maxDist2 = d2;
+                        splitIdx = k;
+                    }
+                }
+                std::vector<Vec2d> halfA(pts.begin(), pts.begin() + static_cast<ptrdiff_t>(splitIdx + 1));
+                std::vector<Vec2d> halfB(pts.begin() + static_cast<ptrdiff_t>(splitIdx), pts.end());
+                std::vector<Vec2d> simpA, simpB;
+                SimplifyOpenRDP(halfA, simplifyEps, simpA);
+                SimplifyOpenRDP(halfB, simplifyEps, simpB);
+                pts.clear();
+                pts.reserve(simpA.size() + simpB.size());
+                pts.insert(pts.end(), simpA.begin(), simpA.end());
+                if (simpB.size() > 1) {
+                    pts.insert(pts.end(), simpB.begin() + 1, simpB.end());
+                }
+            } else {
+                std::vector<Vec2d> simp;
+                SimplifyOpenRDP(pts, simplifyEps, simp);
+                pts = std::move(simp);
+            }
+        }
+
+        if (pts.size() >= 2) {
+            chained.push_back(VectorPolyline{std::move(pts)});
+        }
+    }
+
+    paths = std::move(chained);
+}
+
+void VectorScene::Optimize(double snapTol, double simplifyEps) {
+    ComputeBounds();
+    if (!hasBounds) return;
+    const double span = std::max(1e-3, std::max(maxX - minX, maxY - minY));
+    const double actualSnap = (snapTol > 0.0) ? snapTol : std::max(span * 0.00045, 1e-4);
+    const double actualEps  = (simplifyEps >= 0.0) ? simplifyEps : std::max(span * 0.00018, 1e-5);
+    OptimizeVectorPolylines(outerPaths, actualSnap, actualEps);
+    OptimizeVectorPolylines(innerPaths, actualSnap, actualEps);
+    ComputeBounds();
 }
 
 size_t VectorScene::TotalSegments() const {
@@ -157,6 +484,13 @@ bool WriteVectorSVG(const VectorScene& scene, const VectorExportOptions& opts, s
             << HexRGB(opts.bgR, opts.bgG, opts.bgB) << "\"/>\n";
     }
 
+    auto isClosedPoly = [](const VectorPolyline& pl) -> bool {
+        if (pl.pts.size() < 4) return false;
+        const double dx = pl.pts.back().x - pl.pts.front().x;
+        const double dy = pl.pts.back().y - pl.pts.front().y;
+        return (dx * dx + dy * dy) <= 1e-10;
+    };
+
     auto emitGroup = [&](const char* id, const std::vector<VectorPolyline>& paths, double strokeMm, const char* strokeCol) {
         if (paths.empty() || strokeMm <= 0.01) return;
         oss << "  <g id=\"" << id << "\" fill=\"none\" stroke=\"" << strokeCol
@@ -164,14 +498,17 @@ bool WriteVectorSVG(const VectorScene& scene, const VectorExportOptions& opts, s
             << "\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\n";
         for (const auto& pl : paths) {
             if (pl.pts.size() < 2) continue;
+            const bool closed = isClosedPoly(pl);
+            const size_t emitCount = closed ? (pl.pts.size() - 1) : pl.pts.size();
             oss << "    <path d=\"";
-            for (size_t i = 0; i < pl.pts.size(); ++i) {
+            for (size_t i = 0; i < emitCount; ++i) {
                 const double sx = margin + (pl.pts[i].x - tmp.minX) * scale;
                 // Flip Y so +Y up in 3D maps to up in SVG
                 const double sy = margin + (tmp.maxY - pl.pts[i].y) * scale;
                 oss << (i == 0 ? 'M' : 'L') << FmtNum(sx, 3) << ' ' << FmtNum(sy, 3);
-                if (i + 1 < pl.pts.size()) oss << ' ';
+                if (i + 1 < emitCount) oss << ' ';
             }
+            if (closed) oss << " Z";
             oss << "\"/>\n";
         }
         oss << "  </g>\n";
@@ -229,13 +566,20 @@ bool WriteVectorPDF(const VectorScene& scene, const VectorExportOptions& opts, s
         stream << FmtNum(lineW, 3) << " w\n";
         for (const auto& pl : paths) {
             if (pl.pts.size() < 2) continue;
-            for (size_t i = 0; i < pl.pts.size(); ++i) {
+            bool closed = false;
+            if (pl.pts.size() >= 4) {
+                const double dx = pl.pts.back().x - pl.pts.front().x;
+                const double dy = pl.pts.back().y - pl.pts.front().y;
+                closed = (dx * dx + dy * dy) <= 1e-10;
+            }
+            const size_t emitCount = closed ? (pl.pts.size() - 1) : pl.pts.size();
+            for (size_t i = 0; i < emitCount; ++i) {
                 const double px = marginPt + (pl.pts[i].x - tmp.minX) * scalePt;
                 // PDF native origin is bottom-left (+Y is already UP!)
                 const double py = marginPt + (pl.pts[i].y - tmp.minY) * scalePt;
                 stream << FmtNum(px, 3) << ' ' << FmtNum(py, 3) << (i == 0 ? " m\n" : " l\n");
             }
-            stream << "S\n";
+            stream << (closed ? "s\n" : "S\n");
         }
     };
 
@@ -320,21 +664,40 @@ bool WriteVectorDXF(const VectorScene& scene, const VectorExportOptions& /*opts*
         << "0\nENDSEC\n";
 
     // ENTITIES section (shifted so bottom-left starts cleanly at (0, 0) in exact mm scale)
+    // Multi-point paths emit native R12 POLYLINE/VERTEX/SEQEND so CAD & Illustrator select continuous chains!
     oss << "0\nSECTION\n2\nENTITIES\n";
     auto emitDxfLayer = [&](const char* layerName, const std::vector<VectorPolyline>& paths) {
         for (const auto& pl : paths) {
             if (pl.pts.size() < 2) continue;
-            for (size_t i = 0; i + 1 < pl.pts.size(); ++i) {
-                const double x1 = pl.pts[i].x - tmp.minX;
-                const double y1 = pl.pts[i].y - tmp.minY;
-                const double x2 = pl.pts[i + 1].x - tmp.minX;
-                const double y2 = pl.pts[i + 1].y - tmp.minY;
+            if (pl.pts.size() == 2) {
+                const double x1 = pl.pts[0].x - tmp.minX;
+                const double y1 = pl.pts[0].y - tmp.minY;
+                const double x2 = pl.pts[1].x - tmp.minX;
+                const double y2 = pl.pts[1].y - tmp.minY;
                 const double dx = x2 - x1;
                 const double dy = y2 - y1;
                 if (dx * dx + dy * dy < 1e-10) continue;
                 oss << "0\nLINE\n8\n" << layerName << "\n"
                     << "10\n" << FmtNum(x1, 4) << "\n20\n" << FmtNum(y1, 4) << "\n30\n0\n"
                     << "11\n" << FmtNum(x2, 4) << "\n21\n" << FmtNum(y2, 4) << "\n31\n0\n";
+            } else {
+                bool closed = false;
+                if (pl.pts.size() >= 4) {
+                    const double dx = pl.pts.back().x - pl.pts.front().x;
+                    const double dy = pl.pts.back().y - pl.pts.front().y;
+                    closed = (dx * dx + dy * dy) <= 1e-10;
+                }
+                const size_t emitCount = closed ? (pl.pts.size() - 1) : pl.pts.size();
+                if (emitCount < 2) continue;
+                oss << "0\nPOLYLINE\n8\n" << layerName << "\n"
+                    << "66\n1\n10\n0\n20\n0\n30\n0\n70\n" << (closed ? 1 : 0) << "\n";
+                for (size_t i = 0; i < emitCount; ++i) {
+                    const double vx = pl.pts[i].x - tmp.minX;
+                    const double vy = pl.pts[i].y - tmp.minY;
+                    oss << "0\nVERTEX\n8\n" << layerName << "\n"
+                        << "10\n" << FmtNum(vx, 4) << "\n20\n" << FmtNum(vy, 4) << "\n30\n0\n";
+                }
+                oss << "0\nSEQEND\n8\n" << layerName << "\n";
             }
         }
     };
@@ -387,10 +750,28 @@ bool BuildHiddenLineVectorFromMesh(
     const std::vector<EdgeSeg3d>& edges,
     const CameraSnapshot& camSnap,
     VectorScene& outScene,
-    int zBufRes)
+    int zBufRes,
+    const VectorProgressFn& progressFn,
+    const std::atomic<bool>* cancelFlag,
+    bool* outCanceled)
 {
     outScene = VectorScene{};
+    if (outCanceled) *outCanceled = false;
     if (edges.empty()) return false;
+
+    auto isCanceled = [&]() -> bool {
+        if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
+            if (outCanceled) *outCanceled = true;
+            return true;
+        }
+        return false;
+    };
+    auto report = [&](double p, const wchar_t* stage) {
+        if (progressFn) progressFn(std::clamp(p, 0.0, 1.0), stage);
+    };
+
+    if (isCanceled()) return false;
+    report(0.02, L"計算投影範圍...");
 
     auto sub3 = [](const Vec3d& a, const Vec3d& b) -> Vec3d { return {a.x - b.x, a.y - b.y, a.z - b.z}; };
     auto dot3 = [](const Vec3d& a, const Vec3d& b) -> double { return a.x * b.x + a.y * b.y + a.z * b.z; };
@@ -477,7 +858,7 @@ bool BuildHiddenLineVectorFromMesh(
         growBounds(project(e.a));
         growBounds(project(e.b));
     }
-    if (!anyPt) return false;
+    if (!anyPt || isCanceled()) return false;
 
     const double spanU = std::max(1e-6, maxU - minU);
     const double spanV = std::max(1e-6, maxV - minV);
@@ -498,7 +879,16 @@ bool BuildHiddenLineVectorFromMesh(
     std::vector<float> zSlopeBuf(nPix, 0.0f);
     const double maxSlopeCap = std::max(zSpan * 0.0025, 1e-4);
 
-    for (const auto& tri : triangles) {
+    report(0.08, L"建立高精度深度遮蔽圖...");
+    const size_t nTris = triangles.size();
+    const size_t triProgStride = std::max<size_t>(256, nTris / 40);
+
+    for (size_t ti = 0; ti < nTris; ++ti) {
+        if ((ti & 255u) == 0 && isCanceled()) return false;
+        if (progressFn && (ti % triProgStride == 0) && nTris > 0) {
+            report(0.08 + 0.34 * (static_cast<double>(ti) / static_cast<double>(nTris)), L"建立高精度深度遮蔽圖...");
+        }
+        const auto& tri = triangles[ti];
         const ProjPt p0 = project(tri.p0);
         const ProjPt p1 = project(tri.p1);
         const ProjPt p2 = project(tri.p2);
@@ -556,6 +946,9 @@ bool BuildHiddenLineVectorFromMesh(
         }
     }
 
+    if (isCanceled()) return false;
+    report(0.42, L"裁切可見線段...");
+
     // 3. Test every 3D edge against the Z-buffer using exact per-pixel slope bias (zero behind-shell leak!)
     const float baseEps = static_cast<float>(std::max(zSpan * 0.00025, 1e-4));
 
@@ -589,7 +982,15 @@ bool BuildHiddenLineVectorFromMesh(
     outScene.outerPaths.reserve(edges.size() / 4);
     outScene.innerPaths.reserve(edges.size() / 2);
 
-    for (const auto& edge : edges) {
+    const size_t nEdges = edges.size();
+    const size_t edgeProgStride = std::max<size_t>(256, nEdges / 40);
+
+    for (size_t ei = 0; ei < nEdges; ++ei) {
+        if ((ei & 255u) == 0 && isCanceled()) return false;
+        if (progressFn && (ei % edgeProgStride == 0) && nEdges > 0) {
+            report(0.42 + 0.44 * (static_cast<double>(ei) / static_cast<double>(nEdges)), L"裁切可見線段...");
+        }
+        const auto& edge = edges[ei];
         const ProjPt pa = project(edge.a);
         const ProjPt pb = project(edge.b);
         if (!pa.valid || !pb.valid) continue;
@@ -654,7 +1055,10 @@ bool BuildHiddenLineVectorFromMesh(
         flushRun();
     }
 
-    outScene.ComputeBounds();
+    if (isCanceled()) return false;
+    report(0.88, L"縫合連續曲線與簡化節點...");
+    outScene.Optimize();
+    report(1.0, L"向量計算完成");
     return !outScene.Empty();
 }
 
@@ -754,23 +1158,50 @@ struct HlrCallCtx {
     const CameraSnapshot* camSnap = nullptr;
     double defl = 0.05;
     VectorScene* outScene = nullptr;
+    const VectorProgressFn* progressFn = nullptr;
+    const std::atomic<bool>* cancelFlag = nullptr;
+    bool* outCanceled = nullptr;
 };
+
+static bool IsHlrCanceled(const HlrCallCtx* ctx) {
+    if (ctx && ctx->cancelFlag && ctx->cancelFlag->load(std::memory_order_relaxed)) {
+        if (ctx->outCanceled) *(ctx->outCanceled) = true;
+        return true;
+    }
+    return false;
+}
+
+static void ReportHlrProgress(const HlrCallCtx* ctx, double p, const wchar_t* stage) {
+    if (ctx && ctx->progressFn && *(ctx->progressFn)) {
+        (*(ctx->progressFn))(std::clamp(p, 0.0, 1.0), stage);
+    }
+}
 
 static bool RunExactHlrBody(void* raw) {
     auto* ctx = static_cast<HlrCallCtx*>(raw);
     *(ctx->outScene) = VectorScene{};
     try {
+        if (IsHlrCanceled(ctx)) return false;
+        ReportHlrProgress(ctx, 0.12, L"解析 B-Rep 精確隱藏線...");
         Handle(HLRBRep_Algo) hlr = new HLRBRep_Algo();
         hlr->Add(*(ctx->sceneComp));
         hlr->Projector(*(ctx->proj));
         hlr->Update();
+        if (IsHlrCanceled(ctx)) return false;
+        ReportHlrProgress(ctx, 0.48, L"計算遮蔽交線...");
         hlr->Hide();
+        if (IsHlrCanceled(ctx)) return false;
 
+        ReportHlrProgress(ctx, 0.72, L"擷取可見輪廓與特徵線...");
         HLRBRep_HLRToShape hlrToShape(hlr);
         DiscretizeCompoundToPolylines(hlrToShape.OutLineVCompound(), ctx->defl, ctx->outScene->outerPaths);
         DiscretizeCompoundToPolylines(hlrToShape.VCompound(), ctx->defl, ctx->outScene->innerPaths);
         DiscretizeCompoundToPolylines(hlrToShape.Rg1LineVCompound(), ctx->defl, ctx->outScene->innerPaths);
-        ctx->outScene->ComputeBounds();
+        if (IsHlrCanceled(ctx)) return false;
+
+        ReportHlrProgress(ctx, 0.88, L"縫合連續曲線與簡化節點...");
+        ctx->outScene->Optimize();
+        ReportHlrProgress(ctx, 0.96, L"隱藏線計算完成");
         return !ctx->outScene->Empty();
     } catch (...) {
         *(ctx->outScene) = VectorScene{};
@@ -782,11 +1213,15 @@ static bool RunPolyHlrDirectBody(void* raw) {
     auto* ctx = static_cast<HlrCallCtx*>(raw);
     *(ctx->outScene) = VectorScene{};
     try {
+        if (IsHlrCanceled(ctx)) return false;
+        ReportHlrProgress(ctx, 0.12, L"載入多邊形隱藏線引擎...");
         Handle(HLRBRep_PolyAlgo) polyAlgo = new HLRBRep_PolyAlgo();
         polyAlgo->Load(*(ctx->sceneComp));
         polyAlgo->Projector(*(ctx->proj));
         polyAlgo->Update();
+        if (IsHlrCanceled(ctx)) return false;
 
+        ReportHlrProgress(ctx, 0.45, L"擷取可見線段...");
         // Direct BiPoint visible-segment extraction (skips creating hundreds of thousands of TopoDS_Edges!)
         const HLRAlgo_Projector& prj = polyAlgo->Projector();
         HLRAlgo_EdgeIterator it;
@@ -794,7 +1229,12 @@ static bool RunPolyHlrDirectBody(void* raw) {
         TopoDS_Shape sRef;
         bool reg1 = false, regn = false, outl = false, intl = false;
 
+        size_t iterCount = 0;
         for (polyAlgo->InitHide(); polyAlgo->MoreHide(); polyAlgo->NextHide()) {
+            if ((++iterCount & 511u) == 0 && IsHlrCanceled(ctx)) {
+                *(ctx->outScene) = VectorScene{};
+                return false;
+            }
             HLRAlgo_BiPoint::PointsT& pts = polyAlgo->Hide(status, sRef, reg1, regn, outl, intl);
             if (intl) continue; // Skip internal triangulation diagonals
 
@@ -822,7 +1262,13 @@ static bool RunPolyHlrDirectBody(void* raw) {
             }
         }
 
-        ctx->outScene->ComputeBounds();
+        if (IsHlrCanceled(ctx)) {
+            *(ctx->outScene) = VectorScene{};
+            return false;
+        }
+        ReportHlrProgress(ctx, 0.86, L"縫合連續曲線與簡化節點...");
+        ctx->outScene->Optimize();
+        ReportHlrProgress(ctx, 0.96, L"隱藏線計算完成");
         return !ctx->outScene->Empty();
     } catch (...) {
         *(ctx->outScene) = VectorScene{};
@@ -834,6 +1280,9 @@ static bool RunSoftwareZBufferHlrBody(void* raw) {
     auto* ctx = static_cast<HlrCallCtx*>(raw);
     *(ctx->outScene) = VectorScene{};
     try {
+        if (IsHlrCanceled(ctx)) return false;
+        ReportHlrProgress(ctx, 0.05, L"蒐集可見零件網格與特徵邊...");
+
         const CameraSnapshot& cam = *(ctx->camSnap);
         const gp_Pnt eyePnt(cam.eyeX, cam.eyeY, cam.eyeZ);
         const gp_Pnt cenPnt(cam.cenX, cam.cenY, cam.cenZ);
@@ -870,7 +1319,18 @@ static bool RunSoftwareZBufferHlrBody(void* raw) {
             return (static_cast<uint64_t>(lo) << 32) | static_cast<uint64_t>(hi);
         };
 
-        for (const auto& shape : *(ctx->visibleShapes)) {
+        const size_t totalShapes = ctx->visibleShapes->size();
+        const size_t shapeProgStride = std::max<size_t>(1, totalShapes / 30);
+
+        for (size_t si = 0; si < totalShapes; ++si) {
+            if (IsHlrCanceled(ctx)) return false;
+            if ((si % shapeProgStride) == 0 && totalShapes > 0) {
+                ReportHlrProgress(
+                    ctx,
+                    0.05 + 0.27 * (static_cast<double>(si) / static_cast<double>(totalShapes)),
+                    L"蒐集可見零件網格與特徵邊...");
+            }
+            const auto& shape = (*(ctx->visibleShapes))[si];
             if (shape.IsNull()) continue;
 
             // Per-part quantized vertex weld for clean curved-surface silhouette edge detection
@@ -954,8 +1414,8 @@ static bool RunSoftwareZBufferHlrBody(void* raw) {
                 }
             }
 
-            // 2. Gather crisp B-Rep edges (preferring existing mesh PolygonOnTriangulation / Polygon3D for speed)
-            TopTools_IndexedDataMapOfShapeListOfShape edgeFaces;
+            // 2. Gather crisp B-Rep edges (OCCT 8.0 native NCollection container, zero deprecation warnings!)
+            NCollection_IndexedDataMap<TopoDS_Shape, NCollection_List<TopoDS_Shape>, TopTools_ShapeMapHasher> edgeFaces;
             TopExp::MapShapesAndAncestors(shape, TopAbs_EDGE, TopAbs_FACE, edgeFaces);
             const bool hasBRepEdges = (edgeFaces.Extent() > 0);
 
@@ -1047,8 +1507,16 @@ static bool RunSoftwareZBufferHlrBody(void* raw) {
             }
         }
 
-        if (edges.empty()) return false;
-        return BuildHiddenLineVectorFromMesh(triangles, edges, cam, *(ctx->outScene), 2560);
+        if (edges.empty() || IsHlrCanceled(ctx)) return false;
+
+        VectorProgressFn mappedProg;
+        if (ctx->progressFn && *(ctx->progressFn)) {
+            mappedProg = [ctx](double p, const wchar_t* stg) {
+                ReportHlrProgress(ctx, 0.32 + p * 0.64, stg);
+            };
+        }
+        return BuildHiddenLineVectorFromMesh(
+            triangles, edges, cam, *(ctx->outScene), 2560, mappedProg, ctx->cancelFlag, ctx->outCanceled);
     } catch (...) {
         *(ctx->outScene) = VectorScene{};
         return false;
@@ -1060,15 +1528,24 @@ bool ExtractVectorSceneHLR(
     const CameraSnapshot& camSnap,
     bool preferPolyAlgo,
     VectorScene& outScene,
-    std::wstring& outError)
+    std::wstring& outError,
+    const VectorProgressFn& progressFn,
+    const std::atomic<bool>* cancelFlag,
+    bool* outCanceled)
 {
     outScene = VectorScene{};
     outError.clear();
+    if (outCanceled) *outCanceled = false;
 
     if (visibleShapes.empty()) {
         outError = L"畫面上目前沒有顯示任何零件。";
         return false;
     }
+    if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
+        if (outCanceled) *outCanceled = true;
+        return false;
+    }
+    if (progressFn) progressFn(0.02, L"初始化投影視角...");
 
     // Build HLRAlgo_Projector aligned identically to the active 3D viewport camera
     gp_Pnt eye(camSnap.eyeX, camSnap.eyeY, camSnap.eyeZ);
@@ -1111,6 +1588,7 @@ bool ExtractVectorSceneHLR(
         return false;
     }
 
+    bool canceledLocal = false;
     HlrCallCtx ctx;
     ctx.visibleShapes = &visibleShapes;
     ctx.sceneComp = &sceneComp;
@@ -1118,22 +1596,31 @@ bool ExtractVectorSceneHLR(
     ctx.camSnap = &camSnap;
     ctx.defl = std::clamp(camSnap.focusDist * 0.00045, 0.015, 0.25);
     ctx.outScene = &outScene;
+    ctx.progressFn = progressFn ? &progressFn : nullptr;
+    ctx.cancelFlag = cancelFlag;
+    ctx.outCanceled = &canceledLocal;
 
     bool ok = false;
 
     // Tier 1: Exact Analytical OCCT HLR (only for small clean B-Rep models <= 15 parts & <= 250 faces)
-    if (!preferPolyAlgo && added <= 15 && totalFaces <= 250) {
+    if (!preferPolyAlgo && added <= 15 && totalFaces <= 250 && !canceledLocal) {
         ok = InvokeWithSehGuard(RunExactHlrBody, &ctx);
     }
 
     // Tier 2: Fast Direct-BiPoint OCCT Polyhedral HLR (medium assemblies <= 150 parts & <= 2500 faces)
-    if (!ok && added <= 150 && totalFaces <= 2500) {
+    if (!ok && !canceledLocal && added <= 150 && totalFaces <= 2500) {
         ok = InvokeWithSehGuard(RunPolyHlrDirectBody, &ctx);
     }
 
     // Tier 3: Pure-C++ Software Z-Buffer Hidden-Line Vectorizer (1000+ part assemblies & universal crash-proof fallback!)
-    if (!ok) {
+    if (!ok && !canceledLocal) {
         ok = InvokeWithSehGuard(RunSoftwareZBufferHlrBody, &ctx);
+    }
+
+    if (canceledLocal || (cancelFlag && cancelFlag->load(std::memory_order_relaxed))) {
+        if (outCanceled) *outCanceled = true;
+        outScene = VectorScene{};
+        return false;
     }
 
     if (!ok || outScene.Empty()) {

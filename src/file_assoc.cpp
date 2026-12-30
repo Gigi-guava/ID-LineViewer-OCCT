@@ -179,6 +179,26 @@ bool LoadUserPreferences(UserPreferences& prefs) {
     if (RegGetDword(hKey, L"BgPreset", v))          prefs.bgPreset = std::clamp(static_cast<int>(v), 0, 4);
     if (RegGetDword(hKey, L"TransparentExport", v)) prefs.transparentExport = (v != 0);
     if (RegGetDword(hKey, L"PureLineArtExport", v)) prefs.pureLineArtExport = (v != 0);
+
+    DWORD wx = 0, wy = 0, ww = 0, wh = 0;
+    if (RegGetDword(hKey, L"WinX", wx) && RegGetDword(hKey, L"WinY", wy) &&
+        RegGetDword(hKey, L"WinW", ww) && RegGetDword(hKey, L"WinH", wh)) {
+        const int w = static_cast<int>(static_cast<int32_t>(ww));
+        const int h = static_cast<int>(static_cast<int32_t>(wh));
+        if (w >= 640 && h >= 420 && w <= 16384 && h <= 16384) {
+            prefs.hasWindowRect = true;
+            prefs.winX = static_cast<int>(static_cast<int32_t>(wx));
+            prefs.winY = static_cast<int>(static_cast<int32_t>(wy));
+            prefs.winW = w;
+            prefs.winH = h;
+        }
+    }
+    if (RegGetDword(hKey, L"WinMaximized", v))      prefs.winMaximized = (v != 0);
+    if (RegGetDword(hKey, L"ShowPartsPanel", v))    prefs.showPartsPanel = (v != 0);
+    if (RegGetDword(hKey, L"PartsPanelLogicalW", v)) {
+        prefs.partsPanelLogicalW = std::clamp(static_cast<int>(v), 220, 520);
+    }
+
     RegCloseKey(hKey);
     return true;
 }
@@ -198,6 +218,17 @@ void SaveUserPreferences(const UserPreferences& prefs) {
     RegSetDword(hKey, L"BgPreset",          static_cast<DWORD>(std::clamp(prefs.bgPreset, 0, 4)));
     RegSetDword(hKey, L"TransparentExport", prefs.transparentExport ? 1u : 0u);
     RegSetDword(hKey, L"PureLineArtExport", prefs.pureLineArtExport ? 1u : 0u);
+
+    if (prefs.hasWindowRect && prefs.winW >= 640 && prefs.winH >= 420) {
+        RegSetDword(hKey, L"WinX", static_cast<DWORD>(static_cast<int32_t>(prefs.winX)));
+        RegSetDword(hKey, L"WinY", static_cast<DWORD>(static_cast<int32_t>(prefs.winY)));
+        RegSetDword(hKey, L"WinW", static_cast<DWORD>(static_cast<int32_t>(prefs.winW)));
+        RegSetDword(hKey, L"WinH", static_cast<DWORD>(static_cast<int32_t>(prefs.winH)));
+    }
+    RegSetDword(hKey, L"WinMaximized",       prefs.winMaximized ? 1u : 0u);
+    RegSetDword(hKey, L"ShowPartsPanel",     prefs.showPartsPanel ? 1u : 0u);
+    RegSetDword(hKey, L"PartsPanelLogicalW", static_cast<DWORD>(std::clamp(prefs.partsPanelLogicalW, 220, 520)));
+
     RegCloseKey(hKey);
 }
 

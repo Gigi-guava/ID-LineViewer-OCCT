@@ -9,6 +9,11 @@ find_package(ZLIB REQUIRED)
 
 add_executable(ID_LineViewer_Core WIN32
     src/main.cpp
+    src/lineart_engine.cpp
+    src/measure_engine.cpp
+    src/model_loader.cpp
+    src/model_tree.cpp
+    src/ui_panels.cpp
     src/vector_export.cpp
     src/mesh_3mf.cpp
     src/file_assoc.cpp

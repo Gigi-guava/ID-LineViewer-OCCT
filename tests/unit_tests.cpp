@@ -3,13 +3,21 @@
 
 #include <zlib.h>
 
-#include <cassert>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <string>
 #include <vector>
+
+#define CHECK(expr)                                                                         \
+    do {                                                                                    \
+        if (!(expr)) {                                                                      \
+            std::cerr << "[FAIL] " << __FILE__ << ":" << __LINE__ << ": " #expr << "\n";    \
+            std::abort();                                                                   \
+        }                                                                                   \
+    } while (0)
 
 static void AppendLE16(std::vector<uint8_t>& buf, uint16_t v) {
     buf.push_back(static_cast<uint8_t>(v & 0xFF));
@@ -30,14 +38,14 @@ static std::vector<uint8_t> BuildSyntheticZip(const std::string& entryName, cons
         method = 8;
         z_stream zs = {};
         int rc = deflateInit2(&zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY);
-        assert(rc == Z_OK);
+        CHECK(rc == Z_OK);
         compData.resize(payload.size() + 64);
         zs.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(payload.data()));
         zs.avail_in = static_cast<uInt>(payload.size());
         zs.next_out = compData.data();
         zs.avail_out = static_cast<uInt>(compData.size());
         rc = ::deflate(&zs, Z_FINISH);
-        assert(rc == Z_STREAM_END);
+        CHECK(rc == Z_STREAM_END);
         compData.resize(zs.total_out);
         deflateEnd(&zs);
     } else {
@@ -107,11 +115,11 @@ static void TestVectorExporters() {
     scene.innerPaths.push_back({{{50.0, 10.0}, {50.0, 40.0}}});
     scene.ComputeBounds();
 
-    assert(scene.hasBounds);
-    assert(std::fabs(scene.minX - 0.0) < 1e-9);
-    assert(std::fabs(scene.maxX - 100.0) < 1e-9);
-    assert(std::fabs(scene.maxY - 50.0) < 1e-9);
-    assert(scene.TotalSegments() == 6);
+    CHECK(scene.hasBounds);
+    CHECK(std::fabs(scene.minX - 0.0) < 1e-9);
+    CHECK(std::fabs(scene.maxX - 100.0) < 1e-9);
+    CHECK(std::fabs(scene.maxY - 50.0) < 1e-9);
+    CHECK(scene.TotalSegments() == 6);
 
     idlv::VectorExportOptions opts;
     opts.outerWidthPx = 4.0f;
@@ -120,25 +128,25 @@ static void TestVectorExporters() {
     opts.bgR = 255; opts.bgG = 255; opts.bgB = 255;
 
     std::string svg;
-    assert(idlv::WriteVectorSVG(scene, opts, svg));
-    assert(svg.find("<svg ") != std::string::npos);
-    assert(svg.find("id=\"outer-silhouette\"") != std::string::npos);
-    assert(svg.find("id=\"feature-edges\"") != std::string::npos);
-    assert(svg.find("#FFFFFF") != std::string::npos);
-    assert(svg.find("</svg>") != std::string::npos);
+    CHECK(idlv::WriteVectorSVG(scene, opts, svg));
+    CHECK(svg.find("<svg ") != std::string::npos);
+    CHECK(svg.find("id=\"outer-silhouette\"") != std::string::npos);
+    CHECK(svg.find("id=\"feature-edges\"") != std::string::npos);
+    CHECK(svg.find("#FFFFFF") != std::string::npos);
+    CHECK(svg.find("</svg>") != std::string::npos);
 
     std::string pdf;
-    assert(idlv::WriteVectorPDF(scene, opts, pdf));
-    assert(pdf.rfind("%PDF-1.4", 0) == 0);
-    assert(pdf.find("xref\n0 5\n") != std::string::npos);
-    assert(pdf.find("%%EOF") != std::string::npos);
+    CHECK(idlv::WriteVectorPDF(scene, opts, pdf));
+    CHECK(pdf.rfind("%PDF-1.4", 0) == 0);
+    CHECK(pdf.find("xref\n0 5\n") != std::string::npos);
+    CHECK(pdf.find("%%EOF") != std::string::npos);
 
     std::string dxf;
-    assert(idlv::WriteVectorDXF(scene, opts, dxf));
-    assert(dxf.find("AC1009") != std::string::npos);
-    assert(dxf.find("OUTER_SILHOUETTE") != std::string::npos);
-    assert(dxf.find("FEATURE_EDGES") != std::string::npos);
-    assert(dxf.find("EOF") != std::string::npos);
+    CHECK(idlv::WriteVectorDXF(scene, opts, dxf));
+    CHECK(dxf.find("AC1009") != std::string::npos);
+    CHECK(dxf.find("OUTER_SILHOUETTE") != std::string::npos);
+    CHECK(dxf.find("FEATURE_EDGES") != std::string::npos);
+    CHECK(dxf.find("EOF") != std::string::npos);
 
     std::cout << "[PASS] Vector SVG/PDF/DXF exporters verified\n";
 }
@@ -182,18 +190,18 @@ static void Test3MFParserAndZip() {
         auto zip = BuildSyntheticZip("3D/3dmodel.model", xml, useDeflate);
         std::vector<idlv::MeshPartData> parts;
         std::string err;
-        assert(idlv::Load3MFFromMemory(zip.data(), zip.size(), parts, err));
-        assert(parts.size() == 1);
-        assert(parts[0].name == "Housing");
-        assert(parts[0].hasColor);
-        assert(parts[0].r == 0xF2 && parts[0].g == 0x5C && parts[0].b == 0x19);
-        assert(parts[0].vertices.size() == 4);
-        assert(parts[0].triangles.size() == 4);
+        CHECK(idlv::Load3MFFromMemory(zip.data(), zip.size(), parts, err));
+        CHECK(parts.size() == 1);
+        CHECK(parts[0].name == "Housing");
+        CHECK(parts[0].hasColor);
+        CHECK(parts[0].r == 0xF2 && parts[0].g == 0x5C && parts[0].b == 0x19);
+        CHECK(parts[0].vertices.size() == 4);
+        CHECK(parts[0].triangles.size() == 4);
         // Unit is centimeter (x10 mm) + translation +5 cm = +50 mm!
-        assert(std::fabs(parts[0].vertices[0].x - 50.0) < 1e-6);
-        assert(std::fabs(parts[0].vertices[1].x - 60.0) < 1e-6);
-        assert(std::fabs(parts[0].vertices[2].y - 20.0) < 1e-6);
-        assert(std::fabs(parts[0].vertices[3].z - 30.0) < 1e-6);
+        CHECK(std::fabs(parts[0].vertices[0].x - 50.0) < 1e-6);
+        CHECK(std::fabs(parts[0].vertices[1].x - 60.0) < 1e-6);
+        CHECK(std::fabs(parts[0].vertices[2].y - 20.0) < 1e-6);
+        CHECK(std::fabs(parts[0].vertices[3].z - 30.0) < 1e-6);
     }
 
     std::cout << "[PASS] 3MF ZIP (STORED + DEFLATE) & XML transform/unit/color parser verified\n";
@@ -229,33 +237,102 @@ static void TestSoftwareZBufferHLR() {
         cam.focusDist = 300.0;
 
         idlv::VectorScene scene;
-        assert(idlv::BuildHiddenLineVectorFromMesh(tris, edges, cam, scene, 512));
-        assert(!scene.outerPaths.empty());
+        int progressCalls = 0;
+        double lastProg = -1.0;
+        std::atomic<bool> cancelFlag{false};
+        bool canceled = false;
+        CHECK(idlv::BuildHiddenLineVectorFromMesh(
+            tris, edges, cam, scene, 512,
+            [&](double p, const wchar_t*) {
+                ++progressCalls;
+                CHECK(p >= lastProg - 1e-6);
+                lastProg = p;
+            },
+            &cancelFlag, &canceled));
+        CHECK(!canceled);
+        CHECK(progressCalls >= 3);
+        CHECK(!scene.outerPaths.empty());
+        // The 4 connected outer edges of the square front plate should chain into 1 closed loop!
+        CHECK(scene.outerPaths.size() == 1);
+        CHECK(scene.outerPaths[0].pts.size() == 5);
         // Only the 2 visible wings of edge #3; both deep hidden edge #1 AND thin-shell bracket #2 are 100% culled!
-        assert(scene.innerPaths.size() == 2);
+        CHECK(scene.innerPaths.size() == 2);
 
         for (const auto& pl : scene.innerPaths) {
-            assert(pl.pts.size() == 2);
-            assert(std::fabs(0.5 * (pl.pts[0].x + pl.pts[1].x)) > 20.0);
+            CHECK(pl.pts.size() == 2);
+            CHECK(std::fabs(0.5 * (pl.pts[0].x + pl.pts[1].x)) > 20.0);
             (void)pl;
         }
 
         std::string svg, pdf, dxf;
         idlv::VectorExportOptions opts;
-        assert(idlv::WriteVectorSVG(scene, opts, svg));
-        assert(idlv::WriteVectorPDF(scene, opts, pdf));
-        assert(idlv::WriteVectorDXF(scene, opts, dxf));
-        assert(svg.find("outer-silhouette") != std::string::npos);
-        assert(svg.find("feature-edges") != std::string::npos);
-        assert(dxf.find("OUTER_SILHOUETTE") != std::string::npos);
+        CHECK(idlv::WriteVectorSVG(scene, opts, svg));
+        CHECK(idlv::WriteVectorPDF(scene, opts, pdf));
+        CHECK(idlv::WriteVectorDXF(scene, opts, dxf));
+        CHECK(svg.find("outer-silhouette") != std::string::npos);
+        CHECK(svg.find(" Z\"") != std::string::npos);
+        CHECK(svg.find("feature-edges") != std::string::npos);
+        CHECK(dxf.find("OUTER_SILHOUETTE") != std::string::npos);
+        CHECK(dxf.find("POLYLINE") != std::string::npos);
+        CHECK(dxf.find("SEQEND") != std::string::npos);
+
+        // Verify instant cancellation via atomic flag
+        std::atomic<bool> preCancel{true};
+        bool wasCanceled = false;
+        idlv::VectorScene canceledScene;
+        const bool okCancel = idlv::BuildHiddenLineVectorFromMesh(
+            tris, edges, cam, canceledScene, 512, nullptr, &preCancel, &wasCanceled);
+        CHECK(!okCancel);
+        CHECK(wasCanceled);
+        CHECK(canceledScene.Empty());
     }
 
-    std::cout << "[PASS] Software Z-Buffer HLR (thin-shell occlusion, split edges, ortho+persp) verified\n";
+    std::cout << "[PASS] Software Z-Buffer HLR (thin-shell occlusion, chaining, progress, cancel) verified\n";
+}
+
+static void TestPolylineOptimization() {
+    // 1. 10 collinear segments (plus reversed duplicates) should collapse into 1 single 2-point line!
+    std::vector<idlv::VectorPolyline> collinear;
+    for (int i = 0; i < 10; ++i) {
+        const double x0 = static_cast<double>(i) * 10.0;
+        const double x1 = static_cast<double>(i + 1) * 10.0;
+        collinear.push_back({{{x0, 5.0}, {x1, 5.0}}});
+        collinear.push_back({{{x1, 5.0}, {x0, 5.0}}}); // exact reversed duplicate
+    }
+    idlv::OptimizeVectorPolylines(collinear, 0.05, 0.01);
+    CHECK(collinear.size() == 1);
+    CHECK(collinear[0].pts.size() == 2);
+    const double minX = std::min(collinear[0].pts[0].x, collinear[0].pts[1].x);
+    const double maxX = std::max(collinear[0].pts[0].x, collinear[0].pts[1].x);
+    CHECK(std::fabs(minX - 0.0) < 1e-6);
+    CHECK(std::fabs(maxX - 100.0) < 1e-6);
+    (void)minX;
+    (void)maxX;
+
+    // 2. Closed square built from 8 scrambled half-edges should chain into 1 closed 5-point loop preserving corners!
+    std::vector<idlv::VectorPolyline> square = {
+        {{{0, 0}, {50, 0}}},
+        {{{100, 50}, {100, 100}}},
+        {{{50, 0}, {100, 0}}},
+        {{{0, 100}, {0, 50}}},
+        {{{100, 0}, {100, 50}}},
+        {{{50, 100}, {0, 100}}},
+        {{{100, 100}, {50, 100}}},
+        {{{0, 50}, {0, 0}}},
+    };
+    idlv::OptimizeVectorPolylines(square, 0.05, 0.01);
+    CHECK(square.size() == 1);
+    CHECK(square[0].pts.size() == 5);
+    CHECK(std::fabs(square[0].pts.front().x - square[0].pts.back().x) < 1e-6);
+    CHECK(std::fabs(square[0].pts.front().y - square[0].pts.back().y) < 1e-6);
+
+    std::cout << "[PASS] Polyline chaining, deduplication & Douglas-Peucker simplification verified\n";
 }
 
 int main() {
     TestVectorExporters();
     Test3MFParserAndZip();
+    TestPolylineOptimization();
     TestSoftwareZBufferHLR();
     std::cout << "ALL HEADLESS UNIT TESTS PASSED!\n";
     return 0;

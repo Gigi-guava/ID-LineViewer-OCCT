@@ -15,6 +15,16 @@ struct UserPreferences {
     int bgPreset = 0;          // ViewportBgPreset
     bool transparentExport = false;
     bool pureLineArtExport = false;
+
+    // Window & panel layout persistence (restored safely with multi-monitor clamping)
+    bool hasWindowRect = false;
+    int winX = 0;
+    int winY = 0;
+    int winW = 1400;
+    int winH = 880;
+    bool winMaximized = false;
+    bool showPartsPanel = false;
+    int partsPanelLogicalW = 300;
 };
 
 // Resolves the user-facing root launcher (..\ID_LineViewer.exe if present, else current EXE)
