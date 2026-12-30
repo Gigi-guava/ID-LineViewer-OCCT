@@ -261,6 +261,7 @@ enum class TopBarItemId {
     BtnLeft,
     BtnTop,
     BtnPerspective,
+    BtnMeasure,
     BtnPartsToggle,
     BtnCopyImage
 };
@@ -446,6 +447,7 @@ struct TopBarLayout {
     UiRect btnLeft;
     UiRect btnTop;
     UiRect btnPerspective;
+    UiRect btnMeasure;
     UiRect btnPartsToggle;
     UiRect btnCopyImage;
 };
@@ -569,9 +571,11 @@ struct AppState {
 
     // Creo-style 3D Measure Mode state
     bool measureMode = false;
+    bool measureWholeAsm = false;
     MeasureTool measureTool = MeasureTool::Distance;
     bool measureShowBBox = false;
     std::vector<int> measureTargetParts;
+    std::vector<int> measureLazySubParts;
     std::wstring measurePartTitle;
     std::vector<uint8_t> measureSavedVis;
     bool measureSavedLineArtMode = true;
@@ -751,7 +755,7 @@ static bool HasVisibleTranslucentPart() {
         const auto& p = g_app.parts[static_cast<size_t>(i)];
         if (!p.visible) continue;
         if (p.userTransparent) return true;
-        if (g_app.measureMode &&
+        if (g_app.measureMode && !g_app.measureWholeAsm &&
             std::find(g_app.measureTargetParts.begin(), g_app.measureTargetParts.end(), i) == g_app.measureTargetParts.end()) {
             return true;
         }
@@ -3089,7 +3093,7 @@ static void ApplyShapeAppearance(bool recomputeGeometry, bool updateComposite) {
                 p.appearanceDirty = true;
                 continue;
             }
-            const bool isGhost = g_app.measureMode &&
+            const bool isGhost = g_app.measureMode && !g_app.measureWholeAsm &&
                                  (std::find(g_app.measureTargetParts.begin(), g_app.measureTargetParts.end(), i) ==
                                   g_app.measureTargetParts.end());
             bool needRedisp = false;
@@ -3236,6 +3240,7 @@ static int CountVisibleParts() {
 static void PushHistorySnapshot(const std::wstring& label);
 static bool IsMeasureTargetPart(int partIdx);
 static void ActivateMeasureSelectionModes();
+static void RebuildMeasureBBoxVisual();
 
 // O(K_changed) instant visibility toggle: zero BRepBndLib, zero compound rebuild, zero VBO re-upload!
 static void SyncPartsVisibilityFast(
@@ -3278,6 +3283,9 @@ static void SyncPartsVisibilityFast(
 
         if (g_app.measureMode) {
             ActivateMeasureSelectionModes();
+            if (g_app.measureWholeAsm && g_app.measureShowBBox) {
+                RebuildMeasureBBoxVisual();
+            }
         }
 
         if (refitCamera && visCount > 0) {
@@ -3805,28 +3813,42 @@ static void RebuildMeasureBBoxVisual() {
     RemoveAisVector(g_app.measureBBoxAis);
     g_app.measureHasBBox = false;
     g_app.measureBBoxDX = g_app.measureBBoxDY = g_app.measureBBoxDZ = 0.0;
-    if (!g_app.measureMode || g_app.context.IsNull() || g_app.measureTargetParts.empty()) return;
+    if (!g_app.measureMode || g_app.context.IsNull() ||
+        (!g_app.measureWholeAsm && g_app.measureTargetParts.empty())) {
+        return;
+    }
 
     SafeInvoke([&]() {
-        BRep_Builder b;
-        TopoDS_Compound comp;
-        b.MakeCompound(comp);
+        Bnd_Box bb;
         int cnt = 0;
         const int nParts = static_cast<int>(g_app.parts.size());
-        for (int idx : g_app.measureTargetParts) {
-            if (idx >= 0 && idx < nParts && !g_app.parts[static_cast<size_t>(idx)].shape.IsNull()) {
-                b.Add(comp, g_app.parts[static_cast<size_t>(idx)].shape);
-                ++cnt;
+        if (g_app.measureWholeAsm) {
+            for (int i = 0; i < nParts; ++i) {
+                const auto& p = g_app.parts[static_cast<size_t>(i)];
+                if (p.visible && !p.shape.IsNull()) {
+                    BRepBndLib::Add(p.shape, bb, Standard_True);
+                    ++cnt;
+                }
             }
-        }
-        if (cnt == 0) return;
+            if (cnt == 0 || bb.IsVoid()) return;
+        } else {
+            BRep_Builder b;
+            TopoDS_Compound comp;
+            b.MakeCompound(comp);
+            for (int idx : g_app.measureTargetParts) {
+                if (idx >= 0 && idx < nParts && !g_app.parts[static_cast<size_t>(idx)].shape.IsNull()) {
+                    b.Add(comp, g_app.parts[static_cast<size_t>(idx)].shape);
+                    ++cnt;
+                }
+            }
+            if (cnt == 0) return;
 
-        Bnd_Box bb;
-        BRepBndLib::AddOptimal(comp, bb, Standard_True, Standard_False);
-        if (bb.IsVoid()) {
-            BRepBndLib::Add(comp, bb);
+            BRepBndLib::AddOptimal(comp, bb, Standard_True, Standard_False);
+            if (bb.IsVoid()) {
+                BRepBndLib::Add(comp, bb);
+            }
+            if (bb.IsVoid()) return;
         }
-        if (bb.IsVoid()) return;
 
         double x1, y1, z1, x2, y2, z2;
         bb.Get(x1, y1, z1, x2, y2, z2);
@@ -3942,45 +3964,69 @@ static void ClearMeasureEntities(bool redraw = true) {
 }
 
 static bool IsMeasureTargetPart(int partIdx) {
+    if (partIdx < 0 || partIdx >= static_cast<int>(g_app.parts.size())) return false;
+    if (g_app.measureWholeAsm) {
+        return g_app.parts[static_cast<size_t>(partIdx)].visible;
+    }
     return std::find(g_app.measureTargetParts.begin(), g_app.measureTargetParts.end(), partIdx) !=
            g_app.measureTargetParts.end();
+}
+
+static void ActivateMeasureSubModesForPart(const Handle(AIS_ColoredShape)& ais) {
+    if (g_app.context.IsNull() || ais.IsNull()) return;
+    switch (g_app.measureTool) {
+        case MeasureTool::Distance:
+            g_app.context->Activate(ais, AIS_Shape::SelectionMode(TopAbs_VERTEX), Standard_False);
+            g_app.context->Activate(ais, AIS_Shape::SelectionMode(TopAbs_EDGE), Standard_False);
+            g_app.context->Activate(ais, AIS_Shape::SelectionMode(TopAbs_FACE), Standard_False);
+            break;
+        case MeasureTool::Radius:
+            g_app.context->Activate(ais, AIS_Shape::SelectionMode(TopAbs_EDGE), Standard_False);
+            g_app.context->Activate(ais, AIS_Shape::SelectionMode(TopAbs_FACE), Standard_False);
+            break;
+        case MeasureTool::Length:
+            g_app.context->Activate(ais, AIS_Shape::SelectionMode(TopAbs_EDGE), Standard_False);
+            break;
+        case MeasureTool::Angle:
+            g_app.context->Activate(ais, AIS_Shape::SelectionMode(TopAbs_FACE), Standard_False);
+            g_app.context->Activate(ais, AIS_Shape::SelectionMode(TopAbs_EDGE), Standard_False);
+            break;
+    }
 }
 
 static void ActivateMeasureSelectionModes() {
     if (g_app.context.IsNull()) return;
     const int nParts = static_cast<int>(g_app.parts.size());
     SafeInvoke([&]() {
+        g_app.measureLazySubParts.clear();
+        if (g_app.measureWholeAsm) {
+            // Whole-Assembly Measure Mode: keep lightweight Mode 0 (TopAbs_SHAPE) active on all visible
+            // parts for instant entry even on 1000+ part assemblies; sub-shape modes activate lazily on hover/click!
+            for (int i = 0; i < nParts; ++i) {
+                auto& p = g_app.parts[static_cast<size_t>(i)];
+                if (p.aisShape.IsNull()) continue;
+                g_app.context->Deactivate(p.aisShape);
+                if (p.displayed && p.visible) {
+                    g_app.context->Activate(p.aisShape, 0, Standard_False);
+                }
+            }
+            return;
+        }
         for (int i = 0; i < nParts; ++i) {
             auto& p = g_app.parts[static_cast<size_t>(i)];
             if (p.aisShape.IsNull()) continue;
             // Always deactivate non-target ghost context parts so mouse clicks pass cleanly to the target part!
             g_app.context->Deactivate(p.aisShape);
             if (!IsMeasureTargetPart(i)) continue;
-            switch (g_app.measureTool) {
-                case MeasureTool::Distance:
-                    g_app.context->Activate(p.aisShape, AIS_Shape::SelectionMode(TopAbs_VERTEX), Standard_False);
-                    g_app.context->Activate(p.aisShape, AIS_Shape::SelectionMode(TopAbs_EDGE), Standard_False);
-                    g_app.context->Activate(p.aisShape, AIS_Shape::SelectionMode(TopAbs_FACE), Standard_False);
-                    break;
-                case MeasureTool::Radius:
-                    g_app.context->Activate(p.aisShape, AIS_Shape::SelectionMode(TopAbs_EDGE), Standard_False);
-                    g_app.context->Activate(p.aisShape, AIS_Shape::SelectionMode(TopAbs_FACE), Standard_False);
-                    break;
-                case MeasureTool::Length:
-                    g_app.context->Activate(p.aisShape, AIS_Shape::SelectionMode(TopAbs_EDGE), Standard_False);
-                    break;
-                case MeasureTool::Angle:
-                    g_app.context->Activate(p.aisShape, AIS_Shape::SelectionMode(TopAbs_FACE), Standard_False);
-                    g_app.context->Activate(p.aisShape, AIS_Shape::SelectionMode(TopAbs_EDGE), Standard_False);
-                    break;
-            }
+            ActivateMeasureSubModesForPart(p.aisShape);
         }
     });
 }
 
 static bool PickMeasureSubShape(int x, int y, TopoDS_Shape& outShape) {
     outShape.Nullify();
-    if (!g_app.measureMode || g_app.context.IsNull() || g_app.view.IsNull() || g_app.measureTargetParts.empty()) {
+    if (!g_app.measureMode || g_app.context.IsNull() || g_app.view.IsNull() ||
+        (!g_app.measureWholeAsm && g_app.measureTargetParts.empty())) {
         return false;
     }
 
@@ -3990,14 +4036,68 @@ static bool PickMeasureSubShape(int x, int y, TopoDS_Shape& outShape) {
         if (sel.IsNull()) return;
         sel->SetPixelTolerance(6);
         sel->Pick(x, y, g_app.view);
-        const Standard_Integer nb = sel->NbPicked();
+        Standard_Integer nb = sel->NbPicked();
         if (nb <= 0) return;
 
-        // Gather frontmost valid depth on our target part(s) so we NEVER snap to hidden back vertices!
+        // Whole-Assembly 2-stage lazy sub-shape activation:
+        // Activate VERTEX/EDGE/FACE modes ONLY on the 1..3 frontmost parts under the cursor (LRU cache <= 12)
+        if (g_app.measureWholeAsm) {
+            std::vector<int> hitParts;
+            hitParts.reserve(3);
+            const int nParts = static_cast<int>(g_app.parts.size());
+            for (Standard_Integer k = 1; k <= nb && hitParts.size() < 3; ++k) {
+                Handle(SelectMgr_EntityOwner) own = sel->Picked(k);
+                if (own.IsNull() || !own->HasSelectable()) continue;
+                auto it = g_app.aisToPartIdx.find(own->Selectable().get());
+                if (it == g_app.aisToPartIdx.end()) continue;
+                const int pid = it->second;
+                if (pid < 0 || pid >= nParts || !g_app.parts[static_cast<size_t>(pid)].visible) continue;
+                if (std::find(hitParts.begin(), hitParts.end(), pid) == hitParts.end()) {
+                    hitParts.push_back(pid);
+                }
+            }
+            if (hitParts.empty()) return;
+
+            bool activatedAny = false;
+            for (int pid : hitParts) {
+                if (std::find(g_app.measureLazySubParts.begin(), g_app.measureLazySubParts.end(), pid) ==
+                    g_app.measureLazySubParts.end()) {
+                    // Keep active sub-shape BVH cache compact (<= 12 recently touched parts)
+                    while (g_app.measureLazySubParts.size() >= 12) {
+                        const int oldPid = g_app.measureLazySubParts.front();
+                        g_app.measureLazySubParts.erase(g_app.measureLazySubParts.begin());
+                        if (oldPid >= 0 && oldPid < nParts) {
+                            auto& op = g_app.parts[static_cast<size_t>(oldPid)];
+                            if (!op.aisShape.IsNull()) {
+                                g_app.context->Deactivate(op.aisShape);
+                                if (op.displayed && op.visible) {
+                                    g_app.context->Activate(op.aisShape, 0, Standard_False);
+                                }
+                            }
+                        }
+                    }
+                    auto& hp = g_app.parts[static_cast<size_t>(pid)];
+                    if (!hp.aisShape.IsNull() && hp.displayed) {
+                        ActivateMeasureSubModesForPart(hp.aisShape);
+                        g_app.measureLazySubParts.push_back(pid);
+                        activatedAny = true;
+                    }
+                }
+            }
+            if (activatedAny) {
+                sel->Pick(x, y, g_app.view);
+                nb = sel->NbPicked();
+                if (nb <= 0) return;
+            }
+        }
+
+        // Gather frontmost valid sub-shape depth on target part(s) so we NEVER snap to hidden back vertices!
         double frontDepth = 1e30;
         for (Standard_Integer k = 1; k <= nb; ++k) {
             Handle(StdSelect_BRepOwner) own = Handle(StdSelect_BRepOwner)::DownCast(sel->Picked(k));
             if (own.IsNull() || !own->HasSelectable() || !own->HasShape()) continue;
+            const TopAbs_ShapeEnum st = own->Shape().ShapeType();
+            if (st != TopAbs_VERTEX && st != TopAbs_EDGE && st != TopAbs_FACE) continue;
             auto it = g_app.aisToPartIdx.find(own->Selectable().get());
             if (it == g_app.aisToPartIdx.end() || !IsMeasureTargetPart(it->second)) continue;
             double d = sel->PickedData(k).Depth;
@@ -4011,6 +4111,8 @@ static bool PickMeasureSubShape(int x, int y, TopoDS_Shape& outShape) {
         for (Standard_Integer k = 1; k <= nb; ++k) {
             Handle(StdSelect_BRepOwner) own = Handle(StdSelect_BRepOwner)::DownCast(sel->Picked(k));
             if (own.IsNull() || !own->HasSelectable() || !own->HasShape()) continue;
+            const TopAbs_ShapeEnum st = own->Shape().ShapeType();
+            if (st != TopAbs_VERTEX && st != TopAbs_EDGE && st != TopAbs_FACE) continue;
             auto it = g_app.aisToPartIdx.find(own->Selectable().get());
             if (it == g_app.aisToPartIdx.end() || !IsMeasureTargetPart(it->second)) continue;
             double d = sel->PickedData(k).Depth;
@@ -4018,9 +4120,9 @@ static bool PickMeasureSubShape(int x, int y, TopoDS_Shape& outShape) {
 
             const TopoDS_Shape& s = own->Shape();
             if (s.IsNull()) continue;
-            if (s.ShapeType() == TopAbs_VERTEX && bestV.IsNull()) bestV = s;
-            else if (s.ShapeType() == TopAbs_EDGE && bestE.IsNull()) bestE = s;
-            else if (s.ShapeType() == TopAbs_FACE && bestF.IsNull()) bestF = s;
+            if (st == TopAbs_VERTEX && bestV.IsNull()) bestV = s;
+            else if (st == TopAbs_EDGE && bestE.IsNull()) bestE = s;
+            else if (st == TopAbs_FACE && bestF.IsNull()) bestF = s;
         }
 
         // Creo-style smart entity priority per active tool
@@ -5002,6 +5104,7 @@ static void ToggleMeasureBBox() {
 static void ExitMeasureMode(bool restoreScene) {
     if (!g_app.measureMode) return;
     g_app.measureMode = false;
+    g_app.measureWholeAsm = false;
     g_app.measureCardCopiedFlash = false;
     ClearMeasureHoverVisual(false);
     RemoveAisVector(g_app.measurePickAis);
@@ -5010,6 +5113,7 @@ static void ExitMeasureMode(bool restoreScene) {
     g_app.measurePick1.Nullify();
     g_app.measurePick2.Nullify();
     g_app.measureTargetParts.clear();
+    g_app.measureLazySubParts.clear();
 
     // Restore whole-part selection mode (0) on ALL displayed assembly parts
     if (!g_app.context.IsNull()) {
@@ -5059,8 +5163,9 @@ static void ExitMeasureMode(bool restoreScene) {
     }
 }
 
-static void EnterMeasureMode(const std::vector<int>& partIds) {
-    if (g_app.isLoading.load() || partIds.empty() || g_app.parts.empty()) return;
+static void EnterMeasureMode(const std::vector<int>& partIds, bool wholeAsm = false) {
+    if (g_app.isLoading.load() || g_app.parts.empty()) return;
+    if (!wholeAsm && partIds.empty()) return;
     HideQuickBar();
 
     if (g_app.measureMode) {
@@ -5069,31 +5174,45 @@ static void EnterMeasureMode(const std::vector<int>& partIds) {
 
     const int nParts = static_cast<int>(g_app.parts.size());
     std::vector<int> validIds;
-    for (int idx : partIds) {
-        if (idx >= 0 && idx < nParts && !g_app.parts[static_cast<size_t>(idx)].shape.IsNull()) {
-            validIds.push_back(idx);
+    if (wholeAsm) {
+        if (CountVisibleParts() <= 0) {
+            SetStatusBadge(false, L"畫面上目前沒有顯示中的零件可量測", true);
+            return;
+        }
+    } else {
+        for (int idx : partIds) {
+            if (idx >= 0 && idx < nParts && !g_app.parts[static_cast<size_t>(idx)].shape.IsNull()) {
+                validIds.push_back(idx);
+            }
+        }
+        if (validIds.empty()) return;
+    }
+
+    // Save line-art mode; for single/multi-part Measure Mode also save visibility & camera
+    g_app.measureSavedLineArtMode = g_app.lineArtMode;
+    g_app.measureSavedVis.clear();
+    g_app.measureSavedHasCamera = false;
+    if (!wholeAsm) {
+        g_app.measureSavedVis.resize(g_app.parts.size());
+        for (size_t i = 0; i < g_app.parts.size(); ++i) {
+            g_app.measureSavedVis[i] = g_app.parts[i].visible ? 1 : 0;
+        }
+        if (!g_app.view.IsNull() && !g_app.view->Camera().IsNull()) {
+            auto cam = g_app.view->Camera();
+            g_app.measureSavedEye = cam->Eye();
+            g_app.measureSavedCenter = cam->Center();
+            g_app.measureSavedUp = cam->OrthogonalizedUp();
+            g_app.measureSavedScale = cam->Scale();
+            g_app.measureSavedHasCamera = true;
         }
     }
-    if (validIds.empty()) return;
 
-    // Save current assembly visibility, line-art mode, and camera so Exit restores cleanly!
-    g_app.measureSavedVis.resize(g_app.parts.size());
-    for (size_t i = 0; i < g_app.parts.size(); ++i) {
-        g_app.measureSavedVis[i] = g_app.parts[i].visible ? 1 : 0;
-    }
-    g_app.measureSavedLineArtMode = g_app.lineArtMode;
-    g_app.measureSavedHasCamera = false;
-    if (!g_app.view.IsNull() && !g_app.view->Camera().IsNull()) {
-        auto cam = g_app.view->Camera();
-        g_app.measureSavedEye = cam->Eye();
-        g_app.measureSavedCenter = cam->Center();
-        g_app.measureSavedUp = cam->OrthogonalizedUp();
-        g_app.measureSavedScale = cam->Scale();
-        g_app.measureSavedHasCamera = true;
-    }
-
+    g_app.measureWholeAsm = wholeAsm;
     g_app.measureTargetParts = validIds;
-    if (validIds.size() == 1) {
+    g_app.measureLazySubParts.clear();
+    if (wholeAsm) {
+        g_app.measurePartTitle = L"整組件";
+    } else if (validIds.size() == 1) {
         g_app.measurePartTitle = g_app.parts[static_cast<size_t>(validIds[0])].name;
     } else {
         g_app.measurePartTitle = std::to_wstring(validIds.size()) + L" 個選取零件";
@@ -5104,9 +5223,11 @@ static void EnterMeasureMode(const std::vector<int>& partIds) {
     g_app.measureShowBBox = false;
     g_app.measureCardCopiedFlash = false;
 
-    // Keep surrounding visible assembly parts displayed as soft translucent ghosts (do NOT hide them!)
-    for (int idx : validIds) {
-        g_app.parts[static_cast<size_t>(idx)].visible = true;
+    if (!wholeAsm) {
+        // Keep surrounding visible assembly parts displayed as soft translucent ghosts (do NOT hide them!)
+        for (int idx : validIds) {
+            g_app.parts[static_cast<size_t>(idx)].visible = true;
+        }
     }
     ClearSelectedParts();
     g_app.lineArtMode = false;
@@ -5120,8 +5241,8 @@ static void EnterMeasureMode(const std::vector<int>& partIds) {
         RebuildMeasureBBoxVisual();
         ClearMeasureEntities(false);
 
-        // Smoothly frame the target part(s) while preserving viewing angle and keeping translucent context visible!
-        if (!g_app.view.IsNull() && !g_app.view->Camera().IsNull()) {
+        if (!wholeAsm && !g_app.view.IsNull() && !g_app.view->Camera().IsNull()) {
+            // Smoothly frame the target part(s) while preserving viewing angle and keeping translucent context visible!
             Bnd_Box tbb;
             for (int idx : validIds) {
                 BRepBndLib::Add(g_app.parts[static_cast<size_t>(idx)].shape, tbb);
@@ -5142,10 +5263,17 @@ static void EnterMeasureMode(const std::vector<int>& partIds) {
                 g_app.view->ZFitAll(2.0);
             }
             g_app.view->Redraw();
+        } else if (!g_app.view.IsNull()) {
+            // Whole-assembly Measure Mode: keep user's exact current camera & zoom!
+            g_app.view->Redraw();
         }
     });
 
-    SetStatusBadge(false, L"尺寸模式｜" + g_app.measurePartTitle + L"（其餘零件半透明顯示）", true);
+    SetStatusBadge(
+        false,
+        wholeAsm ? L"尺寸模式｜整組件（可直接點選任意零件的點 / 線 / 面量測）"
+                 : (L"尺寸模式｜" + g_app.measurePartTitle + L"（其餘零件半透明顯示）"),
+        true);
     RepaintPanelNow();
     RepaintTopBarNow();
     RepaintPartsPanelNow();
@@ -10252,6 +10380,10 @@ static void ComputeTopBarLayout(int w, int h) {
 
     // Perspective projection pill right beside the 6 view angles
     T.btnPerspective = {x, by, Sf(60.0f), bh};
+    x += T.btnPerspective.w + Sf(10.0f);
+
+    // Whole-Assembly Measure Mode toggle pill right beside Perspective
+    T.btnMeasure = {x, by, Sf(88.0f), bh};
 
     // Right-aligned action pills at the top-right corner of the app
     const float copyW = Sf(108.0f);
@@ -10278,6 +10410,9 @@ static TopBarItemId HitTestTopBar(float x, float y) {
     if (T.btnTop.Contains(x, y) && T.btnTop.x + T.btnTop.w < rightLimit) return TopBarItemId::BtnTop;
     if (T.btnPerspective.Contains(x, y) && T.btnPerspective.x + T.btnPerspective.w < rightLimit) {
         return TopBarItemId::BtnPerspective;
+    }
+    if (T.btnMeasure.Contains(x, y) && T.btnMeasure.x + T.btnMeasure.w < rightLimit) {
+        return TopBarItemId::BtnMeasure;
     }
     return TopBarItemId::None;
 }
@@ -10401,7 +10536,7 @@ static void PaintTopBar(HWND hwnd, HDC hdc) {
         drawView(T.btnLeft,  TopBarItemId::BtnLeft,  L"左視");
         drawView(T.btnTop,   TopBarItemId::BtnTop,   L"俯視");
 
-        // Helper for status-dot toggle pill (Perspective & Pure STEP Viewer)
+        // Helper for status-dot toggle pill (Perspective)
         auto drawDotTogglePill = [&](const UiRect& r, TopBarItemId id, bool on, const wchar_t* txt) {
             if (r.x + r.w > rightLimit) return;
             bool hov = isHov(id);
@@ -10429,6 +10564,36 @@ static void PaintTopBar(HWND hwnd, HDC hdc) {
             float sep2X = T.btnTop.x + T.btnTop.w + Sf(5.0f);
             g.DrawLine(&divPen, sep2X, Sf(11.0f), sep2X, static_cast<float>(h) - Sf(11.0f));
             drawDotTogglePill(T.btnPerspective, TopBarItemId::BtnPerspective, g_app.usePerspective, L"透視");
+        }
+
+        // Subtle vertical separator 3 + Whole-Assembly Measure Mode toggle pill
+        if (T.btnMeasure.x + T.btnMeasure.w < rightLimit) {
+            float sep3X = T.btnPerspective.x + T.btnPerspective.w + Sf(5.0f);
+            g.DrawLine(&divPen, sep3X, Sf(11.0f), sep3X, static_cast<float>(h) - Sf(11.0f));
+
+            const bool mOn = g_app.measureMode;
+            const bool mHov = isHov(TopBarItemId::BtnMeasure);
+            Gdiplus::Color mBg = mOn ? kColOrange : (mHov ? kColOrangeSoft : kColCardBg);
+            Gdiplus::Color mBd = (mOn || mHov) ? kColOrange : kColCardBorder;
+            Gdiplus::Color mTc = mOn ? kColWhite : (mHov ? kColOrangeText : kColDark);
+            Gdiplus::Color mIc = mOn ? kColWhite : (mHov ? kColOrange : kColSection);
+
+            FillRoundRect(g, T.btnMeasure, T.btnMeasure.h * 0.5f, mBg);
+            if (!mOn) {
+                DrawRoundRectBorder(g, T.btnMeasure, T.btnMeasure.h * 0.5f, mBd, Sf(1.2f));
+            }
+            DrawThemedMenuIcon(g, ThemedMenuIcon::Measure,
+                               T.btnMeasure.x + Sf(14.5f), T.btnMeasure.y + T.btnMeasure.h * 0.5f,
+                               Sf(11.8f), mIc);
+            Gdiplus::StringFormat sfMeas;
+            sfMeas.SetAlignment(Gdiplus::StringAlignmentNear);
+            sfMeas.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+            sfMeas.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+            Gdiplus::SolidBrush mTxBr(mTc);
+            g.DrawString(L"尺寸模式", -1, &fBtnSm,
+                         Gdiplus::RectF(T.btnMeasure.x + Sf(25.0f), T.btnMeasure.y,
+                                        T.btnMeasure.w - Sf(28.0f), T.btnMeasure.h),
+                         &sfMeas, &mTxBr);
         }
 
         // Creo Model Tree drawer toggle pill
@@ -10545,6 +10710,13 @@ static void ExecuteTopBarClick(TopBarItemId id) {
                 g_app.usePerspective = !g_app.usePerspective;
                 RepaintTopBarNow();
                 ApplyShapeAppearance(false, true);
+                break;
+            case TopBarItemId::BtnMeasure:
+                if (g_app.measureMode) {
+                    ExitMeasureMode(true);
+                } else {
+                    EnterMeasureMode({}, true);
+                }
                 break;
             case TopBarItemId::BtnPartsToggle:
                 g_app.showPartsPanel = !g_app.showPartsPanel;
