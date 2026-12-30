@@ -88,9 +88,11 @@ using std::min;
 #include <Geom_SphericalSurface.hxx>
 #include <Geom_ToroidalSurface.hxx>
 #include <gp_Pnt2d.hxx>
+#include <Aspect_HatchStyle.hxx>
 #include <Graphic3d_AspectFillArea3d.hxx>
 #include <Graphic3d_BufferType.hxx>
 #include <Graphic3d_Camera.hxx>
+#include <Graphic3d_ClipPlane.hxx>
 #include <Graphic3d_MaterialAspect.hxx>
 #include <Graphic3d_RenderingParams.hxx>
 #include <Graphic3d_ShaderObject.hxx>
@@ -263,8 +265,29 @@ enum class TopBarItemId {
     BtnTop,
     BtnPerspective,
     BtnMeasure,
+    BtnSection,
     BtnPartsToggle,
     BtnCopyImage
+};
+
+enum class SectionAxis {
+    X = 0,
+    Y = 1,
+    Z = 2
+};
+
+enum class SectionBarItemId {
+    None = 0,
+    AxisX,
+    AxisY,
+    AxisZ,
+    Flip,
+    Slider,
+    ToggleCap,
+    ToggleGuide,
+    LookNormal,
+    ResetMid,
+    ExitSection
 };
 
 enum class CreoView {
@@ -365,6 +388,7 @@ enum class ThemedMenuIcon {
     Isolate,
     Transparent,
     Measure,
+    Section,
     ShowAll,
     ClearSel,
     CopyImg,
@@ -402,6 +426,22 @@ struct MeasureBarLayout {
     UiRect btnAngle;
     UiRect btnBBox;
     UiRect btnClear;
+    UiRect btnExit;
+};
+
+struct SectionBarLayout {
+    UiRect badgeTitle;
+    UiRect btnAxisX;
+    UiRect btnAxisY;
+    UiRect btnAxisZ;
+    UiRect btnFlip;
+    UiRect sliderHit;
+    UiRect sliderTrack;
+    UiRect readoutBox;
+    UiRect btnCap;
+    UiRect btnGuide;
+    UiRect btnLookNormal;
+    UiRect btnResetMid;
     UiRect btnExit;
 };
 
@@ -449,6 +489,7 @@ struct TopBarLayout {
     UiRect btnTop;
     UiRect btnPerspective;
     UiRect btnMeasure;
+    UiRect btnSection;
     UiRect btnPartsToggle;
     UiRect btnCopyImage;
 };
@@ -542,6 +583,7 @@ struct AppState {
     HWND hwndPanel = nullptr;
     HWND hwndTopBar = nullptr;
     HWND hwndMeasureBar = nullptr;
+    HWND hwndSectionBar = nullptr;
     HWND hwndPartsPanel = nullptr;
     HWND hwndViewGL = nullptr;
     HWND hwndViewComp = nullptr;
@@ -557,11 +599,30 @@ struct AppState {
     int panelWidth = 328;
     int topBarHeight = 46;
     int measureBarHeight = 42;
+    int sectionBarHeight = 42;
     int partsPanelWidth = 292;
     float partsPanelLogicalW = 292.0f;
     bool resizingPartsPanel = false;
     int partsResizeStartX = 0;
     float partsResizeStartLogicalW = 292.0f;
+
+    // 3D Live Cross-Section (Clipping Plane + Solid Capping + Wireframe Guide) state
+    bool sectionMode = false;
+    SectionAxis sectionAxis = SectionAxis::X;
+    bool sectionFlip = false;
+    float sectionRatio = 0.50f;             // [0..1] along active axis bounding range
+    bool sectionCapping = true;             // Solid stencil capping fill across cut face
+    bool sectionShowGuide = true;           // Subtle warm-orange wireframe cut plane frame
+    double sectionMin[3] = {-50.0, -50.0, -50.0};
+    double sectionMax[3] = { 50.0,  50.0,  50.0};
+    bool sectionBoundsValid = false;
+    Handle(Graphic3d_ClipPlane) sectionClipPlane;
+    Handle(AIS_Shape) sectionGuideAis;
+    SectionBarLayout sectionLayout;
+    SectionBarItemId sectionHover = SectionBarItemId::None;
+    SectionBarItemId sectionPressed = SectionBarItemId::None;
+    bool draggingSectionSlider = false;
+    bool trackingSectionBar = false;
 
     // Floating top-left viewport background color switcher state
     int bgBarHoverIdx = -1;
@@ -958,6 +1019,13 @@ void UndoHistory();
 void RedoHistory();
 void SetLineArtMode(bool enableLineArt, bool recordHistory = true);
 void SetViewportBgPreset(ViewportBgPreset preset, bool recordHistory = true);
+void RecomputeSectionBounds();
+void GetActiveSectionPlaneEq(double& outNx, double& outNy, double& outNz, double& outD, double& outPosMm);
+void SetSectionCappingPureWhiteOverride(bool enablePureWhite);
+void ApplySectionClipPlane(bool redrawView = true, bool updateLineArt = false);
+void ToggleSectionMode();
+void ExitSectionMode(bool updateView = true);
+void OrientCameraToSectionPlane();
 
 // --- Creo 3D Measurement Engine (src/measure_engine.cpp) ---
 bool CopyTextToClipboard(HWND owner, const std::wstring& txt);
@@ -1044,5 +1112,8 @@ void ShowQuickBarAtViewportPoint(int viewX, int viewY);
 LRESULT CALLBACK QuickBarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 LRESULT CALLBACK MeasureBarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 LRESULT CALLBACK MeasureCardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+void RepaintSectionBarNow();
+void HandleSectionBarMouseWheel(WPARAM wParam);
+LRESULT CALLBACK SectionBarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 void SchedulePartsVisibilityApply(bool refitCamera, const std::wstring& historyLabel = L"");
 LRESULT CALLBACK TopBarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);

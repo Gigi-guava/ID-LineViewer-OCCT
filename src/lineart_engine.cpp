@@ -787,16 +787,28 @@ bool CopyBGRAtoClipboardForPPT(HWND owner, int width, int height, const uint8_t*
 
 struct ScopedHideHighlight {
     bool wasShown = false;
+    bool guideWasShown = false;
     ScopedHideHighlight() {
-        if (!g_app.context.IsNull() && !g_app.highlightShape.IsNull() &&
-            g_app.context->IsDisplayed(g_app.highlightShape)) {
-            g_app.context->Erase(g_app.highlightShape, Standard_False);
-            wasShown = true;
+        if (!g_app.context.IsNull()) {
+            if (!g_app.highlightShape.IsNull() && g_app.context->IsDisplayed(g_app.highlightShape)) {
+                g_app.context->Erase(g_app.highlightShape, Standard_False);
+                wasShown = true;
+            }
+            if (!g_app.sectionGuideAis.IsNull() && g_app.context->IsDisplayed(g_app.sectionGuideAis)) {
+                g_app.context->Erase(g_app.sectionGuideAis, Standard_False);
+                guideWasShown = true;
+            }
         }
     }
     ~ScopedHideHighlight() {
-        if (wasShown && !g_app.context.IsNull() && !g_app.highlightShape.IsNull()) {
-            g_app.context->Display(g_app.highlightShape, AIS_Shaded, -1, Standard_False);
+        if (!g_app.context.IsNull()) {
+            if (wasShown && !g_app.highlightShape.IsNull()) {
+                g_app.context->Display(g_app.highlightShape, AIS_Shaded, -1, Standard_False);
+            }
+            if (guideWasShown && !g_app.sectionGuideAis.IsNull()) {
+                g_app.context->Display(g_app.sectionGuideAis, AIS_WireFrame, -1, Standard_False);
+                g_app.context->Deactivate(g_app.sectionGuideAis);
+            }
         }
     }
 };
@@ -2489,4 +2501,245 @@ void SetViewportBgPreset(ViewportBgPreset preset, bool recordHistory) {
         PushHistorySnapshot(std::wstring(L"切換背景：") + sp.label);
     }
 }
+
+// -----------------------------------------------------------------------------
+// 3D Live Cross-Section Engine (Hardware Graphic3d_ClipPlane + Solid Stencil Capping)
+// -----------------------------------------------------------------------------
+
+void RecomputeSectionBounds() {
+    Bnd_Box box;
+    if (!g_app.fullShape.IsNull()) {
+        BRepBndLib::Add(g_app.fullShape, box, Standard_True);
+    } else {
+        for (const auto& p : g_app.parts) {
+            if (!p.shape.IsNull()) {
+                BRepBndLib::Add(p.shape, box, Standard_True);
+            }
+        }
+    }
+
+    if (box.IsVoid()) {
+        g_app.sectionMin[0] = g_app.sectionMin[1] = g_app.sectionMin[2] = -50.0;
+        g_app.sectionMax[0] = g_app.sectionMax[1] = g_app.sectionMax[2] =  50.0;
+        g_app.sectionBoundsValid = false;
+        return;
+    }
+
+    double x0 = 0.0, y0 = 0.0, z0 = 0.0, x1 = 0.0, y1 = 0.0, z1 = 0.0;
+    box.Get(x0, y0, z0, x1, y1, z1);
+    const double dx = std::max(1.0, x1 - x0);
+    const double dy = std::max(1.0, y1 - y0);
+    const double dz = std::max(1.0, z1 - z0);
+    // Add 2% padding on both ends so slider 0% and 100% cleanly clear model boundaries
+    g_app.sectionMin[0] = x0 - dx * 0.02;
+    g_app.sectionMax[0] = x1 + dx * 0.02;
+    g_app.sectionMin[1] = y0 - dy * 0.02;
+    g_app.sectionMax[1] = y1 + dy * 0.02;
+    g_app.sectionMin[2] = z0 - dz * 0.02;
+    g_app.sectionMax[2] = z1 + dz * 0.02;
+    g_app.sectionBoundsValid = true;
+}
+
+void GetActiveSectionPlaneEq(double& outNx, double& outNy, double& outNz, double& outD, double& outPosMm) {
+    if (!g_app.sectionBoundsValid) RecomputeSectionBounds();
+    const int ax = std::clamp(static_cast<int>(g_app.sectionAxis), 0, 2);
+    const double t = std::clamp(static_cast<double>(g_app.sectionRatio), 0.0, 1.0);
+    const double pos = g_app.sectionMin[ax] + t * (g_app.sectionMax[ax] - g_app.sectionMin[ax]);
+    outPosMm = pos;
+
+    // Default (not flipped) keeps coord <= pos (slices away +axis side facing the Iso camera!)
+    const double sign = g_app.sectionFlip ? 1.0 : -1.0;
+    outNx = (ax == 0) ? sign : 0.0;
+    outNy = (ax == 1) ? sign : 0.0;
+    outNz = (ax == 2) ? sign : 0.0;
+    outD  = -sign * pos;
+}
+
+static void ConfigureSectionCapAppearance(const Handle(Graphic3d_ClipPlane)& plane, bool pureWhiteOverride) {
+    if (plane.IsNull()) return;
+    plane->SetCapping(g_app.sectionCapping);
+    plane->SetCappingHatchOff();
+    plane->SetUseObjectMaterial(false);
+
+    Graphic3d_MaterialAspect capMat(Graphic3d_NameOfMaterial_Plaster);
+    capMat.SetMaterialType(Graphic3d_MATERIAL_ASPECT);
+    capMat.SetAmbientColor(Quantity_Color(0.28, 0.28, 0.28, Quantity_TOC_RGB));
+    capMat.SetSpecularColor(Quantity_Color(0.05, 0.05, 0.05, Quantity_TOC_RGB));
+    capMat.SetShininess(0.05f);
+
+    if (pureWhiteOverride) {
+        Quantity_Color whiteCap(1.0, 1.0, 1.0, Quantity_TOC_sRGB);
+        capMat.SetColor(whiteCap);
+        plane->SetCappingMaterial(capMat);
+        plane->SetCappingColor(whiteCap);
+    } else {
+        // Warm terracotta-apricot highlight (#ED9466) matches Warm Orange UI & makes cut wall thickness pop!
+        Quantity_Color warmCap(0.93, 0.58, 0.40, Quantity_TOC_sRGB);
+        capMat.SetColor(warmCap);
+        plane->SetCappingMaterial(capMat);
+        plane->SetCappingColor(warmCap);
+    }
+}
+
+void SetSectionCappingPureWhiteOverride(bool enablePureWhite) {
+    if (!g_app.sectionMode || g_app.sectionClipPlane.IsNull()) return;
+    SafeInvoke([&]() {
+        ConfigureSectionCapAppearance(g_app.sectionClipPlane, enablePureWhite);
+    });
+}
+
+static void RemoveSectionGuideAis() {
+    if (!g_app.context.IsNull() && !g_app.sectionGuideAis.IsNull()) {
+        g_app.context->Remove(g_app.sectionGuideAis, Standard_False);
+    }
+    g_app.sectionGuideAis.Nullify();
+}
+
+static void RebuildSectionGuideAis() {
+    RemoveSectionGuideAis();
+    if (!g_app.sectionMode || !g_app.sectionShowGuide || g_app.context.IsNull()) return;
+    if (!g_app.sectionBoundsValid) RecomputeSectionBounds();
+
+    double nx = 0.0, ny = 0.0, nz = 0.0, cd = 0.0, pos = 0.0;
+    GetActiveSectionPlaneEq(nx, ny, nz, cd, pos);
+
+    const double dx = std::max(1.0, g_app.sectionMax[0] - g_app.sectionMin[0]);
+    const double dy = std::max(1.0, g_app.sectionMax[1] - g_app.sectionMin[1]);
+    const double dz = std::max(1.0, g_app.sectionMax[2] - g_app.sectionMin[2]);
+    const double diag = std::sqrt(dx * dx + dy * dy + dz * dz);
+    // Offset slightly (+0.001 * diag) into the kept half-space so the hardware clip plane never clips the guide wire!
+    const double eps = diag * 0.001;
+    const double padX = dx * 0.08, padY = dy * 0.08, padZ = dz * 0.08;
+
+    gp_Pnt p0, p1, p2, p3;
+    if (g_app.sectionAxis == SectionAxis::X) {
+        const double x = pos + nx * eps;
+        p0 = gp_Pnt(x, g_app.sectionMin[1] - padY, g_app.sectionMin[2] - padZ);
+        p1 = gp_Pnt(x, g_app.sectionMax[1] + padY, g_app.sectionMin[2] - padZ);
+        p2 = gp_Pnt(x, g_app.sectionMax[1] + padY, g_app.sectionMax[2] + padZ);
+        p3 = gp_Pnt(x, g_app.sectionMin[1] - padY, g_app.sectionMax[2] + padZ);
+    } else if (g_app.sectionAxis == SectionAxis::Y) {
+        const double y = pos + ny * eps;
+        p0 = gp_Pnt(g_app.sectionMin[0] - padX, y, g_app.sectionMin[2] - padZ);
+        p1 = gp_Pnt(g_app.sectionMax[0] + padX, y, g_app.sectionMin[2] - padZ);
+        p2 = gp_Pnt(g_app.sectionMax[0] + padX, y, g_app.sectionMax[2] + padZ);
+        p3 = gp_Pnt(g_app.sectionMin[0] - padX, y, g_app.sectionMax[2] + padZ);
+    } else {
+        const double z = pos + nz * eps;
+        p0 = gp_Pnt(g_app.sectionMin[0] - padX, g_app.sectionMin[1] - padY, z);
+        p1 = gp_Pnt(g_app.sectionMax[0] + padX, g_app.sectionMin[1] - padY, z);
+        p2 = gp_Pnt(g_app.sectionMax[0] + padX, g_app.sectionMax[1] + padY, z);
+        p3 = gp_Pnt(g_app.sectionMin[0] - padX, g_app.sectionMax[1] + padY, z);
+    }
+
+    BRepBuilderAPI_MakePolygon poly(p0, p1, p2, p3, Standard_True);
+    if (!poly.IsDone()) return;
+
+    Handle(AIS_Shape) guide = new AIS_Shape(poly.Wire());
+    guide->SetColor(Quantity_Color(0.95, 0.36, 0.10, Quantity_TOC_sRGB)); // #F25C19 Warm Orange
+    guide->SetWidth(1.8);
+    guide->SetZLayer(Graphic3d_ZLayerId_Default);
+    g_app.sectionGuideAis = guide;
+    g_app.context->Display(guide, AIS_WireFrame, -1, Standard_False);
+    g_app.context->Deactivate(guide);
+}
+
+void ApplySectionClipPlane(bool redrawView, bool updateLineArt) {
+    if (g_app.view.IsNull()) return;
+    SafeInvoke([&]() {
+        if (!g_app.sectionMode) {
+            if (!g_app.sectionClipPlane.IsNull()) {
+                g_app.sectionClipPlane->SetOn(false);
+                g_app.view->RemoveClipPlane(g_app.sectionClipPlane);
+            }
+            RemoveSectionGuideAis();
+        } else {
+            double nx = 0.0, ny = 0.0, nz = 0.0, cd = 0.0, pos = 0.0;
+            GetActiveSectionPlaneEq(nx, ny, nz, cd, pos);
+
+            if (g_app.sectionClipPlane.IsNull()) {
+                g_app.sectionClipPlane = new Graphic3d_ClipPlane();
+            }
+            g_app.sectionClipPlane->SetEquation(NCollection_Vec4<double>(nx, ny, nz, cd));
+            ConfigureSectionCapAppearance(g_app.sectionClipPlane, false);
+            g_app.sectionClipPlane->SetOn(true);
+
+            // Ensure attached to view exactly once
+            bool alreadyAttached = false;
+            if (!g_app.view->ClipPlanes().IsNull()) {
+                for (Graphic3d_SequenceOfHClipPlane::Iterator it(*g_app.view->ClipPlanes()); it.More(); it.Next()) {
+                    if (it.Value() == g_app.sectionClipPlane) {
+                        alreadyAttached = true;
+                        break;
+                    }
+                }
+            }
+            if (!alreadyAttached) {
+                g_app.view->AddClipPlane(g_app.sectionClipPlane);
+            }
+            RebuildSectionGuideAis();
+        }
+
+        if (redrawView) {
+            g_app.view->Redraw();
+        }
+    });
+
+    if (updateLineArt && g_app.lineArtMode) {
+        UpdateCompositeView();
+    }
+}
+
+void ExitSectionMode(bool updateView) {
+    if (!g_app.sectionMode) return;
+    g_app.sectionMode = false;
+    g_app.draggingSectionSlider = false;
+    ApplySectionClipPlane(updateView && !g_app.lineArtMode, updateView && g_app.lineArtMode);
+    LayoutMainChildWindows();
+    RepaintTopBarNow();
+    if (updateView) {
+        SetStatusBadge(false, L"已關閉剖面檢視", true);
+    }
+}
+
+void ToggleSectionMode() {
+    if (g_app.sectionMode) {
+        ExitSectionMode(true);
+        return;
+    }
+    RecomputeSectionBounds();
+    g_app.sectionMode = true;
+    LayoutMainChildWindows();
+    RepaintTopBarNow();
+    RepaintSectionBarNow();
+    ApplySectionClipPlane(!g_app.lineArtMode, g_app.lineArtMode);
+
+    const wchar_t* axName = (g_app.sectionAxis == SectionAxis::X) ? L"X" :
+                            (g_app.sectionAxis == SectionAxis::Y) ? L"Y" : L"Z";
+    SetStatusBadge(false, std::wstring(L"剖面模式｜") + axName + L" 軸即時切面（拖曳滑桿或滾輪微調）", true);
+}
+
+void OrientCameraToSectionPlane() {
+    if (!g_app.sectionMode || g_app.view.IsNull()) return;
+    SafeInvoke([&]() {
+        double nx = 0.0, ny = 0.0, nz = 0.0, cd = 0.0, pos = 0.0;
+        GetActiveSectionPlaneEq(nx, ny, nz, cd, pos);
+
+        // Cut face normal points toward (-nx, -ny, -nz); orient camera to look directly at the cut face!
+        g_app.view->SetProj(-nx, -ny, -nz);
+        if (g_app.sectionAxis == SectionAxis::Y) {
+            g_app.view->SetUp(0.0, 0.0, -1.0);
+        } else {
+            g_app.view->SetUp(0.0, 1.0, 0.0);
+        }
+        g_app.view->FitAll(0.08, Standard_False);
+        g_app.view->ZFitAll(2.0);
+        g_app.view->Redraw();
+    });
+    if (g_app.lineArtMode) {
+        UpdateCompositeView();
+    }
+    SetStatusBadge(false, L"已正視剖切平面", true);
+}
+
 

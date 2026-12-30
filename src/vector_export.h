@@ -51,6 +51,10 @@ struct CameraSnapshot {
     double upX  = 0.0, upY  = 1.0, upZ  = 0.0;
     bool isPerspective = false;
     double focusDist = 500.0;
+
+    // Optional world-space section clipping plane (keeps clipNx*x + clipNy*y + clipNz*z + clipD >= 0)
+    bool hasClipPlane = false;
+    double clipNx = 0.0, clipNy = 0.0, clipNz = 1.0, clipD = 0.0;
 };
 
 struct VectorPolyline {

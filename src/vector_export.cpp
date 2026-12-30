@@ -773,6 +773,69 @@ bool BuildHiddenLineVectorFromMesh(
     if (isCanceled()) return false;
     report(0.02, L"計算投影範圍...");
 
+    // Optional half-space section plane clipping (keeps clipNx*x + clipNy*y + clipNz*z + clipD >= 0)
+    std::vector<MeshTri3d> clippedTris;
+    std::vector<EdgeSeg3d> clippedEdges;
+    if (camSnap.hasClipPlane) {
+        const double nx = camSnap.clipNx, ny = camSnap.clipNy, nz = camSnap.clipNz, cd = camSnap.clipD;
+        auto sd = [&](const Vec3d& p) -> double { return nx * p.x + ny * p.y + nz * p.z + cd; };
+        auto lerp3 = [](const Vec3d& a, const Vec3d& b, double da, double db) -> Vec3d {
+            const double denom = da - db;
+            const double t = (std::fabs(denom) > 1e-12) ? std::clamp(da / denom, 0.0, 1.0) : 0.5;
+            return {a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t};
+        };
+
+        clippedTris.reserve(triangles.size());
+        clippedEdges.reserve(edges.size() + triangles.size() / 8);
+
+        for (const auto& tri : triangles) {
+            const Vec3d pts[3] = {tri.p0, tri.p1, tri.p2};
+            const double d[3] = {sd(pts[0]), sd(pts[1]), sd(pts[2])};
+            const bool in[3] = {d[0] >= -1e-7, d[1] >= -1e-7, d[2] >= -1e-7};
+            const int nIn = (in[0] ? 1 : 0) + (in[1] ? 1 : 0) + (in[2] ? 1 : 0);
+            if (nIn == 0) continue;
+            if (nIn == 3) {
+                clippedTris.push_back(tri);
+                continue;
+            }
+            if (nIn == 1) {
+                int i0 = in[0] ? 0 : (in[1] ? 1 : 2);
+                int i1 = (i0 + 1) % 3;
+                int i2 = (i0 + 2) % 3;
+                Vec3d q1 = lerp3(pts[i0], pts[i1], d[i0], d[i1]);
+                Vec3d q2 = lerp3(pts[i0], pts[i2], d[i0], d[i2]);
+                clippedTris.push_back({pts[i0], q1, q2});
+                clippedEdges.push_back({q1, q2, true}); // Crisp cross-section cut contour!
+            } else { // nIn == 2
+                int iOut = !in[0] ? 0 : (!in[1] ? 1 : 2);
+                int i1 = (iOut + 1) % 3;
+                int i2 = (iOut + 2) % 3;
+                Vec3d q1 = lerp3(pts[i1], pts[iOut], d[i1], d[iOut]);
+                Vec3d q2 = lerp3(pts[i2], pts[iOut], d[i2], d[iOut]);
+                clippedTris.push_back({pts[i1], pts[i2], q2});
+                clippedTris.push_back({pts[i1], q2, q1});
+                clippedEdges.push_back({q1, q2, true}); // Crisp cross-section cut contour!
+            }
+        }
+
+        for (const auto& e : edges) {
+            const double da = sd(e.a);
+            const double db = sd(e.b);
+            if (da < -1e-7 && db < -1e-7) continue;
+            if (da >= -1e-7 && db >= -1e-7) {
+                clippedEdges.push_back(e);
+            } else if (da >= -1e-7) {
+                clippedEdges.push_back({e.a, lerp3(e.a, e.b, da, db), e.isOutlineCandidate});
+            } else {
+                clippedEdges.push_back({lerp3(e.b, e.a, db, da), e.b, e.isOutlineCandidate});
+            }
+        }
+        if (clippedEdges.empty()) return false;
+    }
+
+    const std::vector<MeshTri3d>& workTris = camSnap.hasClipPlane ? clippedTris : triangles;
+    const std::vector<EdgeSeg3d>& workEdges = camSnap.hasClipPlane ? clippedEdges : edges;
+
     auto sub3 = [](const Vec3d& a, const Vec3d& b) -> Vec3d { return {a.x - b.x, a.y - b.y, a.z - b.z}; };
     auto dot3 = [](const Vec3d& a, const Vec3d& b) -> double { return a.x * b.x + a.y * b.y + a.z * b.z; };
     auto cross3 = [](const Vec3d& a, const Vec3d& b) -> Vec3d {
@@ -849,12 +912,12 @@ bool BuildHiddenLineVectorFromMesh(
         anyPt = true;
     };
 
-    for (const auto& t : triangles) {
+    for (const auto& t : workTris) {
         growBounds(project(t.p0));
         growBounds(project(t.p1));
         growBounds(project(t.p2));
     }
-    for (const auto& e : edges) {
+    for (const auto& e : workEdges) {
         growBounds(project(e.a));
         growBounds(project(e.b));
     }
@@ -880,7 +943,7 @@ bool BuildHiddenLineVectorFromMesh(
     const double maxSlopeCap = std::max(zSpan * 0.0025, 1e-4);
 
     report(0.08, L"建立高精度深度遮蔽圖...");
-    const size_t nTris = triangles.size();
+    const size_t nTris = workTris.size();
     const size_t triProgStride = std::max<size_t>(256, nTris / 40);
 
     for (size_t ti = 0; ti < nTris; ++ti) {
@@ -888,7 +951,7 @@ bool BuildHiddenLineVectorFromMesh(
         if (progressFn && (ti % triProgStride == 0) && nTris > 0) {
             report(0.08 + 0.34 * (static_cast<double>(ti) / static_cast<double>(nTris)), L"建立高精度深度遮蔽圖...");
         }
-        const auto& tri = triangles[ti];
+        const auto& tri = workTris[ti];
         const ProjPt p0 = project(tri.p0);
         const ProjPt p1 = project(tri.p1);
         const ProjPt p2 = project(tri.p2);
@@ -979,10 +1042,10 @@ bool BuildHiddenLineVectorFromMesh(
         return false;
     };
 
-    outScene.outerPaths.reserve(edges.size() / 4);
-    outScene.innerPaths.reserve(edges.size() / 2);
+    outScene.outerPaths.reserve(workEdges.size() / 4);
+    outScene.innerPaths.reserve(workEdges.size() / 2);
 
-    const size_t nEdges = edges.size();
+    const size_t nEdges = workEdges.size();
     const size_t edgeProgStride = std::max<size_t>(256, nEdges / 40);
 
     for (size_t ei = 0; ei < nEdges; ++ei) {
@@ -990,7 +1053,7 @@ bool BuildHiddenLineVectorFromMesh(
         if (progressFn && (ei % edgeProgStride == 0) && nEdges > 0) {
             report(0.42 + 0.44 * (static_cast<double>(ei) / static_cast<double>(nEdges)), L"裁切可見線段...");
         }
-        const auto& edge = edges[ei];
+        const auto& edge = workEdges[ei];
         const ProjPt pa = project(edge.a);
         const ProjPt pb = project(edge.b);
         if (!pa.valid || !pb.valid) continue;
@@ -1602,17 +1665,17 @@ bool ExtractVectorSceneHLR(
 
     bool ok = false;
 
-    // Tier 1: Exact Analytical OCCT HLR (only for small clean B-Rep models <= 15 parts & <= 250 faces)
-    if (!preferPolyAlgo && added <= 15 && totalFaces <= 250 && !canceledLocal) {
+    // Tier 1: Exact Analytical OCCT HLR (only for small clean unclipped B-Rep models <= 15 parts & <= 250 faces)
+    if (!camSnap.hasClipPlane && !preferPolyAlgo && added <= 15 && totalFaces <= 250 && !canceledLocal) {
         ok = InvokeWithSehGuard(RunExactHlrBody, &ctx);
     }
 
-    // Tier 2: Fast Direct-BiPoint OCCT Polyhedral HLR (medium assemblies <= 150 parts & <= 2500 faces)
-    if (!ok && !canceledLocal && added <= 150 && totalFaces <= 2500) {
+    // Tier 2: Fast Direct-BiPoint OCCT Polyhedral HLR (medium unclipped assemblies <= 150 parts & <= 2500 faces)
+    if (!ok && !camSnap.hasClipPlane && !canceledLocal && added <= 150 && totalFaces <= 2500) {
         ok = InvokeWithSehGuard(RunPolyHlrDirectBody, &ctx);
     }
 
-    // Tier 3: Pure-C++ Software Z-Buffer Hidden-Line Vectorizer (1000+ part assemblies & universal crash-proof fallback!)
+    // Tier 3: Pure-C++ Software Z-Buffer Hidden-Line Vectorizer (section cuts, 1000+ part assemblies & universal fallback!)
     if (!ok && !canceledLocal) {
         ok = InvokeWithSehGuard(RunSoftwareZBufferHlrBody, &ctx);
     }

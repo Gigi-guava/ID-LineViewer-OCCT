@@ -169,6 +169,9 @@ void DisplayShape(
         if (g_app.measureMode) {
             ExitMeasureMode(false);
         }
+        if (g_app.sectionMode) {
+            ExitSectionMode(false);
+        }
         HideQuickBar();
         g_app.fullShape = shape;
         g_app.stepColors = colors;
@@ -191,6 +194,9 @@ void DisplayShape(
         g_app.modelCenter = center;
         g_app.rotPivot = center;
         g_app.modelInfoText = infoText;
+        g_app.sectionRatio = 0.50f;
+        g_app.sectionFlip = false;
+        RecomputeSectionBounds();
 
         BindColorsToParts();
         InitPerPartAisObjects(true, true);
@@ -1512,6 +1518,15 @@ void StartVectorExportDialog(idlv::VectorExportFormat fmt) {
     task->fmt = fmt;
     task->visibleShapes = std::move(visShapes);
     task->camSnap = idlv::CaptureCameraSnapshot(g_app.view->Camera());
+    if (g_app.sectionMode) {
+        double nx = 0.0, ny = 0.0, nz = 0.0, cd = 0.0, posMm = 0.0;
+        GetActiveSectionPlaneEq(nx, ny, nz, cd, posMm);
+        task->camSnap.hasClipPlane = true;
+        task->camSnap.clipNx = nx;
+        task->camSnap.clipNy = ny;
+        task->camSnap.clipNz = nz;
+        task->camSnap.clipD  = cd;
+    }
     task->opts.outerWidthPx = g_app.lineArtMode ? std::max(0.5f, g_app.outerWidth) : 1.8f;
     task->opts.innerWidthPx = g_app.lineArtMode ? std::max(0.2f, g_app.innerWidth) : 0.8f;
     task->opts.transparentBg = (g_app.transparentExport || g_app.pureLineArtExport);
@@ -1570,7 +1585,7 @@ void SaveScreenshotDialog() {
     HCURSOR prevCur = SetCursor(LoadCursor(nullptr, IDC_WAIT));
 
     const bool doPureLineArt = g_app.pureLineArtExport;
-    const bool needTempPureWhite = doPureLineArt && (g_app.showStepColors || g_app.enableShading);
+    const bool needTempPureWhite = doPureLineArt && (g_app.showStepColors || g_app.enableShading || (g_app.sectionMode && g_app.sectionCapping));
     const bool savedStepColors = g_app.showStepColors;
     const bool savedShading = g_app.enableShading;
 
@@ -1593,6 +1608,7 @@ void SaveScreenshotDialog() {
         if (needTempPureWhite) {
             g_app.showStepColors = false;
             g_app.enableShading = false;
+            SetSectionCappingPureWhiteOverride(true);
             ApplyShapeAppearance(true, false);
         }
 
@@ -1603,6 +1619,7 @@ void SaveScreenshotDialog() {
         if (needTempPureWhite) {
             g_app.showStepColors = savedStepColors;
             g_app.enableShading = savedShading;
+            SetSectionCappingPureWhiteOverride(false);
             ApplyShapeAppearance(true, false);
         }
 
@@ -1644,11 +1661,13 @@ void SaveScreenshotDialog() {
     }, &expErr);
 
     // Ensure original display flags are always restored even if an exception occurred
-    if (needTempPureWhite &&
-        (g_app.showStepColors != savedStepColors || g_app.enableShading != savedShading)) {
-        g_app.showStepColors = savedStepColors;
-        g_app.enableShading = savedShading;
-        ApplyShapeAppearance(true, false);
+    if (needTempPureWhite) {
+        SetSectionCappingPureWhiteOverride(false);
+        if (g_app.showStepColors != savedStepColors || g_app.enableShading != savedShading) {
+            g_app.showStepColors = savedStepColors;
+            g_app.enableShading = savedShading;
+            ApplyShapeAppearance(true, false);
+        }
     }
 
     SetCursor(prevCur);
@@ -1697,7 +1716,7 @@ void CopyCurrentViewToClipboard(CopyMode mode) {
 
     const bool doPureLineArt = (mode == CopyMode::PureLineArt);
     const bool doTransparent = (mode == CopyMode::TransparentPng || mode == CopyMode::PureLineArt);
-    const bool needTempPureWhite = doPureLineArt && (g_app.showStepColors || g_app.enableShading);
+    const bool needTempPureWhite = doPureLineArt && (g_app.showStepColors || g_app.enableShading || (g_app.sectionMode && g_app.sectionCapping));
     const bool savedStepColors = g_app.showStepColors;
     const bool savedShading = g_app.enableShading;
     const float effOuterW = g_app.lineArtMode
@@ -1758,6 +1777,7 @@ void CopyCurrentViewToClipboard(CopyMode mode) {
         if (needTempPureWhite) {
             g_app.showStepColors = false;
             g_app.enableShading = false;
+            SetSectionCappingPureWhiteOverride(true);
             ApplyShapeAppearance(true, false);
         }
 
@@ -1773,6 +1793,7 @@ void CopyCurrentViewToClipboard(CopyMode mode) {
         if (needTempPureWhite) {
             g_app.showStepColors = savedStepColors;
             g_app.enableShading = savedShading;
+            SetSectionCappingPureWhiteOverride(false);
             ApplyShapeAppearance(true, false);
         }
 
@@ -1804,11 +1825,13 @@ void CopyCurrentViewToClipboard(CopyMode mode) {
         okCopy = CopyBGRAtoClipboardForPPT(g_app.hwndMain, copyW, copyH, expBGRA.data());
     }, &err);
 
-    if (needTempPureWhite &&
-        (g_app.showStepColors != savedStepColors || g_app.enableShading != savedShading)) {
-        g_app.showStepColors = savedStepColors;
-        g_app.enableShading = savedShading;
-        ApplyShapeAppearance(true, false);
+    if (needTempPureWhite) {
+        SetSectionCappingPureWhiteOverride(false);
+        if (g_app.showStepColors != savedStepColors || g_app.enableShading != savedShading) {
+            g_app.showStepColors = savedStepColors;
+            g_app.enableShading = savedShading;
+            ApplyShapeAppearance(true, false);
+        }
     }
 
     SetCursor(prevCur);

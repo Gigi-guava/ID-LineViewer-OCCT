@@ -750,6 +750,21 @@ static void DrawThemedMenuIcon(
             g.FillRectangle(&br, cx + d - Sf(1.8f), cy - d * 0.55f - Sf(1.8f), Sf(3.6f), Sf(3.6f));
             break;
         }
+        case ThemedMenuIcon::Section: {
+            // Half-sliced CAD block with crisp vertical cutting plane + hatched left half
+            const float d = r * 0.85f;
+            Gdiplus::SolidBrush fillBr(Gdiplus::Color(70, col.GetR(), col.GetG(), col.GetB()));
+            g.FillRectangle(&fillBr, cx - d, cy - d * 0.72f, d, d * 1.44f);
+            g.DrawRectangle(&p, cx - d, cy - d * 0.72f, d, d * 1.44f);
+            Gdiplus::Pen dashP(col, Sf(1.35f));
+            dashP.SetDashStyle(Gdiplus::DashStyleDash);
+            g.DrawRectangle(&dashP, cx, cy - d * 0.72f, d, d * 1.44f);
+            Gdiplus::Pen cutP(col, Sf(2.0f));
+            cutP.SetStartCap(Gdiplus::LineCapRound);
+            cutP.SetEndCap(Gdiplus::LineCapRound);
+            g.DrawLine(&cutP, cx, cy - d * 1.08f, cx, cy + d * 1.08f);
+            break;
+        }
         default:
             break;
     }
@@ -2674,6 +2689,427 @@ LRESULT CALLBACK MeasureCardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
+// -----------------------------------------------------------------------------
+// 3D Live Cross-Section Control Bar (X/Y/Z | Flip | Live Slider | Cap | Guide | Normal)
+// -----------------------------------------------------------------------------
+
+void RepaintSectionBarNow() {
+    if (!g_app.hwndSectionBar || !g_app.sectionMode) return;
+    InvalidateRect(g_app.hwndSectionBar, nullptr, FALSE);
+    UpdateWindow(g_app.hwndSectionBar);
+}
+
+static void ComputeSectionBarLayout(int w, int h) {
+    auto& S = g_app.sectionLayout;
+    const float bh = Sf(26.0f);
+    const float by = (static_cast<float>(h) - bh) * 0.5f;
+    const float gap = Sf(5.0f);
+    float x = Sf(12.0f);
+
+    // Left badge + X / Y / Z segmented axis pills + Flip button
+    S.badgeTitle = {x, by, Sf(58.0f), bh}; x += S.badgeTitle.w + Sf(8.0f);
+
+    const float axW = Sf(32.0f);
+    S.btnAxisX = {x, by, axW, bh}; x += axW + Sf(3.0f);
+    S.btnAxisY = {x, by, axW, bh}; x += axW + Sf(3.0f);
+    S.btnAxisZ = {x, by, axW, bh}; x += axW + Sf(7.0f);
+
+    S.btnFlip = {x, by, Sf(54.0f), bh}; x += S.btnFlip.w + Sf(10.0f);
+
+    // Right-aligned ergonomic actions
+    float rx = static_cast<float>(w) - Sf(12.0f);
+    const float exitW  = Sf(30.0f);
+    const float midW   = Sf(44.0f);
+    const float normW  = Sf(48.0f);
+    const float guideW = Sf(54.0f);
+    const float capW   = Sf(54.0f);
+
+    S.btnExit       = {rx - exitW,  by, exitW,  bh}; rx = S.btnExit.x - gap;
+    S.btnResetMid   = {rx - midW,   by, midW,   bh}; rx = S.btnResetMid.x - gap;
+    S.btnLookNormal = {rx - normW,  by, normW,  bh}; rx = S.btnLookNormal.x - Sf(7.0f);
+    S.btnGuide      = {rx - guideW, by, guideW, bh}; rx = S.btnGuide.x - gap;
+    S.btnCap        = {rx - capW,   by, capW,   bh}; rx = S.btnCap.x - Sf(10.0f);
+
+    // Live mm readout badge right beside the right-side controls
+    const float readW = Sf(94.0f);
+    S.readoutBox = {rx - readW, by, readW, bh};
+    const float sliderRight = S.readoutBox.x - Sf(10.0f);
+    const float sliderW = std::max(Sf(64.0f), sliderRight - x);
+    S.sliderHit   = {x, by, sliderW, bh};
+    S.sliderTrack = {x + Sf(7.0f), by + (bh - Sf(6.0f)) * 0.5f, std::max(Sf(24.0f), sliderW - Sf(14.0f)), Sf(6.0f)};
+}
+
+static SectionBarItemId HitTestSectionBar(float mx, float my) {
+    const auto& S = g_app.sectionLayout;
+    if (S.btnExit.Contains(mx, my))       return SectionBarItemId::ExitSection;
+    if (S.btnResetMid.Contains(mx, my))   return SectionBarItemId::ResetMid;
+    if (S.btnLookNormal.Contains(mx, my)) return SectionBarItemId::LookNormal;
+    if (S.btnGuide.Contains(mx, my))      return SectionBarItemId::ToggleGuide;
+    if (S.btnCap.Contains(mx, my))        return SectionBarItemId::ToggleCap;
+    if (S.btnAxisX.Contains(mx, my))      return SectionBarItemId::AxisX;
+    if (S.btnAxisY.Contains(mx, my))      return SectionBarItemId::AxisY;
+    if (S.btnAxisZ.Contains(mx, my))      return SectionBarItemId::AxisZ;
+    if (S.btnFlip.Contains(mx, my))       return SectionBarItemId::Flip;
+    if (S.sliderHit.Contains(mx, my))     return SectionBarItemId::Slider;
+    return SectionBarItemId::None;
+}
+
+static void UpdateSectionSliderFromMouseX(float mx, bool isRelease) {
+    const auto& tr = g_app.sectionLayout.sliderTrack;
+    if (tr.w <= 1.0f) return;
+    const float ratio = std::clamp((mx - tr.x) / tr.w, 0.0f, 1.0f);
+    const bool changed = (std::fabs(ratio - g_app.sectionRatio) > 0.0005f);
+    g_app.sectionRatio = ratio;
+
+    if (g_app.lineArtMode && !isRelease) {
+        // Real-time 60fps OpenGL slicing while dragging, crisp 2x Line-Art recomposite on release!
+        HideCompositeOverlay();
+        ApplySectionClipPlane(true, false);
+    } else if (changed || isRelease) {
+        ApplySectionClipPlane(!g_app.lineArtMode, g_app.lineArtMode && isRelease);
+    }
+    if (g_app.hwndSectionBar) {
+        InvalidateRect(g_app.hwndSectionBar, nullptr, FALSE);
+        UpdateWindow(g_app.hwndSectionBar);
+    }
+}
+
+void HandleSectionBarMouseWheel(WPARAM wParam) {
+    if (!g_app.sectionMode || g_app.isLoading.load()) return;
+    const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+    const bool fine = (GetKeyState(VK_SHIFT) < 0);
+    const float step = fine ? 0.0025f : 0.015f;
+    g_app.sectionRatio = std::clamp(g_app.sectionRatio + (delta > 0 ? step : -step), 0.0f, 1.0f);
+    if (g_app.lineArtMode) {
+        HideCompositeOverlay();
+        ApplySectionClipPlane(true, false);
+        ScheduleRecomposite(120);
+    } else {
+        ApplySectionClipPlane(true, false);
+    }
+    RepaintSectionBarNow();
+}
+
+static void PaintSectionBar(HWND hwnd, HDC hdc) {
+    RECT rc;
+    GetClientRect(hwnd, &rc);
+    const int w = std::max(1, static_cast<int>(rc.right - rc.left));
+    const int h = std::max(1, static_cast<int>(rc.bottom - rc.top));
+    ComputeSectionBarLayout(w, h);
+
+    HDC memDC = CreateCompatibleDC(hdc);
+    HBITMAP memBmp = CreateCompatibleBitmap(hdc, w, h);
+    HBITMAP oldBmp = static_cast<HBITMAP>(SelectObject(memDC, memBmp));
+
+    {
+        Gdiplus::Graphics g(memDC);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+
+        // Warm cream bar matching MeasureBar seamlessly
+        Gdiplus::SolidBrush bgBr(kColCardBg);
+        g.FillRectangle(&bgBr, 0, 0, w, h);
+        Gdiplus::Pen botPen(kColCardBorder, 1.0f);
+        g.DrawLine(&botPen, 0.0f, static_cast<float>(h - 1), static_cast<float>(w), static_cast<float>(h - 1));
+
+        Gdiplus::FontFamily ff(L"Microsoft JhengHei");
+        Gdiplus::Font fBtn(&ff, Sf(11.6f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font fBadge(&ff, Sf(11.2f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+
+        const auto& S = g_app.sectionLayout;
+        auto isHov = [](SectionBarItemId id) { return g_app.sectionHover == id || g_app.sectionPressed == id; };
+
+        // 1. Left warm-orange Section badge
+        FillRoundRect(g, S.badgeTitle, S.badgeTitle.h * 0.5f, kColOrangeSoft);
+        DrawRoundRectBorder(g, S.badgeTitle, S.badgeTitle.h * 0.5f, Gdiplus::Color(150, 242, 92, 25), Sf(1.0f));
+        DrawThemedMenuIcon(g, ThemedMenuIcon::Section,
+                           S.badgeTitle.x + Sf(13.0f), S.badgeTitle.y + S.badgeTitle.h * 0.5f,
+                           Sf(11.0f), kColOrange);
+        Gdiplus::StringFormat sfL;
+        sfL.SetAlignment(Gdiplus::StringAlignmentNear);
+        sfL.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        Gdiplus::SolidBrush orgTxBr(kColOrangeText);
+        g.DrawString(L"剖面", -1, &fBadge,
+                     Gdiplus::RectF(S.badgeTitle.x + Sf(23.0f), S.badgeTitle.y, S.badgeTitle.w - Sf(25.0f), S.badgeTitle.h),
+                     &sfL, &orgTxBr);
+
+        // 2. X / Y / Z axis selector pills with crisp CAD axis color indicator dots
+        auto drawAxisPill = [&](const UiRect& r, SectionBarItemId id, SectionAxis ax,
+                                const wchar_t* txt, const Gdiplus::Color& axisDotCol) {
+            const bool sel = (g_app.sectionAxis == ax);
+            const bool hov = isHov(id);
+            Gdiplus::Color bg = sel ? kColDark : (hov ? kColOrangeSoft : kColSidebarBg);
+            Gdiplus::Color bd = sel ? kColDark : (hov ? kColOrange : kColCardBorder);
+            Gdiplus::Color tc = sel ? kColWhite : (hov ? kColOrangeText : kColDark);
+            FillRoundRect(g, r, r.h * 0.5f, bg);
+            if (!sel) DrawRoundRectBorder(g, r, r.h * 0.5f, bd, Sf(1.1f));
+
+            const float dotD = Sf(5.6f);
+            Gdiplus::SolidBrush dBr(axisDotCol);
+            g.FillEllipse(&dBr, r.x + Sf(6.5f), r.y + (r.h - dotD) * 0.5f, dotD, dotD);
+
+            Gdiplus::StringFormat sfC;
+            sfC.SetAlignment(Gdiplus::StringAlignmentCenter);
+            sfC.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+            Gdiplus::SolidBrush tBr(tc);
+            g.DrawString(txt, -1, &fBtn, Gdiplus::RectF(r.x + Sf(10.0f), r.y, r.w - Sf(12.0f), r.h), &sfC, &tBr);
+        };
+        drawAxisPill(S.btnAxisX, SectionBarItemId::AxisX, SectionAxis::X, L"X", Gdiplus::Color(255, 224, 72, 54));
+        drawAxisPill(S.btnAxisY, SectionBarItemId::AxisY, SectionAxis::Y, L"Y", Gdiplus::Color(255, 48, 168, 86));
+        drawAxisPill(S.btnAxisZ, SectionBarItemId::AxisZ, SectionAxis::Z, L"Z", Gdiplus::Color(255, 46, 128, 228));
+
+        // 3. Flip direction pill
+        {
+            const bool hov = isHov(SectionBarItemId::Flip);
+            const bool flipped = g_app.sectionFlip;
+            Gdiplus::Color bg = flipped ? kColOrangeSoft : (hov ? kColOrangeSoft : kColSidebarBg);
+            Gdiplus::Color bd = (flipped || hov) ? kColOrange : kColCardBorder;
+            Gdiplus::Color tc = (flipped || hov) ? kColOrangeText : kColDark;
+            DrawPillButton(g, S.btnFlip, L"⇄ 反轉", fBadge, bg, bd, tc, true);
+        }
+
+        // 4. Interactive Section Position Slider
+        if (S.sliderTrack.w > Sf(20.0f)) {
+            const float t = std::clamp(g_app.sectionRatio, 0.0f, 1.0f);
+            FillRoundRect(g, S.sliderTrack, S.sliderTrack.h * 0.5f, kColTrackBg);
+
+            // Subtle 50% center tick mark on track
+            const float midX = S.sliderTrack.x + S.sliderTrack.w * 0.5f;
+            Gdiplus::Pen tickPen(Gdiplus::Color(150, 175, 152, 130), Sf(1.2f));
+            g.DrawLine(&tickPen, midX, S.sliderTrack.y - Sf(3.5f), midX, S.sliderTrack.y + S.sliderTrack.h + Sf(3.5f));
+
+            const float fillW = std::max(S.sliderTrack.h, S.sliderTrack.w * t);
+            UiRect fillRc = {S.sliderTrack.x, S.sliderTrack.y, fillW, S.sliderTrack.h};
+            FillRoundRect(g, fillRc, S.sliderTrack.h * 0.5f, kColOrange);
+
+            const float kx = S.sliderTrack.x + S.sliderTrack.w * t;
+            const float ky = S.sliderTrack.y + S.sliderTrack.h * 0.5f;
+            const bool slHot = g_app.draggingSectionSlider || isHov(SectionBarItemId::Slider);
+            if (slHot) {
+                const float hr = Sf(11.5f);
+                Gdiplus::SolidBrush haloBr(Gdiplus::Color(55, 242, 92, 25));
+                g.FillEllipse(&haloBr, kx - hr, ky - hr, hr * 2.0f, hr * 2.0f);
+            }
+            const float kr = slHot ? Sf(7.6f) : Sf(6.8f);
+            Gdiplus::SolidBrush kBg(kColWhite);
+            Gdiplus::Pen kRim(kColOrange, Sf(2.4f));
+            g.FillEllipse(&kBg, kx - kr, ky - kr, kr * 2.0f, kr * 2.0f);
+            g.DrawEllipse(&kRim, kx - kr, ky - kr, kr * 2.0f, kr * 2.0f);
+        }
+
+        // 5. Live mm Coordinate Readout Badge
+        {
+            double nx = 0.0, ny = 0.0, nz = 0.0, cd = 0.0, posMm = 0.0;
+            GetActiveSectionPlaneEq(nx, ny, nz, cd, posMm);
+            const wchar_t* axLbl = (g_app.sectionAxis == SectionAxis::X) ? L"X" :
+                                   (g_app.sectionAxis == SectionAxis::Y) ? L"Y" : L"Z";
+            std::wostringstream oss;
+            oss << axLbl << L" = " << std::fixed << std::setprecision(1) << posMm << L" mm";
+            FillRoundRect(g, S.readoutBox, Sf(8.0f), kColSidebarBg);
+            DrawRoundRectBorder(g, S.readoutBox, Sf(8.0f), kColCardBorder, Sf(1.0f));
+            Gdiplus::StringFormat sfC;
+            sfC.SetAlignment(Gdiplus::StringAlignmentCenter);
+            sfC.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+            sfC.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+            Gdiplus::SolidBrush dTx(kColDark);
+            g.DrawString(oss.str().c_str(), -1, &fBadge,
+                         Gdiplus::RectF(S.readoutBox.x, S.readoutBox.y, S.readoutBox.w, S.readoutBox.h),
+                         &sfC, &dTx);
+        }
+
+        // 6. Right-side quick toggle pills: Cap Fill | Guide Frame | Look Normal | Reset 50% | Close
+        auto drawSecToggle = [&](const UiRect& r, SectionBarItemId id, bool on, const wchar_t* txt) {
+            const bool hov = isHov(id);
+            Gdiplus::Color bg = on ? kColOrangeSoft : (hov ? kColOrangeSoft : kColSidebarBg);
+            Gdiplus::Color bd = (on || hov) ? kColOrange : kColCardBorder;
+            Gdiplus::Color tc = on ? kColOrangeText : (hov ? kColOrangeText : kColSection);
+            FillRoundRect(g, r, r.h * 0.5f, bg);
+            DrawRoundRectBorder(g, r, r.h * 0.5f, bd, Sf(1.1f));
+            const float dotD = Sf(5.8f);
+            Gdiplus::SolidBrush dBr(on ? kColOrange : kColToggleOff);
+            g.FillEllipse(&dBr, r.x + Sf(7.5f), r.y + (r.h - dotD) * 0.5f, dotD, dotD);
+            Gdiplus::StringFormat sfC;
+            sfC.SetAlignment(Gdiplus::StringAlignmentCenter);
+            sfC.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+            Gdiplus::SolidBrush tBr(tc);
+            g.DrawString(txt, -1, &fBadge, Gdiplus::RectF(r.x + Sf(11.0f), r.y, r.w - Sf(13.0f), r.h), &sfC, &tBr);
+        };
+        drawSecToggle(S.btnCap,   SectionBarItemId::ToggleCap,   g_app.sectionCapping,   L"封口");
+        drawSecToggle(S.btnGuide, SectionBarItemId::ToggleGuide, g_app.sectionShowGuide, L"框線");
+
+        const bool normHov = isHov(SectionBarItemId::LookNormal);
+        DrawPillButton(g, S.btnLookNormal, L"正視", fBadge,
+                       normHov ? kColOrange : kColSidebarBg,
+                       normHov ? kColOrange : kColCardBorder,
+                       normHov ? kColWhite : kColDark, !normHov);
+
+        const bool midHov = isHov(SectionBarItemId::ResetMid);
+        DrawPillButton(g, S.btnResetMid, L"歸中", fBadge,
+                       midHov ? kColOrangeSoft : kColSidebarBg,
+                       midHov ? kColOrange : kColCardBorder,
+                       midHov ? kColOrangeText : kColDark, true);
+
+        const bool exitHov = isHov(SectionBarItemId::ExitSection);
+        DrawPillButton(g, S.btnExit, L"✕", fBtn,
+                       exitHov ? kColOrange : kColDark,
+                       exitHov ? kColOrange : kColDark,
+                       kColWhite, false);
+    }
+
+    BitBlt(hdc, 0, 0, w, h, memDC, 0, 0, SRCCOPY);
+    SelectObject(memDC, oldBmp);
+    DeleteObject(memBmp);
+    DeleteDC(memDC);
+}
+
+LRESULT CALLBACK SectionBarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_SIZE:
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hwnd, &ps);
+            PaintSectionBar(hwnd, hdc);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_SETCURSOR: {
+            if (LOWORD(lParam) == HTCLIENT) {
+                const bool interactive = g_app.draggingSectionSlider || g_app.sectionHover != SectionBarItemId::None;
+                SetCursor(LoadCursor(nullptr, interactive ? IDC_HAND : IDC_ARROW));
+                return TRUE;
+            }
+            break;
+        }
+        case WM_MOUSEMOVE: {
+            const float mx = static_cast<float>(GET_X_LPARAM(lParam));
+            const float my = static_cast<float>(GET_Y_LPARAM(lParam));
+            if (g_app.draggingSectionSlider) {
+                UpdateSectionSliderFromMouseX(mx, false);
+                return 0;
+            }
+            if (!g_app.trackingSectionBar) {
+                TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hwnd, 0};
+                TrackMouseEvent(&tme);
+                g_app.trackingSectionBar = true;
+            }
+            SectionBarItemId hit = HitTestSectionBar(mx, my);
+            if (hit != g_app.sectionHover) {
+                g_app.sectionHover = hit;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        case WM_MOUSELEAVE: {
+            g_app.trackingSectionBar = false;
+            if (g_app.sectionHover != SectionBarItemId::None) {
+                g_app.sectionHover = SectionBarItemId::None;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        case WM_MOUSEWHEEL: {
+            HandleSectionBarMouseWheel(wParam);
+            return 0;
+        }
+        case WM_LBUTTONDOWN: {
+            if (g_app.isLoading.load()) return 0;
+            const float mx = static_cast<float>(GET_X_LPARAM(lParam));
+            const float my = static_cast<float>(GET_Y_LPARAM(lParam));
+            SectionBarItemId hit = HitTestSectionBar(mx, my);
+            if (hit == SectionBarItemId::Slider) {
+                g_app.draggingSectionSlider = true;
+                SetCapture(hwnd);
+                UpdateSectionSliderFromMouseX(mx, false);
+                return 0;
+            }
+            if (hit != SectionBarItemId::None) {
+                g_app.sectionPressed = hit;
+                SetCapture(hwnd);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        case WM_LBUTTONUP: {
+            const float mx = static_cast<float>(GET_X_LPARAM(lParam));
+            const float my = static_cast<float>(GET_Y_LPARAM(lParam));
+            if (g_app.draggingSectionSlider) {
+                g_app.draggingSectionSlider = false;
+                if (GetCapture() == hwnd) ReleaseCapture();
+                UpdateSectionSliderFromMouseX(mx, true);
+                return 0;
+            }
+            if (g_app.sectionPressed != SectionBarItemId::None) {
+                SectionBarItemId pressed = g_app.sectionPressed;
+                g_app.sectionPressed = SectionBarItemId::None;
+                if (GetCapture() == hwnd) ReleaseCapture();
+                SectionBarItemId hit = HitTestSectionBar(mx, my);
+                if (hit == pressed) {
+                    switch (pressed) {
+                        case SectionBarItemId::AxisX:
+                            g_app.sectionAxis = SectionAxis::X;
+                            ApplySectionClipPlane(!g_app.lineArtMode, g_app.lineArtMode);
+                            SetStatusBadge(false, L"剖面軸向｜X 軸", true);
+                            break;
+                        case SectionBarItemId::AxisY:
+                            g_app.sectionAxis = SectionAxis::Y;
+                            ApplySectionClipPlane(!g_app.lineArtMode, g_app.lineArtMode);
+                            SetStatusBadge(false, L"剖面軸向｜Y 軸", true);
+                            break;
+                        case SectionBarItemId::AxisZ:
+                            g_app.sectionAxis = SectionAxis::Z;
+                            ApplySectionClipPlane(!g_app.lineArtMode, g_app.lineArtMode);
+                            SetStatusBadge(false, L"剖面軸向｜Z 軸", true);
+                            break;
+                        case SectionBarItemId::Flip:
+                            g_app.sectionFlip = !g_app.sectionFlip;
+                            ApplySectionClipPlane(!g_app.lineArtMode, g_app.lineArtMode);
+                            SetStatusBadge(false, L"已反轉剖面保留方向", true);
+                            break;
+                        case SectionBarItemId::ToggleCap:
+                            g_app.sectionCapping = !g_app.sectionCapping;
+                            ApplySectionClipPlane(!g_app.lineArtMode, g_app.lineArtMode);
+                            SetStatusBadge(false, g_app.sectionCapping ? L"剖面封口｜開啟實心填色" : L"剖面封口｜關閉（中空透視）", true);
+                            break;
+                        case SectionBarItemId::ToggleGuide:
+                            g_app.sectionShowGuide = !g_app.sectionShowGuide;
+                            ApplySectionClipPlane(!g_app.lineArtMode, false);
+                            break;
+                        case SectionBarItemId::LookNormal:
+                            OrientCameraToSectionPlane();
+                            break;
+                        case SectionBarItemId::ResetMid:
+                            g_app.sectionRatio = 0.50f;
+                            ApplySectionClipPlane(!g_app.lineArtMode, g_app.lineArtMode);
+                            SetStatusBadge(false, L"剖面位置已歸中 (50%)", true);
+                            break;
+                        case SectionBarItemId::ExitSection:
+                            ExitSectionMode(true);
+                            return 0;
+                        default:
+                            break;
+                    }
+                }
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        case WM_CAPTURECHANGED: {
+            if (g_app.draggingSectionSlider) {
+                g_app.draggingSectionSlider = false;
+                if (g_app.lineArtMode) ScheduleRecomposite(80);
+            }
+            g_app.sectionPressed = SectionBarItemId::None;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
 void SchedulePartsVisibilityApply(bool refitCamera, const std::wstring& historyLabel) {
     // 0ms instant O(K_changed) visibility update in Pure Viewer mode;
     // immediate live OpenGL feedback + 70ms debounced 2x silhouette in Line-Art mode!
@@ -2709,11 +3145,13 @@ static void ComputeTopBarLayout(int w, int h) {
     T.btnTop   = {x, by, vw, bh}; x += vw + Sf(10.0f);
 
     // Perspective projection pill right beside the 6 view angles
-    T.btnPerspective = {x, by, Sf(60.0f), bh};
-    x += T.btnPerspective.w + Sf(10.0f);
+    T.btnPerspective = {x, by, Sf(58.0f), bh};
+    x += T.btnPerspective.w + Sf(8.0f);
 
-    // Whole-Assembly Measure Mode toggle pill right beside Perspective
-    T.btnMeasure = {x, by, Sf(88.0f), bh};
+    // Whole-Assembly Measure Mode & 3D Section toggle pills right beside Perspective
+    T.btnMeasure = {x, by, Sf(84.0f), bh};
+    x += T.btnMeasure.w + Sf(6.0f);
+    T.btnSection = {x, by, Sf(66.0f), bh};
 
     // Right-aligned action pills at the top-right corner of the app
     const float copyW = Sf(108.0f);
@@ -2743,6 +3181,9 @@ static TopBarItemId HitTestTopBar(float x, float y) {
     }
     if (T.btnMeasure.Contains(x, y) && T.btnMeasure.x + T.btnMeasure.w < rightLimit) {
         return TopBarItemId::BtnMeasure;
+    }
+    if (T.btnSection.Contains(x, y) && T.btnSection.x + T.btnSection.w < rightLimit) {
+        return TopBarItemId::BtnSection;
     }
     return TopBarItemId::None;
 }
@@ -2896,9 +3337,9 @@ static void PaintTopBar(HWND hwnd, HDC hdc) {
             drawDotTogglePill(T.btnPerspective, TopBarItemId::BtnPerspective, g_app.usePerspective, L"透視");
         }
 
-        // Subtle vertical separator 3 + Whole-Assembly Measure Mode toggle pill
+        // Subtle vertical separator 3 + Whole-Assembly Measure Mode & 3D Section toggle pills
         if (T.btnMeasure.x + T.btnMeasure.w < rightLimit) {
-            float sep3X = T.btnPerspective.x + T.btnPerspective.w + Sf(5.0f);
+            float sep3X = T.btnPerspective.x + T.btnPerspective.w + Sf(4.0f);
             g.DrawLine(&divPen, sep3X, Sf(11.0f), sep3X, static_cast<float>(h) - Sf(11.0f));
 
             const bool mOn = g_app.measureMode;
@@ -2913,17 +3354,43 @@ static void PaintTopBar(HWND hwnd, HDC hdc) {
                 DrawRoundRectBorder(g, T.btnMeasure, T.btnMeasure.h * 0.5f, mBd, Sf(1.2f));
             }
             DrawThemedMenuIcon(g, ThemedMenuIcon::Measure,
-                               T.btnMeasure.x + Sf(14.5f), T.btnMeasure.y + T.btnMeasure.h * 0.5f,
-                               Sf(11.8f), mIc);
+                               T.btnMeasure.x + Sf(13.5f), T.btnMeasure.y + T.btnMeasure.h * 0.5f,
+                               Sf(11.6f), mIc);
             Gdiplus::StringFormat sfMeas;
             sfMeas.SetAlignment(Gdiplus::StringAlignmentNear);
             sfMeas.SetLineAlignment(Gdiplus::StringAlignmentCenter);
             sfMeas.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
             Gdiplus::SolidBrush mTxBr(mTc);
             g.DrawString(L"尺寸模式", -1, &fBtnSm,
-                         Gdiplus::RectF(T.btnMeasure.x + Sf(25.0f), T.btnMeasure.y,
-                                        T.btnMeasure.w - Sf(28.0f), T.btnMeasure.h),
+                         Gdiplus::RectF(T.btnMeasure.x + Sf(24.0f), T.btnMeasure.y,
+                                        T.btnMeasure.w - Sf(27.0f), T.btnMeasure.h),
                          &sfMeas, &mTxBr);
+        }
+
+        if (T.btnSection.x + T.btnSection.w < rightLimit) {
+            const bool sOn = g_app.sectionMode;
+            const bool sHov = isHov(TopBarItemId::BtnSection);
+            Gdiplus::Color sBg = sOn ? kColOrange : (sHov ? kColOrangeSoft : kColCardBg);
+            Gdiplus::Color sBd = (sOn || sHov) ? kColOrange : kColCardBorder;
+            Gdiplus::Color sTc = sOn ? kColWhite : (sHov ? kColOrangeText : kColDark);
+            Gdiplus::Color sIc = sOn ? kColWhite : (sHov ? kColOrange : kColSection);
+
+            FillRoundRect(g, T.btnSection, T.btnSection.h * 0.5f, sBg);
+            if (!sOn) {
+                DrawRoundRectBorder(g, T.btnSection, T.btnSection.h * 0.5f, sBd, Sf(1.2f));
+            }
+            DrawThemedMenuIcon(g, ThemedMenuIcon::Section,
+                               T.btnSection.x + Sf(14.0f), T.btnSection.y + T.btnSection.h * 0.5f,
+                               Sf(11.4f), sIc);
+            Gdiplus::StringFormat sfSec;
+            sfSec.SetAlignment(Gdiplus::StringAlignmentNear);
+            sfSec.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+            sfSec.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+            Gdiplus::SolidBrush sTxBr(sTc);
+            g.DrawString(L"剖面", -1, &fBtnSm,
+                         Gdiplus::RectF(T.btnSection.x + Sf(25.0f), T.btnSection.y,
+                                        T.btnSection.w - Sf(28.0f), T.btnSection.h),
+                         &sfSec, &sTxBr);
         }
 
         // Creo Model Tree drawer toggle pill
@@ -3047,6 +3514,9 @@ static void ExecuteTopBarClick(TopBarItemId id) {
                 } else {
                     EnterMeasureMode({}, true);
                 }
+                break;
+            case TopBarItemId::BtnSection:
+                ToggleSectionMode();
                 break;
             case TopBarItemId::BtnPartsToggle:
                 g_app.showPartsPanel = !g_app.showPartsPanel;

@@ -454,12 +454,14 @@ void LayoutMainChildWindows() {
     g_app.panelWidth = Si(328.0f);
     g_app.topBarHeight = Si(46.0f);
     g_app.measureBarHeight = Si(42.0f);
+    g_app.sectionBarHeight = Si(42.0f);
     g_app.partsPanelWidth = Si(std::clamp(g_app.partsPanelLogicalW, 220.0f, 520.0f));
 
     const int leftW = g_app.panelWidth;
     const int topH = g_app.topBarHeight;
     const int measureH = g_app.measureMode ? g_app.measureBarHeight : 0;
-    const int viewTop = topH + measureH;
+    const int sectionH = g_app.sectionMode ? g_app.sectionBarHeight : 0;
+    const int viewTop = topH + measureH + sectionH;
     const int rightAreaW = std::max(1, totalW - leftW);
     const int partsW = (g_app.showPartsPanel && rightAreaW > Si(380.0f)) ? g_app.partsPanelWidth : 0;
     const int viewW = std::max(1, rightAreaW - partsW);
@@ -480,6 +482,15 @@ void LayoutMainChildWindows() {
             InvalidateRect(g_app.hwndMeasureBar, nullptr, FALSE);
         } else {
             ShowWindow(g_app.hwndMeasureBar, SW_HIDE);
+        }
+    }
+    if (g_app.hwndSectionBar) {
+        if (sectionH > 0) {
+            MoveWindow(g_app.hwndSectionBar, leftW, topH + measureH, rightAreaW, sectionH, TRUE);
+            ShowWindow(g_app.hwndSectionBar, SW_SHOW);
+            InvalidateRect(g_app.hwndSectionBar, nullptr, FALSE);
+        } else {
+            ShowWindow(g_app.hwndSectionBar, SW_HIDE);
         }
     }
     if (g_app.hwndViewGL) {
@@ -840,6 +851,13 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     wcMeasureCard.hCursor = LoadCursor(nullptr, IDC_ARROW);
     RegisterClassW(&wcMeasureCard);
 
+    WNDCLASSW wcSectionBar = {};
+    wcSectionBar.lpfnWndProc = SectionBarWndProc;
+    wcSectionBar.hInstance = hInstance;
+    wcSectionBar.lpszClassName = L"IDLineViewerSectionBar";
+    wcSectionBar.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    RegisterClassW(&wcSectionBar);
+
     // Automatically adapt initial window dimensions OR safely restore last window rect (multi-monitor clamped!)
     RECT wa = {0, 0, 1440, 900};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
@@ -893,6 +911,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         0, L"IDLineViewerMeasureBar", L"",
         WS_CHILD | WS_CLIPSIBLINGS,
         g_app.panelWidth, g_app.topBarHeight, 600, g_app.measureBarHeight,
+        g_app.hwndMain, nullptr, hInstance, nullptr);
+
+    g_app.hwndSectionBar = CreateWindowExW(
+        0, L"IDLineViewerSectionBar", L"",
+        WS_CHILD | WS_CLIPSIBLINGS,
+        g_app.panelWidth, g_app.topBarHeight, 600, g_app.sectionBarHeight,
         g_app.hwndMain, nullptr, hInstance, nullptr);
 
     g_app.hwndPartsPanel = CreateWindowExW(
@@ -1072,7 +1096,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         }
         if (msg.message == WM_MOUSEWHEEL) {
             POINT pt = {GET_X_LPARAM(msg.lParam), GET_Y_LPARAM(msg.lParam)};
-            RECT panelRc, partsRc, viewRc;
+            RECT panelRc, partsRc, secRc, viewRc;
+            if (g_app.sectionMode && g_app.hwndSectionBar &&
+                GetWindowRect(g_app.hwndSectionBar, &secRc) && PtInRect(&secRc, pt)) {
+                HandleSectionBarMouseWheel(msg.wParam);
+                continue;
+            }
             if (g_app.hwndPanel && GetWindowRect(g_app.hwndPanel, &panelRc) && PtInRect(&panelRc, pt)) {
                 HandlePanelMouseWheel(msg.wParam);
                 continue;

@@ -329,11 +329,48 @@ static void TestPolylineOptimization() {
     std::cout << "[PASS] Polyline chaining, deduplication & Douglas-Peucker simplification verified\n";
 }
 
+static void TestSectionPlaneClipping() {
+    // 40x40 square plate at z = 0 spanning x in [-20, +20], y in [-20, +20]
+    std::vector<idlv::MeshTri3d> tris = {
+        {{-20, -20, 0}, { 20, -20, 0}, { 20,  20, 0}},
+        {{-20, -20, 0}, { 20,  20, 0}, {-20,  20, 0}},
+    };
+    std::vector<idlv::EdgeSeg3d> edges = {
+        {{-20, -20, 0}, { 20, -20, 0}, true},
+        {{ 20, -20, 0}, { 20,  20, 0}, true},
+        {{ 20,  20, 0}, {-20,  20, 0}, true},
+        {{-20,  20, 0}, {-20, -20, 0}, true},
+    };
+
+    idlv::CameraSnapshot cam;
+    cam.eyeX = 0.0; cam.eyeY = 0.0; cam.eyeZ = 300.0;
+    cam.cenX = 0.0; cam.cenY = 0.0; cam.cenZ = 0.0;
+    cam.upX  = 0.0; cam.upY  = 1.0; cam.upZ  = 0.0;
+    cam.isPerspective = false;
+    cam.focusDist = 300.0;
+    // Slice at x = 0, keeping x <= 0 (-1*x + 0 >= 0)
+    cam.hasClipPlane = true;
+    cam.clipNx = -1.0; cam.clipNy = 0.0; cam.clipNz = 0.0; cam.clipD = 0.0;
+
+    idlv::VectorScene scene;
+    CHECK(idlv::BuildHiddenLineVectorFromMesh(tris, edges, cam, scene, 512));
+    CHECK(scene.hasBounds);
+    // Clipped plate must span [-20, 0] in X and [-20, +20] in Y, including the fresh cut edge at x = 0!
+    CHECK(std::fabs(scene.minX - (-20.0)) < 0.5);
+    CHECK(std::fabs(scene.maxX - 0.0) < 0.5);
+    CHECK(std::fabs(scene.minY - (-20.0)) < 0.5);
+    CHECK(std::fabs(scene.maxY - 20.0) < 0.5);
+    CHECK(scene.outerPaths.size() == 1);
+
+    std::cout << "[PASS] Section half-space clipping & cut-contour vectorization verified\n";
+}
+
 int main() {
     TestVectorExporters();
     Test3MFParserAndZip();
     TestPolylineOptimization();
     TestSoftwareZBufferHLR();
+    TestSectionPlaneClipping();
     std::cout << "ALL HEADLESS UNIT TESTS PASSED!\n";
     return 0;
 }
