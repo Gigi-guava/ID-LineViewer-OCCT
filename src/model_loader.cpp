@@ -1585,7 +1585,7 @@ void SaveScreenshotDialog() {
     HCURSOR prevCur = SetCursor(LoadCursor(nullptr, IDC_WAIT));
 
     const bool doPureLineArt = g_app.pureLineArtExport;
-    const bool needTempPureWhite = doPureLineArt && (g_app.showStepColors || g_app.enableShading || (g_app.sectionMode && g_app.sectionCapping));
+    const bool needTempPureWhite = doPureLineArt && (g_app.showStepColors || g_app.enableShading || (g_app.sectionMode && g_app.sectionCapping && HasVisibleTranslucentPart()));
     const bool savedStepColors = g_app.showStepColors;
     const bool savedShading = g_app.enableShading;
 
@@ -1716,7 +1716,7 @@ void CopyCurrentViewToClipboard(CopyMode mode) {
 
     const bool doPureLineArt = (mode == CopyMode::PureLineArt);
     const bool doTransparent = (mode == CopyMode::TransparentPng || mode == CopyMode::PureLineArt);
-    const bool needTempPureWhite = doPureLineArt && (g_app.showStepColors || g_app.enableShading || (g_app.sectionMode && g_app.sectionCapping));
+    const bool needTempPureWhite = doPureLineArt && (g_app.showStepColors || g_app.enableShading || (g_app.sectionMode && g_app.sectionCapping && HasVisibleTranslucentPart()));
     const bool savedStepColors = g_app.showStepColors;
     const bool savedShading = g_app.enableShading;
     const float effOuterW = g_app.lineArtMode

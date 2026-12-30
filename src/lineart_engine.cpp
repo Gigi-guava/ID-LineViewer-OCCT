@@ -1960,6 +1960,9 @@ static void ConfigurePartAppearance(PartEntry& p, bool& outNeedRedisplay, bool i
     p.appearanceDirty = false;
 }
 
+static bool g_sectionPureWhiteOverride = false;
+static void ConfigureSectionCapAppearance(const Handle(Graphic3d_ClipPlane)& plane, bool pureWhiteOverride);
+
 void ApplyShapeAppearance(bool recomputeGeometry, bool updateComposite) {
     if (g_app.context.IsNull() || g_app.parts.empty()) return;
 
@@ -2004,6 +2007,10 @@ void ApplyShapeAppearance(bool recomputeGeometry, bool updateComposite) {
         }
         if (showedWait) {
             SetCursor(prevCur);
+        }
+
+        if (g_app.sectionMode && !g_app.sectionClipPlane.IsNull()) {
+            ConfigureSectionCapAppearance(g_app.sectionClipPlane, g_sectionPureWhiteOverride);
         }
 
         if (updateComposite && !g_app.view.IsNull()) {
@@ -2559,32 +2566,50 @@ static void ConfigureSectionCapAppearance(const Handle(Graphic3d_ClipPlane)& pla
     if (plane.IsNull()) return;
     plane->SetCapping(g_app.sectionCapping);
     plane->SetCappingHatchOff();
-    plane->SetUseObjectMaterial(false);
+
+    // Use each part's own active OpenGL material/color so:
+    // - When '保留原模型內嵌上色' is ON: each part's cut cap matches its exact original STEP/model color
+    //   (and uncolored parts automatically use the default model clay/white color).
+    // - When '保留原模型內嵌上色' is OFF: every opaque part's cut cap matches the default uncolored model
+    //   surface (clay white with soft shading ON, pure canvas white with soft shading OFF), while translucent
+    //   parts keep matching translucent caps instead of turning opaque.
+    // - During pure-white line-art export (pureWhiteOverride): force unlit pure white cap.
+    const bool useShading = !pureWhiteOverride && g_app.enableShading;
+    plane->SetUseObjectMaterial(!pureWhiteOverride);
+
+    const Quantity_Color whiteCol(kCanvasR / 255.0, kCanvasG / 255.0, kCanvasB / 255.0, Quantity_TOC_RGB);
+    const Quantity_Color clayWhite(0.95, 0.94, 0.92, Quantity_TOC_RGB);
+    const Quantity_Color capCol = useShading ? clayWhite : whiteCol;
+
+    Handle(Graphic3d_AspectFillArea3d) capAsp = new Graphic3d_AspectFillArea3d();
+    capAsp->SetDistinguishOff();
+    capAsp->SetInteriorStyle(Aspect_IS_SOLID);
+    capAsp->SetHatchStyle(Aspect_HS_HORIZONTAL);
+    capAsp->SetFaceCulling(Graphic3d_TypeOfBackfacingModel_DoubleSided);
+    capAsp->SetShadingModel(useShading ? Graphic3d_TypeOfShadingModel_Phong : Graphic3d_TypeOfShadingModel_Unlit);
+    const Quantity_ColorRGBA capRgba(capCol, 1.0f);
+    capAsp->SetInteriorColor(capRgba);
+    capAsp->SetBackInteriorColor(capRgba);
 
     Graphic3d_MaterialAspect capMat(Graphic3d_NameOfMaterial_Plastered);
     capMat.SetMaterialType(Graphic3d_MATERIAL_ASPECT);
-    capMat.SetAmbientColor(Quantity_Color(0.28, 0.28, 0.28, Quantity_TOC_RGB));
-    capMat.SetSpecularColor(Quantity_Color(0.05, 0.05, 0.05, Quantity_TOC_RGB));
-    capMat.SetShininess(0.05f);
+    capMat.SetAmbientColor(Quantity_Color(1.0, 1.0, 1.0, Quantity_TOC_RGB));
+    capMat.SetDiffuseColor(Quantity_Color(1.0, 1.0, 1.0, Quantity_TOC_RGB));
+    capMat.SetSpecularColor(Quantity_Color(0.14, 0.14, 0.14, Quantity_TOC_RGB));
+    capMat.SetEmissiveColor(Quantity_Color(0.0, 0.0, 0.0, Quantity_TOC_RGB));
+    capMat.SetTransparency(0.0f);
+    capMat.SetShininess(0.18f);
+    capAsp->SetFrontMaterial(capMat);
+    capAsp->SetBackMaterial(capMat);
 
-    if (pureWhiteOverride) {
-        Quantity_Color whiteCap(1.0, 1.0, 1.0, Quantity_TOC_sRGB);
-        capMat.SetColor(whiteCap);
-        plane->SetCappingMaterial(capMat);
-        plane->SetCappingColor(whiteCap);
-    } else {
-        // Warm terracotta-apricot highlight (#ED9466) matches Warm Orange UI & makes cut wall thickness pop!
-        Quantity_Color warmCap(0.93, 0.58, 0.40, Quantity_TOC_sRGB);
-        capMat.SetColor(warmCap);
-        plane->SetCappingMaterial(capMat);
-        plane->SetCappingColor(warmCap);
-    }
+    plane->SetCappingAspect(capAsp);
 }
 
 void SetSectionCappingPureWhiteOverride(bool enablePureWhite) {
+    g_sectionPureWhiteOverride = enablePureWhite;
     if (!g_app.sectionMode || g_app.sectionClipPlane.IsNull()) return;
     SafeInvoke([&]() {
-        ConfigureSectionCapAppearance(g_app.sectionClipPlane, enablePureWhite);
+        ConfigureSectionCapAppearance(g_app.sectionClipPlane, g_sectionPureWhiteOverride);
     });
 }
 
@@ -2661,7 +2686,7 @@ void ApplySectionClipPlane(bool redrawView, bool updateLineArt) {
                 g_app.sectionClipPlane = new Graphic3d_ClipPlane();
             }
             g_app.sectionClipPlane->SetEquation(NCollection_Vec4<double>(nx, ny, nz, cd));
-            ConfigureSectionCapAppearance(g_app.sectionClipPlane, false);
+            ConfigureSectionCapAppearance(g_app.sectionClipPlane, g_sectionPureWhiteOverride);
             g_app.sectionClipPlane->SetOn(true);
 
             // Ensure attached to view exactly once
